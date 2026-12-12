@@ -87,6 +87,21 @@ class QuotaCycleHistoryTest(unittest.TestCase):
     def test_proportion_fix_creates_candidate_and_rolls_back(self):
         self.run_case("proportionFixCandidate")
 
+    def test_proportion_fix_confirmation_boundaries_and_recovery(self):
+        self.run_case("proportionFixConfirmationBoundaries")
+
+    def test_proportion_fix_expiry_restart_and_window_change(self):
+        self.run_case("proportionFixRestartAndWindowChange")
+
+    def test_proportion_fix_polling_persists_without_write_storm(self):
+        self.run_case("proportionFixSixtyPolls")
+
+    def test_window_continuity_after_unconfirmed_correction(self):
+        self.run_case("proportionFixContinuity")
+
+    def test_proportion_fix_decimal_threshold(self):
+        self.run_case("proportionFixDecimalThreshold")
+
     def test_gap_across_three_weeks_closes_single_cycle(self):
         self.run_case("gapAcrossThreeWeeks")
 

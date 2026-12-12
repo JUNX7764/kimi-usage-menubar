@@ -10,7 +10,7 @@ enum KimiPanelCardID: String, CaseIterable, Codable {
 
     var title: String {
         switch self {
-        case .quota: return "用量进度"
+        case .quota: return "剩余额度"
         case .usage: return "用量情况"
         case .brief: return "用量简析"
         case .history: return "额度周期回顾"

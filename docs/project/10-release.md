@@ -1,6 +1,6 @@
 # KimiUsage 发布与回滚说明
 
-> 状态：当前发布清单。最后核对：2026-11-25。
+> 状态：当前发布清单。最后核对：2026-12-12。
 > 本文区分脚本自动检查与仍需人工完成的验收。
 
 ## 1. 发布资产
@@ -24,6 +24,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 ```
 
 发布前由 Agent 对比上一正式版与目标版本，核实实际改动并编写、提交 `release-notes/vX.Y.Z.md`。脚本拒绝缺失或空白说明；已有 Release 正文与文件不一致时停止，不自动覆盖。
+
+发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
 
 确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 
@@ -49,7 +51,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 - 重新下载 ZIP，核对 SHA256、压缩包完整性和 `CUBuildVersion`；
 - 核对 Bundle Identifier、签名状态，并从发布包运行离线自检；
 - 确认 Release 非 draft、非 prerelease 且三个资产完整；
-- 确认更新列表选择目标版本，不选择资产不完整的更高版本。
+- 确认更新列表跳过资产不完整、带后缀或不符合 `update.sh` 目标格式的版本。可用 `--visual-preview-update-test` 离线检查并发请求、失败重试、304 与 ETag 失效。
 
 ## 5. 回滚与事故处理
 

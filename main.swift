@@ -26,89 +26,91 @@ if let unknown = cliArgs.first(where: {
     exit(2)
 }
 
-if CommandLine.arguments.contains("--self-test") {
+// 预览和自检应始终离线，冲突的模式不能静默进入真实读取或联网路径。
+let selectedModes = knownLongFlags.filter { cliArgs.contains($0) }.count
+    + (cliArgs.contains { $0.hasPrefix("--visual-preview") } ? 1 : 0)
+if selectedModes > 1 {
+    fputs("KimiUsage: 请只选择一种运行模式（--help 查看用法）\n", stderr)
+    exit(2)
+}
+
+if cliArgs.contains("--self-test") {
     exit(KimiOfflineRegression.run())
 }
 
-if CommandLine.arguments.contains("--tokens-once") {
+private func tokenSummary(_ stat: TokenStat) -> String {
+    "in=\(Fmt.tokens(stat.input)) out=\(Fmt.tokens(stat.output)) total=\(Fmt.tokens(stat.total))"
+}
+
+if cliArgs.contains("--tokens-once") {
     // 纯本地验收：不读凭据、不联网、不写扫描状态，只打印两类 token 统计。
     let detailed = TokenAggregator.aggregateBothDetailed(persist: false)
-    if let e = detailed.workError { print("work tokens error: \(e)") }
-    if let e = detailed.cliError { print("api tokens error: \(e)") }
+    let diagnostics = detailed.scanDiagnostics
+    diagnostics.forEach { print($0) }
     func printTokens(_ label: String, _ stats: (TokenStat, TokenStat, TokenStat)) {
         for (window, stat) in zip(["today", "7d", "30d"], [stats.0, stats.1, stats.2]) {
-            print("\(label) \(window): in=\(Fmt.tokens(stat.input)) out=\(Fmt.tokens(stat.output)) total=\(Fmt.tokens(stat.total))")
+            print("\(label) \(window): \(tokenSummary(stat))")
         }
     }
     printTokens("work", detailed.work)
     printTokens("api", detailed.cli)
-    exit(detailed.workError == nil && detailed.cliError == nil ? 0 : 1)
+    exit(diagnostics.isEmpty ? 0 : 1)
 }
 
-if CommandLine.arguments.contains("--once") {
+if cliArgs.contains("--once") {
     // 命令行自检模式：拉一次数据打印后退出
     let cred = CredStore.load()
     let group = DispatchGroup()
     // 网络回调来自不同线程，与 App 主路径同款经锁合并；避免 wait 超时后边写边读
     let onceLock = NSLock()
     var merged = UsageData()
-    func applyResult(_ body: (inout UsageData) -> Void, leave: Bool = true) {
+    func applyResult(_ body: (inout UsageData) -> Void) {
         onceLock.lock()
         body(&merged)
         onceLock.unlock()
-        if leave { group.leave() }
+        group.leave()
     }
     if let key = cred.codeApiKey {
         group.enter()
         Fetcher.fetchCodeUsage(apiKey: key) { r in
-            applyResult { current in
-                current.fiveHourUsed = r.fiveHourUsed
-                current.fiveHourReset = r.fiveHourReset
-                current.sevenDayUsed = r.sevenDayUsed
-                current.sevenDayReset = r.sevenDayReset
-                current.fiveHourError = r.fiveHourError
-            }
+            applyResult { $0.applyCodeUsage(r) }
         }
     } else { print("no kimiCode apiKey found") }
     if let token = cred.webToken {
         group.enter()
         Fetcher.fetchMonthUsageWithRetry(webToken: token) { r in
-            applyResult { current in
-                current.monthUsed = r.monthUsed
-                current.monthReset = r.monthReset
-                current.planName = r.planName
-                current.monthError = r.monthError
-            }
+            applyResult { $0.applyMonthUsage(r) }
         }
     } else { print("no kimiWeb token found") }
     // 月度 401 时存在 刷新→重试 串行链（每段最长 15s），45s 内应全部返回
     let timedOut = group.wait(timeout: .now() + 45) == .timedOut
     onceLock.lock()
-    let snapshot = merged
+    var snapshot = merged
     onceLock.unlock()
-    func rem(_ used: Double?) -> Double? { used.map { max(0, min(1, 1 - $0)) } }
+    _ = MonthFallbackPolicy.resolve(&snapshot, previousSuccessAt: nil, at: Date())
     let detailed = TokenAggregator.aggregateBothDetailed()
-    let (work, cli) = (detailed.work, detailed.cli)
-    if let e = detailed.workError { print("work tokens error: \(e)") }
-    if let e = detailed.cliError { print("api tokens error: \(e)") }
-    let (tt, tw, tm) = work
-    print("menubar: 5H \(Fmt.pct(rem(snapshot.fiveHourUsed))) / 7D \(Fmt.pct(rem(snapshot.sevenDayUsed)))")
-    print("5h remaining=\(Fmt.pctLong(rem(snapshot.fiveHourUsed))) reset=\(Fmt.dayTime(snapshot.fiveHourReset))")
-    print("7d remaining=\(Fmt.pctLong(rem(snapshot.sevenDayUsed))) reset=\(Fmt.dayTime(snapshot.sevenDayReset))")
-    print("month remaining=\(Fmt.pctLong(rem(snapshot.monthUsed))) reset=\(Fmt.dayTime(snapshot.monthReset))")
+    let diagnostics = detailed.scanDiagnostics
+    diagnostics.forEach { print($0) }
+    let five = UsageNumber.remaining(snapshot.fiveHourUsed)
+    let seven = UsageNumber.remaining(snapshot.sevenDayUsed)
+    print("menubar: 5H \(Fmt.pct(five)) / 7D \(Fmt.pct(seven))")
+    print("5h remaining=\(Fmt.pctLong(five)) reset=\(Fmt.dayTime(snapshot.fiveHourReset))")
+    print("7d remaining=\(Fmt.pctLong(seven)) reset=\(Fmt.dayTime(snapshot.sevenDayReset))")
+    print("month remaining=\(Fmt.pctLong(UsageNumber.remaining(snapshot.monthUsed))) reset=\(Fmt.dayTime(snapshot.monthReset))")
     print("plan: \(snapshot.planName ?? "none")")
-    print("tokens today: in=\(Fmt.tokens(tt.input)) out=\(Fmt.tokens(tt.output)) total=\(Fmt.tokens(tt.total))")
-    print("tokens 7d:    in=\(Fmt.tokens(tw.input)) out=\(Fmt.tokens(tw.output)) total=\(Fmt.tokens(tw.total))")
-    print("tokens 30d:   in=\(Fmt.tokens(tm.input)) out=\(Fmt.tokens(tm.output)) total=\(Fmt.tokens(tm.total))")
-    let (ct, cw, cm) = cli
-    print("api tokens today: in=\(Fmt.tokens(ct.input)) out=\(Fmt.tokens(ct.output)) total=\(Fmt.tokens(ct.total))")
-    print("api tokens 7d:    in=\(Fmt.tokens(cw.input)) out=\(Fmt.tokens(cw.output)) total=\(Fmt.tokens(cw.total))")
-    print("api tokens 30d:   in=\(Fmt.tokens(cm.input)) out=\(Fmt.tokens(cm.output)) total=\(Fmt.tokens(cm.total))")
+    let (tt, tw, tm) = detailed.work
+    print("tokens today: \(tokenSummary(tt))")
+    print("tokens 7d:    \(tokenSummary(tw))")
+    print("tokens 30d:   \(tokenSummary(tm))")
+    let (ct, cw, cm) = detailed.cli
+    print("api tokens today: \(tokenSummary(ct))")
+    print("api tokens 7d:    \(tokenSummary(cw))")
+    print("api tokens 30d:   \(tokenSummary(cm))")
     if let e = snapshot.fiveHourError { print("5h error: \(e)") }
     if let e = snapshot.sevenDayError { print("7d error: \(e)") }
     if let e = snapshot.monthError { print("month error: \(e)") }
     if timedOut { fputs("KimiUsage --once: 等待网络结果超时（45s），以上为部分数据\n", stderr) }
-    exit(timedOut ? 1 : 0)
+    exit(timedOut || !snapshot.hasCompleteQuota || !diagnostics.isEmpty ? 1 : 0)
 }
 
 let app = NSApplication.shared

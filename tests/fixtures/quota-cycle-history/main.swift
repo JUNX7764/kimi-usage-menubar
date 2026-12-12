@@ -81,6 +81,238 @@ func awaitDelivery(_ sem: DispatchSemaphore, _ what: String) {
 
 switch CommandLine.arguments[1] {
 
+case "proportionFixContinuity":
+    let reducer = makeReducer()
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: "fake-continuity-key")
+    var state = QuotaCycleState()
+    reducer.ingest(sample(0, 80), into: &state)
+    for step in 1...92 {
+        reducer.ingest(sample(Double(step) * 10, step % 2 == 1 ? 60 : 62), into: &state)
+    }
+    check(state.current?.lastObservedAt == t && state.pendingTransition?.isProportionFix == true,
+          "fluctuating corrections leave confirmed record intact")
+    check(state.lastObservation?.observedAt == t.addingTimeInterval(920),
+          "the latest same-window observation records continuity")
+    try! store.save(state, scopeKey: scope)
+    state = try! store.load(scopeKey: scope)
+    reducer.ingest(sample(930, 1, 605800), into: &state)
+    check(state.closed.isEmpty && state.pendingTransition?.isProportionFix == false,
+          "continuous old-window observations prevent a fabricated gap")
+    check(state.anomalousObservations.count == 1, "superseded correction remains one event")
+    try! store.save(state, scopeKey: scope)
+    state = try! store.load(scopeKey: scope)
+    reducer.ingest(sample(940, 2, 605800), into: &state)
+    check(state.closed.count == 1 && state.closed[0].end == .windowChanged,
+          "the second new-window reading confirms after restart, rather than creating a gap")
+    check(state.current?.startKind == .observedTransition, "confirmed new window has observed start")
+
+    var threshold = QuotaCycleState()
+    reducer.ingest(sample(0, 80), into: &threshold)
+    reducer.ingest(sample(895, 1, 605800), into: &threshold)
+    reducer.ingest(sample(905, 2, 605800), into: &threshold)
+    check(threshold.closed.count == 1 && threshold.closed[0].end == .windowChanged,
+          "confirmation past fifteen minutes uses the pending window's latest valid sample")
+
+    var interrupted = QuotaCycleState()
+    reducer.ingest(sample(0, 80), into: &interrupted)
+    reducer.ingest(sample(100, 1, 605800), into: &interrupted)
+    reducer.ingest(sample(1001, 2, 605800), into: &interrupted)
+    check(interrupted.closed.count == 1 && interrupted.closed[0].end == .gap,
+          "a genuine long silence in a pending new window remains a gap")
+
+    var unrelated = QuotaCycleState()
+    reducer.ingest(sample(0, 80), into: &unrelated)
+    reducer.ingest(sample(100, 1, 605800), into: &unrelated)
+    reducer.ingest(sample(1000, 2, 607000), into: &unrelated)
+    check(unrelated.closed.count == 1 && unrelated.closed[0].end == .gap,
+          "a candidate from a different new window cannot extend continuity")
+
+    var quick = QuotaCycleState()
+    reducer.ingest(sample(0, 80), into: &quick)
+    reducer.ingest(sample(890, 60), into: &quick)
+    reducer.ingest(sample(895, 60), into: &quick)
+    reducer.ingest(sample(1792, 1, 605800), into: &quick)
+    check(quick.closed.isEmpty && quick.pendingTransition?.isProportionFix == false,
+          "valid too-fast correction samples still establish same-window continuity")
+    print("PASS: proportionFixContinuity")
+
+case "proportionFixDecimalThreshold":
+    let reducer = makeReducer()
+    var state = QuotaCycleState()
+    reducer.ingest(sample(0, 16.4), into: &state)
+    reducer.ingest(sample(10, 15.4), into: &state)
+    check(state.pendingTransition?.isProportionFix == true,
+          "a decimal decrease of exactly one point becomes a candidate")
+    reducer.ingest(sample(20, 15.4), into: &state)
+    check(state.current?.lastObservedUsedPercent == 15.4, "decimal threshold confirms")
+
+    var fluctuation = QuotaCycleState()
+    reducer.ingest(sample(0, 18), into: &fluctuation)
+    reducer.ingest(sample(10, 15.4), into: &fluctuation)
+    reducer.ingest(sample(20, 16.4), into: &fluctuation)
+    check(fluctuation.current?.lastObservedUsedPercent == 18
+          && fluctuation.pendingTransition?.firstNewWindowSample.usedPercent == 16.4,
+          "a decimal fluctuation of exactly one point re-anchors")
+    reducer.ingest(sample(30, 16.4), into: &fluctuation)
+    check(fluctuation.current?.lastObservedUsedPercent == 16.4, "re-anchored decimal value confirms")
+
+    var below = QuotaCycleState()
+    reducer.ingest(sample(0, 16.4), into: &below)
+    reducer.ingest(sample(10, 15.40001), into: &below)
+    check(below.pendingTransition == nil, "a clearly sub-threshold decimal decrease stays below one point")
+    print("PASS: proportionFixDecimalThreshold")
+
+case "proportionFixConfirmationBoundaries":
+    let reducer = makeReducer()
+    var state = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &state)
+    let id = state.current!.id
+    reducer.ingest(sample(10, 70), into: &state)
+    reducer.ingest(sample(10, 70), into: &state) // replay
+    reducer.ingest(sample(15, 70), into: &state) // too fast
+    check(state.pendingTransition != nil && state.current?.lastObservedUsedPercent == 72,
+          "replay and early requests cannot confirm")
+    let overlapping = QuotaObservation(requestStartedAt: t.addingTimeInterval(9.5),
+        observedAt: t.addingTimeInterval(20), usedPercent: 70, resetAt: t.addingTimeInterval(604800))
+    reducer.ingest(overlapping, into: &state) // rejected as out of order
+    reducer.ingest(sample(20, 70.5), into: &state)
+    check(state.current?.id == id && state.closed.isEmpty, "correction keeps the same cycle")
+    check(state.current?.lastObservedUsedPercent == 70.5, "a small increase confirms the lower reading")
+    check(state.pendingTransition == nil && state.anomalousObservations.count == 1,
+          "confirmation retains exactly one correction event")
+    check(state.current?.evidence.map(\.usedPercent) == [72, 70, 70.5],
+          "both original and confirming samples remain evidence")
+
+    var overlappingState = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &overlappingState)
+    let slowFirst = QuotaObservation(requestStartedAt: t.addingTimeInterval(1),
+        observedAt: t.addingTimeInterval(10), usedPercent: 70, resetAt: t.addingTimeInterval(604800))
+    let overlappingSecond = QuotaObservation(requestStartedAt: t.addingTimeInterval(5),
+        observedAt: t.addingTimeInterval(20), usedPercent: 70, resetAt: t.addingTimeInterval(604800))
+    reducer.ingest(slowFirst, into: &overlappingState)
+    reducer.ingest(overlappingSecond, into: &overlappingState)
+    check(overlappingState.pendingTransition != nil && overlappingState.current?.lastObservedUsedPercent == 72,
+          "an overlapping newer request cannot confirm even after ten seconds")
+    reducer.ingest(sample(30, 70), into: &overlappingState)
+    check(overlappingState.current?.lastObservedUsedPercent == 70, "a later independent request confirms")
+
+    var fluctuating = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &fluctuating)
+    reducer.ingest(sample(10, 70), into: &fluctuating)
+    reducer.ingest(sample(20, 68), into: &fluctuating)
+    check(fluctuating.current?.lastObservedUsedPercent == 72, "large fluctuation re-anchors")
+    reducer.ingest(sample(30, 68.5), into: &fluctuating)
+    check(fluctuating.current?.lastObservedUsedPercent == 68.5, "stable new level confirms")
+    check(fluctuating.anomalousObservations.map(\.usedPercent) == [70],
+          "re-anchoring keeps the first anomaly only")
+
+    var recovered = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &recovered)
+    reducer.ingest(sample(10, 70), into: &recovered)
+    reducer.ingest(sample(20, 71.5), into: &recovered)
+    check(recovered.pendingTransition == nil && recovered.current?.lastObservedUsedPercent == 71.5,
+          "recovery within one point rolls back the candidate")
+    check(recovered.anomalousObservations.count == 1 && recovered.closed.isEmpty,
+          "rollback preserves evidence without creating a cycle")
+
+    var boundary = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &boundary)
+    reducer.ingest(sample(10, 71), into: &boundary)
+    reducer.ingest(sample(190, 71), into: &boundary)
+    check(boundary.current?.lastObservedUsedPercent == 71, "one point and 180 seconds are inclusive")
+    print("PASS: proportionFixConfirmationBoundaries")
+
+case "proportionFixRestartAndWindowChange":
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: "fake-correction-key")
+    let reducer = makeReducer()
+    var state = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &state)
+    reducer.ingest(sample(10, 70), into: &state)
+    // Schema 1 without the new optional property remains readable.
+    let oldData = try! JSONEncoder().encode(state)
+    let oldState = try! JSONDecoder().decode(QuotaCycleState.self, from: oldData)
+    check(oldState.pendingTransition?.initialProportionFixSample == nil, "old state decodes")
+    reducer.ingest(sample(191, 70), into: &state)
+    check(state.pendingTransition?.firstNewWindowSample.observedAt == t.addingTimeInterval(191),
+          "expired correction is re-anchored")
+    try! store.save(state, scopeKey: scope)
+    state = try! store.load(scopeKey: scope)
+    reducer.ingest(sample(201, 70), into: &state)
+    check(state.current?.lastObservedUsedPercent == 70 && state.closed.isEmpty,
+          "fresh independent request confirms after restart")
+    check(state.anomalousObservations.map(\.observedAt) == [t.addingTimeInterval(10)],
+          "restart retains the original correction event")
+    try! store.save(state, scopeKey: scope)
+    check(try! store.load(scopeKey: scope) == state, "confirmed correction round trips")
+
+    var switched = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &switched)
+    reducer.ingest(sample(10, 70), into: &switched)
+    reducer.ingest(sample(20, 1, 604921), into: &switched) // drift 121s
+    check(switched.pendingTransition?.isProportionFix == false,
+          "a real forward reset supersedes the correction even with overlapping jitter")
+    check(switched.anomalousObservations.count == 1 && switched.closed.isEmpty,
+          "superseded correction keeps its original event")
+    reducer.ingest(sample(30, 2, 604921), into: &switched)
+    check(switched.closed.count == 1 && switched.current?.lastObservedUsedPercent == 2,
+          "new window still requires confirmation")
+
+    var backwards = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &backwards)
+    reducer.ingest(sample(10, 70), into: &backwards)
+    reducer.ingest(sample(20, 70, 604679), into: &backwards)
+    check(backwards.pendingTransition?.isProportionFix == true && backwards.current?.lastObservedUsedPercent == 72,
+          "backward reset is rejected without resolving the correction")
+    reducer.ingest(sample(30, 70), into: &backwards)
+    check(backwards.current?.lastObservedUsedPercent == 70, "later valid request confirms")
+
+    var longGap = QuotaCycleState()
+    reducer.ingest(sample(0, 72), into: &longGap)
+    reducer.ingest(sample(10, 70), into: &longGap)
+    reducer.ingest(sample(2000, 70), into: &longGap)
+    check(longGap.current?.lastObservedUsedPercent == 72, "long silence cannot confirm stale candidate")
+    reducer.ingest(sample(2010, 70), into: &longGap)
+    check(longGap.current?.lastObservedUsedPercent == 70 && longGap.closed.isEmpty,
+          "same reset may confirm after re-anchoring following a long silence")
+    print("PASS: proportionFixRestartAndWindowChange")
+
+case "proportionFixSixtyPolls":
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let sem = DispatchSemaphore(value: 0)
+    let recorder = SnapshotRecorder()
+    var writes = 0
+    var nowValue = t
+    let coordinator = QuotaCycleCoordinator(root: root, writer: { data, url in
+        writes += 1
+        try data.write(to: url, options: .atomic)
+    }, deliver: { snapshot in recorder.append(snapshot); sem.signal() }, now: { nowValue })
+    coordinator.activate(apiKey: "fake-correction-key", generation: 1)
+    awaitDelivery(sem, "activate correction")
+    coordinator.observe(sample(0, 72), apiKey: "fake-correction-key", generation: 1)
+    awaitDelivery(sem, "initial value")
+    let id = recorder.last!.current!.id
+    for step in 1...60 {
+        nowValue = t.addingTimeInterval(Double(step) * 10)
+        coordinator.observe(sample(Double(step) * 10, 70), apiKey: "fake-correction-key", generation: 1)
+        awaitDelivery(sem, "correction poll")
+    }
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: "fake-correction-key")
+    let disk = try! store.load(scopeKey: scope)
+    check(disk.current?.id == id && disk.current?.lastObservedUsedPercent == 70 && disk.closed.isEmpty,
+          "sixty polls persist the corrected same cycle")
+    check(disk.anomalousObservations.count == 1 && disk.current?.evidence.count == 3,
+          "sixty polls retain only one event and no redundant evidence")
+    check(writes == 4, "initial, candidate, confirmation and one heartbeat are the only writes")
+    print("PASS: proportionFixSixtyPolls")
+
 case "firstObservation":
     var state = QuotaCycleState()
     let reducer = makeReducer()
@@ -825,6 +1057,10 @@ case "browserKeepsPageOnNewRecords":
     check(browser.olderPage != 0, "new records must not jump back to the newest page")
     check(browser.visibleRange(total: ids.count).contains(13),
           "the selection stays visible after the record list changed")
+    let rendered = QuotaCycleBrowser.windowedRange(total: ids.count, windowSize: browser.windowSize,
+                                                    pageOffset: browser.olderPage)
+    check(browser.windowSize == 24 && rendered.contains(13),
+          "a pinned boundary record must remain in the rendered window")
     // A browser without a selection stays on the newest page.
     var fresh = QuotaCycleBrowser()
     fresh.noteRecordsChanged(chronologicalIDs: ids)

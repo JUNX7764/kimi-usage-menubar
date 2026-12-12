@@ -174,6 +174,13 @@ final class QuotaCycleStore {
             guard pending.firstNewWindowSample.isValid else {
                 throw QuotaCycleStoreError.corruptState("pending sample is invalid")
             }
+            if let original = pending.initialProportionFixSample {
+                guard pending.isProportionFix, original.isValid,
+                      original.requestStartedAt <= pending.firstNewWindowSample.requestStartedAt,
+                      original.observedAt <= pending.firstNewWindowSample.observedAt else {
+                    throw QuotaCycleStoreError.corruptState("pending original sample is invalid")
+                }
+            }
             guard state.current?.id == pending.previousCycleID else {
                 throw QuotaCycleStoreError.corruptState(
                     "pending transition references a missing cycle")

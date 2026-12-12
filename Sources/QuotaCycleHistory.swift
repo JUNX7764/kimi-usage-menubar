@@ -85,8 +85,8 @@ struct QuotaCycleState: Codable, Equatable {
     var lastObservation: QuotaObservation?
     var lastRequestStartedAt: Date?
     var pendingTransition: PendingQuotaTransition?
-    /// Candidate samples that were rolled back or superseded. They are kept as
-    /// abnormal evidence but never attributed to a confirmed cycle.
+    /// First samples of abnormal candidates, retained when rolled back,
+    /// superseded or confirmed as a same-cycle correction.
     var anomalousObservations: [QuotaObservation] = []
     var rejectedInvalidCount: Int = 0
     var rejectedOutOfOrderCount: Int = 0
@@ -101,10 +101,15 @@ struct PendingQuotaTransition: Codable, Equatable {
     var firstNewWindowSample: QuotaObservation
     var reason: QuotaCycleEnd
     var awaitingConfirmation: Bool
-    /// True when the candidate came from a same-reset proportion drop
-    /// (「额度回修」). Such a candidate can only resolve by rollback or by
-    /// being superseded by a real window change; it never confirms on its own.
+    /// True when the candidate came from a same-reset proportion drop.
     var isProportionFix: Bool
+    /// Original event when a fluctuating or expired correction is re-anchored.
+    /// Optional for compatibility with existing schema-1 history files.
+    var initialProportionFixSample: QuotaObservation? = nil
+
+    var originalSample: QuotaObservation {
+        initialProportionFixSample ?? firstNewWindowSample
+    }
 }
 
 struct QuotaCycleReducer {
@@ -156,9 +161,25 @@ struct QuotaCycleReducer {
             return
         }
 
-        // A long silence before the window change is an observation gap; the
-        // old segment closes immediately and the new one starts unknown.
-        let silence = sample.observedAt.timeIntervalSince(current.lastObservedAt)
+        // Candidate corrections do not overwrite the current record, but a
+        // valid old-window sample still proves that observation continued.
+        // For an already pending new window, its own recent observations
+        // likewise prevent a confirmation from becoming a fabricated gap.
+        // An unrelated window must never extend either continuity chain.
+        var lastContinuousAt = current.lastObservedAt
+        if let last = state.lastObservation {
+            let lastMatchesCurrent = abs(last.resetAt.timeIntervalSince(current.expectedResetAt)) <= policy.resetJitter
+            var samePendingWindow = false
+            if let pending = state.pendingTransition, !pending.isProportionFix {
+                let reset = pending.firstNewWindowSample.resetAt
+                samePendingWindow = abs(last.resetAt.timeIntervalSince(reset)) <= policy.resetJitter
+                    && abs(sample.resetAt.timeIntervalSince(reset)) <= policy.resetJitter
+            }
+            if lastMatchesCurrent || samePendingWindow {
+                lastContinuousAt = max(lastContinuousAt, last.observedAt)
+            }
+        }
+        let silence = sample.observedAt.timeIntervalSince(lastContinuousAt)
         if silence > policy.maximumContinuousGap {
             closeCurrentAsGap(with: sample, into: &state)
             return
@@ -167,7 +188,7 @@ struct QuotaCycleReducer {
         if let pending = state.pendingTransition {
             let candidateDrift = sample.resetAt
                 .timeIntervalSince(pending.firstNewWindowSample.resetAt)
-            if abs(candidateDrift) <= policy.resetJitter {
+            if !pending.isProportionFix && abs(candidateDrift) <= policy.resetJitter {
                 let delay = sample.observedAt
                     .timeIntervalSince(pending.firstNewWindowSample.observedAt)
                 if delay >= policy.confirmationMinDelay
@@ -190,7 +211,7 @@ struct QuotaCycleReducer {
             }
             if pending.isProportionFix {
                 // A real window change supersedes a proportion-fix candidate.
-                state.anomalousObservations.append(pending.firstNewWindowSample)
+                state.anomalousObservations.append(pending.originalSample)
                 state.pendingTransition = makeWindowCandidate(
                     from: sample, current: current, reason: nil)
                 state.lastObservation = sample
@@ -208,21 +229,51 @@ struct QuotaCycleReducer {
     // MARK: - Paths
 
     /// Same-reset sample. A meaningful proportion drop (>= meaningfulDrop)
-    /// with an unchanged reset stays an abnormal candidate instead of
-    /// silently overwriting the confirmed current cycle.
+    /// with an unchanged reset needs independent, consistent confirmation.
     private func ingestSameWindow(
         _ sample: QuotaObservation, into state: inout QuotaCycleState
     ) {
+        guard var current = state.current else { return }
+        if let pending = state.pendingTransition, pending.isProportionFix,
+           isMeaningfulDifference(current.lastObservedUsedPercent - sample.usedPercent) {
+            let first = pending.firstNewWindowSample
+            let delay = sample.observedAt.timeIntervalSince(first.observedAt)
+            // Overlapping requests are not independent, even if responses
+            // happen to arrive more than ten seconds apart.
+            guard sample.requestStartedAt >= first.observedAt,
+                  delay >= policy.confirmationMinDelay else {
+                state.lastObservation = sample
+                return
+            }
+            if delay > policy.confirmationMaxDelay
+                || isMeaningfulDifference(abs(sample.usedPercent - first.usedPercent)) {
+                var renewed = pending
+                renewed.initialProportionFixSample = pending.originalSample
+                renewed.firstNewWindowSample = sample
+                state.pendingTransition = renewed
+                state.lastObservation = sample
+                if delay > policy.confirmationMaxDelay { state.expiredCandidateCount += 1 }
+                return
+            }
+            state.anomalousObservations.append(pending.originalSample)
+            current.evidence.append(first)
+            current.evidence.append(sample)
+            current.lastObservedAt = sample.observedAt
+            current.lastObservedUsedPercent = sample.usedPercent
+            state.current = current
+            state.pendingTransition = nil
+            state.lastObservation = sample
+            return
+        }
         if let pending = state.pendingTransition {
             // Back to the old window: roll the candidate back, keep the
             // abnormal evidence, leave no fabricated closed cycle behind.
-            state.anomalousObservations.append(pending.firstNewWindowSample)
+            state.anomalousObservations.append(pending.originalSample)
             state.rollbackCount += 1
             state.pendingTransition = nil
         }
-        guard var current = state.current else { return }
         let drop = current.lastObservedUsedPercent - sample.usedPercent
-        if drop >= policy.meaningfulDrop {
+        if isMeaningfulDifference(drop) {
             state.pendingTransition = PendingQuotaTransition(
                 previousCycleID: current.id,
                 firstNewWindowSample: sample,
@@ -246,6 +297,12 @@ struct QuotaCycleReducer {
         current.evidence.append(sample)
         state.current = current
         state.lastObservation = sample
+    }
+
+    /// Decimal percentages can straddle the threshold by a few binary
+    /// floating-point ulps (for example 16.4 - 15.4).
+    private func isMeaningfulDifference(_ difference: Double) -> Bool {
+        difference >= policy.meaningfulDrop - 1e-9
     }
 
     /// A forward window change within the continuous-observation budget
@@ -302,7 +359,7 @@ struct QuotaCycleReducer {
         with sample: QuotaObservation, into state: inout QuotaCycleState
     ) {
         if let pending = state.pendingTransition {
-            state.anomalousObservations.append(pending.firstNewWindowSample)
+            state.anomalousObservations.append(pending.originalSample)
             state.pendingTransition = nil
         }
         guard var sealed = state.current else { return }
@@ -396,6 +453,9 @@ struct QuotaCycleSnapshot: Equatable {
     static let previewPendingFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged)],
         currentUsed: 36, pending: true)
+    static let previewCorrectionFixture: QuotaCycleSnapshot = makePreviewFixture(
+        closed: [(81, .natural), (72, .windowChanged)],
+        currentUsed: 72, pending: true, correction: true)
     /// 已加载但零记录：空态占位文案，不渲染图表、不伪造历史。
     static let previewEmptyFixture = QuotaCycleSnapshot(
         loaded: true, closed: [], current: nil,
@@ -405,6 +465,7 @@ struct QuotaCycleSnapshot: Equatable {
         closed usedEnds: [(used: Double, end: QuotaCycleEnd)],
         currentUsed: Double?,
         pending: Bool,
+        correction: Bool = false,
         base: Date = Date(timeIntervalSince1970: 1_763_000_000)
     ) -> QuotaCycleSnapshot {
         let day: TimeInterval = 24 * 60 * 60
@@ -461,10 +522,10 @@ struct QuotaCycleSnapshot: Equatable {
             if pending, let current {
                 pendingTransition = PendingQuotaTransition(
                     previousCycleID: current.id,
-                    firstNewWindowSample: evidence(-1200, 3, 14 * day),
+                    firstNewWindowSample: correction ? evidence(-1200, 70, 7 * day) : evidence(-1200, 3, 14 * day),
                     reason: .windowChanged,
                     awaitingConfirmation: true,
-                    isProportionFix: false)
+                    isProportionFix: correction)
             }
         }
         return QuotaCycleSnapshot(
@@ -515,7 +576,7 @@ struct QuotaCycleBrowser: Equatable {
     mutating func showNewerPage() { olderPage = max(0, olderPage - 1) }
 
     /// 「更早记录」: extend the browsable window by one initial batch. There
-    /// is no storage cap; the window only grows when the user asks.
+    /// is no storage cap. Preserve pinned records when the newest end moves.
     mutating func loadEarlier() { windowSize += initialWindow }
 
     /// The only reset trigger: switching the credential scope clears the
@@ -578,6 +639,9 @@ struct QuotaCycleBrowser: Equatable {
               let index = chronologicalIDs.firstIndex(of: selected) else { return }
         let total = chronologicalIDs.count
         let safeSize = max(1, pageSize)
+        // 固定在已加载窗口最早一轮时，新轮次会把它挤出窗口。同步扩展，
+        // 否则渲染层会把页码截回上一页，导致固定轮次从屏幕消失。
+        while total - index > windowSize { loadEarlier() }
         let pageOfSelected = (total - 1 - index) / safeSize
         if pageOfSelected != olderPage {
             olderPage = pageOfSelected

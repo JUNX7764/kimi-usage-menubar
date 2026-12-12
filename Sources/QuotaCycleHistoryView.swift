@@ -73,7 +73,7 @@ enum QuotaCyclePresentation {
             items.append(makeClosedItem(record))
         }
         if let current = snapshot.current {
-            items.append(makeCurrentItem(current, pending: snapshot.pendingTransition != nil))
+            items.append(makeCurrentItem(current, pending: snapshot.pendingTransition))
         }
         return items
     }
@@ -128,20 +128,19 @@ enum QuotaCyclePresentation {
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility)
     }
 
-    private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: Bool) -> QuotaCycleItem {
+    private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?) -> QuotaCycleItem {
         let start = dayLabel(record.inferredStartAt ?? record.firstObservedAt)
         let used = record.lastObservedUsedPercent
         let remaining = record.remainingAtLastObservation
         // 首轮开始时间为 reset 反推，标（约）；待确认候选只改文案，不加历史柱。
-        let title = pending
-            ? "\(start)–至今（约） · 窗口变化待确认"
-            : "\(start)–至今（约） · 当前轮次"
-        let value = pending
-            ? "最后观测已用 \(percent(used)) · 当前剩余 \(percent(remaining))"
+        let pendingText = pending.map { $0.isProportionFix ? "用量下调待确认" : "窗口变化待确认" }
+        let title = "\(start)–至今（约） · \(pendingText ?? "当前轮次")"
+        let value = pending != nil
+            ? "上次确认已用 \(percent(used)) · 当时剩余 \(percent(remaining))"
             : "已用 \(percent(used)) · 当前剩余 \(percent(remaining))"
-        let spokenState = pending ? "窗口变化待确认" : "当前轮次进行中"
+        let spokenState = pendingText ?? "当前轮次进行中"
         let accessibility = "\(startPrecision(record))，\(spokenState)，已用 \(percent(used))"
-            + "，当前剩余 \(percent(remaining))"
+            + (pending != nil ? "，当时剩余 " : "，当前剩余 ") + percent(remaining)
             + "，最后观测时间 \(fullLabel(record.lastObservedAt))"
         return QuotaCycleItem(
             id: record.id, startLabel: start, usedPercent: used,
@@ -254,10 +253,6 @@ final class QuotaCycleChartCanvas: NSView {
         let effective = effectiveID
         guard !frames.isEmpty else { return }
         let allLabels = labelFrames(in: bounds)
-        // 100% 刻度（对齐 GLM v1.5.3：图区左上角，9pt secondary；先画，槽体绘制在其上）
-        ("100%" as NSString).draw(at: NSPoint(x: 0, y: 0), withAttributes: [
-            .font: Self.dateFont, .foregroundColor: NSColor.secondaryLabelColor
-        ])
         for (index, (frame, item)) in zip(frames, items).enumerated() {
             let hovered = item.id == hoveredID
             let pinned = item.id == fallbackID && hoveredID == nil
@@ -461,8 +456,9 @@ final class QuotaCycleHistorySectionView: NSView {
         if expanded {
             if !model.loaded {
                 // 作用域切换/读取中：中性占位，绝不显示上一账号数据
-                let placeholder = QuotaCycleWidget.label("读取历史…", size: 11,
-                                                         color: .secondaryLabelColor)
+                let placeholder = QuotaCycleWidget.label(
+                    model.persistenceFailed ? "历史记录读取失败" : "读取历史…", size: 11,
+                    color: model.persistenceFailed ? RemainingColorTier.orange.color() : .secondaryLabelColor)
                 QuotaCycleWidget.addFullWidth(placeholder, to: root)
             } else if state.visibleItems.isEmpty {
                 // 空态：从首次成功读取后开始记录；不伪造历史柱
@@ -470,9 +466,9 @@ final class QuotaCycleHistorySectionView: NSView {
                     "从首次成功读取 7 天额度后开始记录", size: 11, color: .secondaryLabelColor)
                 QuotaCycleWidget.addFullWidth(placeholder, to: root)
             } else {
-                // 图例行（对齐 GLM v1.5.3）：左=「已用 / 距上限」文字图例，右=更早+翻页
+                // 上限放在图例行，避免满页时第一根柱遮住 100% 刻度。
                 let legendRow = QuotaCycleWidget.stack(orientation: .horizontal, alignment: .centerY, spacing: 10)
-                legendRow.addArrangedSubview(QuotaCycleWidget.label("已用 / 距上限", size: 10,
+                legendRow.addArrangedSubview(QuotaCycleWidget.label("已用 / 上限 100%", size: 10,
                     color: .secondaryLabelColor, wrapping: false))
                 legendRow.addArrangedSubview(QuotaCycleWidget.spacer())
                 // 行高固定：翻页/更早的单页隐藏不得改变卡片高度（短历史等高约束依赖）
@@ -525,9 +521,9 @@ final class QuotaCycleHistorySectionView: NSView {
                 forwardButton.setAccessibilityLabel("更新 6 个周期")
                 updateSelectionDisplay(hovering: nil)
             }
-            if model.persistenceFailed {
+            if model.loaded && model.persistenceFailed {
                 // 写盘失败：保留内存观测，明确提示未落盘（warning 语义色与日图同款橙）
-                let notice = QuotaCycleWidget.label("历史未保存：本进程继续记录，下次成功写入后自动清除",
+                let notice = QuotaCycleWidget.label("历史未保存，当前记录仅在本次运行中可见",
                                                     size: 11, color: RemainingColorTier.orange.color())
                 QuotaCycleWidget.addFullWidth(notice, to: root)
             }

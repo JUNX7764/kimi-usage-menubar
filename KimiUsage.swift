@@ -452,6 +452,8 @@ enum TokenAggregator {
         /// 已出现 usage.record 的 Work 文件，在追加后重扫以重新匹配镜像。
         var preferUsageRecord: Bool = false
         var scanRevision: Int? = nil
+        /// 已聚合日键的时区。每个文件独立记录，读取失败时保留旧标记，恢复后仍需重新归日。
+        var dayTimeZoneID: String?
         /// 文件身份指纹（contentModificationDate）：同 offset 的整文件替换（等长换内容、
         /// 更长换前缀）旧逻辑会漏算，mtime 变化即视为新内容强制重扫。零额外 I/O
         /// （resourceValues 已在扫描时取得）。旧缓存无该字段 → 首轮不命中 skip →
@@ -468,7 +470,9 @@ enum TokenAggregator {
 
         // 旧缓存 JSON 没有 cacheDays 键：合成 Decodable 会因缺键抛错并连带丢弃整个 ScanState
         // （Hermes/ZCode 历史快照随之丢失），因此显式解码并把缺字段按空值起。
-        private enum CodingKeys: String, CodingKey { case offset, days, modelDays, cacheDays, preferUsageRecord, scanRevision, mtime, inode }
+        private enum CodingKeys: String, CodingKey {
+            case offset, days, modelDays, cacheDays, preferUsageRecord, scanRevision, dayTimeZoneID, mtime, inode
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             offset = try c.decodeIfPresent(UInt64.self, forKey: .offset) ?? 0
@@ -477,6 +481,7 @@ enum TokenAggregator {
             cacheDays = try c.decodeIfPresent(CacheDays.self, forKey: .cacheDays) ?? [:]
             preferUsageRecord = try c.decodeIfPresent(Bool.self, forKey: .preferUsageRecord) ?? false
             scanRevision = try c.decodeIfPresent(Int.self, forKey: .scanRevision) ?? nil
+            dayTimeZoneID = try c.decodeIfPresent(String.self, forKey: .dayTimeZoneID)
             mtime = try c.decodeIfPresent(Date.self, forKey: .mtime) ?? nil
             inode = try c.decodeIfPresent(UInt64.self, forKey: .inode) ?? nil
         }
@@ -717,8 +722,9 @@ enum TokenAggregator {
     static func aggregateBothDetailed(persist: Bool = true) -> BothStats {
         lock.lock(); defer { lock.unlock() }
         var st = loadState()
-        let workScan = scan(roots: [sessionsRoot], kimiOnly: false, into: &st.work)
-        let cliScan = scan(roots: apiSessionsRoots, kimiOnly: true, into: &st.cli)
+        let calendar = Calendar.current
+        let workScan = scan(roots: [sessionsRoot], kimiOnly: false, calendar: calendar, into: &st.work)
+        let cliScan = scan(roots: apiSessionsRoots, kimiOnly: true, calendar: calendar, into: &st.cli)
         var hermesOK: Bool?   // nil = 未安装（state.db 不存在），不算失败
         let hermesInstalled = FileManager.default.fileExists(atPath: hermesDBPath)
         if hermesInstalled {
@@ -941,11 +947,12 @@ enum TokenAggregator {
     /// 已被删除的文件从状态中剔除（旧全量逻辑下删除即不再计入，保持一致）。
     /// 返回 (已安装 root 数, 成功枚举 root 数, 单文件读取失败数)：目录不存在 = 未安装；
     /// 单文件失败只计入 failedFiles 表达覆盖不完全，不置来源错误
-    static func scan(roots: [String], kimiOnly: Bool,
+    static func scan(roots: [String], kimiOnly: Bool, calendar: Calendar = .current,
                      into files: inout [String: FileScanState]) -> (installed: Int, enumerated: Int, okRoots: [String], failedFiles: Int) {
         let now = Date()
         let cutoff = now.addingTimeInterval(-retainSeconds)
-        let cutoffKey = dayString(from: cutoff)
+        let cutoffKey = dayString(from: cutoff, calendar: calendar)
+        let zoneID = calendar.timeZone.identifier
         var seen = Set<String>()
         var enumedRoots: [String] = []
         var installed = 0
@@ -992,7 +999,10 @@ enum TokenAggregator {
                 var st = files[path] ?? FileScanState()
                 // Work v6 / CLI v4：旧解析器可能跳过 CRLF 记录却已推进 offset，未变文件也要重建。
                 let revision = kimiOnly ? 4 : 6
-                // 文件只增不改：大小、修订与身份指纹（mtime + inode）四重一致才跳过
+                // 本地日归属可能随时区变化。复用或增量追加前先核对同一时区，否则从头解析。
+                // 只替换局部副本；读取失败时 files 仍保留旧快照，下轮可重试。
+                if st.dayTimeZoneID != zoneID { st = FileScanState() }
+                // 同一时区内，大小、修订与身份指纹（mtime + inode）四重一致才跳过
                 // （绝大多数文件走这里）；同 offset 的整文件替换（等长换内容）靠 mtime 识别，
                 // mtime 相同但 inode 变化（cp -p 保mtime 替换）靠 inode 识别
                 if st.offset == sizeU && st.scanRevision == revision && st.mtime == mtime && st.inode == inode {
@@ -1011,7 +1021,8 @@ enum TokenAggregator {
                 // 首次见到且 31 天未修改：不可能贡献近 30 天数据，记录大小与身份指纹后跳过
                 if st.offset == 0, st.days.isEmpty, st.modelDays.isEmpty, st.cacheDays.isEmpty,
                    let mtime, mtime < cutoff {
-                    st.offset = sizeU; st.scanRevision = revision; st.mtime = mtime; st.inode = inode
+                    st.offset = sizeU; st.scanRevision = revision; st.dayTimeZoneID = zoneID
+                    st.mtime = mtime; st.inode = inode
                     files[path] = st; continue
                 }
                 // 复位判定（按 inode 可用性分支）：
@@ -1033,6 +1044,7 @@ enum TokenAggregator {
                 // Work 的请求与用量可跨刷新追加，变更时重扫，避免丢失请求上下文。
                 let rebuild = st.scanRevision != revision || !kimiOnly
                 if rebuild { st = FileScanState() }
+                st.dayTimeZoneID = zoneID
                 let data: Data
                 do {
                     defer { try? fh.close() }
@@ -1054,9 +1066,10 @@ enum TokenAggregator {
                 guard let text else { failedFiles += 1; continue }
                 if kimiOnly {
                     let trusted = realRoot == trustedRoot
-                    parseLines(text, kimiOnly: true, cutoffKey: cutoffKey, allowMissingModel: trusted, into: &st)
+                    parseLines(text, kimiOnly: true, cutoffKey: cutoffKey, allowMissingModel: trusted,
+                               calendar: calendar, into: &st)
                 } else {
-                    parseWorkLines(text, cutoffKey: cutoffKey, into: &st)
+                    parseWorkLines(text, cutoffKey: cutoffKey, calendar: calendar, into: &st)
                 }
                 st.offset = consumed
                 st.scanRevision = revision
@@ -1347,7 +1360,8 @@ enum TokenAggregator {
 
     // 请求 ID / agent + turnStep 关联不依赖耗时，兼容工具执行导致延迟的双写。
     // 缺少请求上下文的旧日志，仍只匹配时间和位置邻近的事件。
-    static func parseWorkLines(_ text: String, cutoffKey: String, into st: inout FileScanState) {
+    static func parseWorkLines(_ text: String, cutoffKey: String, calendar: Calendar = .current,
+                               into st: inout FileScanState) {
         struct WorkRequest {
             let lineIndex: Int
             let milliseconds: Double
@@ -1473,7 +1487,7 @@ enum TokenAggregator {
         }
         let skip = Set(events.indices.filter { paired.contains($0) && events[$0].kind == "context.append_loop_event" }.map { events[$0].lineIndex })
         for event in events where !skip.contains(event.lineIndex) {
-            parseLineObject(event.object, kimiOnly: false, cutoffKey: cutoffKey, into: &st)
+            parseLineObject(event.object, kimiOnly: false, cutoffKey: cutoffKey, calendar: calendar, into: &st)
         }
         st.preferUsageRecord = events.contains { $0.kind == "usage.record" }
     }
@@ -1487,13 +1501,14 @@ enum TokenAggregator {
     /// 解析一批完整行，把 usage 按日累加进 st.days（解析逻辑与旧全量版一致）
     static func parseLines(_ text: String, kimiOnly: Bool,
                            cutoffKey: String, preferUsageRecord: Bool = false, allowMissingModel: Bool = false,
-                           into st: inout FileScanState) {
+                           calendar: Calendar = .current, into st: inout FileScanState) {
         for line in jsonLines(text) where line.contains("\"usage\"") {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { continue }
             parseLineObject(obj, kimiOnly: kimiOnly, cutoffKey: cutoffKey,
-                            preferUsageRecord: preferUsageRecord, allowMissingModel: allowMissingModel, into: &st)
+                            preferUsageRecord: preferUsageRecord, allowMissingModel: allowMissingModel,
+                            calendar: calendar, into: &st)
         }
     }
 
@@ -1501,7 +1516,7 @@ enum TokenAggregator {
     /// 走此入口避免"再序列化整行 → 再解析一遍"的双重开销（口径与 parseLines 完全一致）。
     static func parseLineObject(_ obj: [String: Any], kimiOnly: Bool,
                                 cutoffKey: String, preferUsageRecord: Bool = false, allowMissingModel: Bool = false,
-                                into st: inout FileScanState) {
+                                calendar: Calendar = .current, into st: inout FileScanState) {
         // Proma result 行的 modelUsage / 顶层 usage 都是全会话累计汇总，逐条 assistant 行已含每次调用。
         // 有些 result 没有 modelUsage，必须按 type 一并跳过，不能只判断 modelUsage 字段。
         if obj["modelUsage"] != nil { return }
@@ -1559,7 +1574,7 @@ enum TokenAggregator {
             else if let v = usage[k] as? Int { cacheCreation += Double(v) }
         }
 
-        let dayKey = dayString(from: t)
+        let dayKey = dayString(from: t, calendar: calendar)
         if dayKey >= cutoffKey {
             var day = st.days[dayKey] ?? [0, 0]
             day[0] += input
@@ -8504,6 +8519,47 @@ enum KimiOfflineRegression {
         }
     }
 
+    private static func verifyJSONLTimeZones(in root: URL) throws {
+        var east = Calendar(identifier: .gregorian)
+        east.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        var west = east
+        west.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+        let event = east.startOfDay(for: Date())
+        let eastDay = TokenAggregator.dayString(from: event, calendar: east)
+        let westDay = TokenAggregator.dayString(from: event, calendar: west)
+        let ms = Int64(event.timeIntervalSince1970 * 1000)
+        let row = #"{"type":"usage.record","time":\#(ms),"model":"k3","usage":{"inputCacheRead":5,"output":1}}"# + "\n"
+        for cli in [false, true] {
+            let dir = root.appendingPathComponent(cli ? "cli-zone" : "work-zone")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("wire.jsonl")
+            try row.write(to: file, atomically: true, encoding: .utf8)
+            var files: [String: TokenAggregator.FileScanState] = [:]
+            _ = TokenAggregator.scan(roots: [dir.path], kimiOnly: cli, calendar: east, into: &files)
+            let encoded = try ScanStateFile.encoded(files)
+            files = try JSONDecoder().decode([String: TokenAggregator.FileScanState].self, from: encoded)
+            try expect(files.values.first?.days == [eastDay: [5, 1]]
+                       && files.values.first?.dayTimeZoneID == east.timeZone.identifier,
+                       "scan lost the original time zone (cli=\(cli))")
+
+            _ = TokenAggregator.scan(roots: [dir.path], kimiOnly: cli, calendar: west, into: &files)
+            try expect(files.values.first?.days == [westDay: [5, 1]]
+                       && files.values.first?.modelDays == [westDay: ["k3": [5, 1]]]
+                       && files.values.first?.cacheDays == [westDay: ["k3": [5, 0]]],
+                       "unchanged JSONL kept the old day after a time zone change (cli=\(cli))")
+
+            // 切回原时区时文件已有追加，旧前缀和新尾部仍应归入同一天。
+            let append = try FileHandle(forWritingTo: file)
+            try append.seekToEnd()
+            try append.write(contentsOf: Data(row.utf8))
+            try append.close()
+            _ = TokenAggregator.scan(roots: [dir.path], kimiOnly: cli, calendar: east, into: &files)
+            try expect(files.values.first?.days == [eastDay: [10, 2]]
+                       && files.values.first?.cacheDays == [eastDay: ["k3": [10, 0]]],
+                       "appended JSONL mixed two time zones (cli=\(cli))")
+        }
+    }
+
     private static func verifyQuotaAndScanBoundaries() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let notices = UsagePanelModel.scanNotices(work: (nil, now, false, 0), cli: ("不可读", nil, true, 0))
@@ -8572,6 +8628,7 @@ enum KimiOfflineRegression {
             let resetDate = calendar.date(from: DateComponents(year: 2026, month: 11, day: 10, hour: 6, minute: 15))!
             try verifyQuotaAndScanBoundaries()
             try verifyJSONLLineEndings(in: root)
+            try verifyJSONLTimeZones(in: root)
             try expect(Fmt.resetDateTime(resetDate) == "11-10 周二 06:15", "reset weekday formatting changed")
             try expect(Fmt.dayTime(resetDate) == "11-10 06:15", "existing date formatting changed")
             try expect(Fmt.resetDateTime(nil).isEmpty, "missing reset date formatting changed")

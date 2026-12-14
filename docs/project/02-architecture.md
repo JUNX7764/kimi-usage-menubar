@@ -51,7 +51,7 @@ Kimi 桌面端配置 → 内存认证状态 → Kimi 远程接口 → 新鲜度�
 
 本地 JSONL / SQLite → 只读扫描与来源去重 → `scan-state-v6.json` → 今日、近 7 日、近 30 日及模型明细。
 
-JSONL 增量扫描按「offset + scanRevision + mtime + inode」四重身份指纹判定跳过与重扫：macOS 13.3+（`fileIdentifier` 可得）同 inode 变大走追加增量快路，inode 变化或等长原地改写清零重扫；13.0-13.2 回退为 mtime 整体复位（替换必重扫，接受追加全量重扫），正确性两分支一致。自检经 gate override 在同一二进制内双分支执行锁定。`TokenAggregator` 对各文件与来源执行原地单趟聚合，并在汇总时裁剪窗口外过期日期（含未变化缓存文件与卸载后 Hermes 的 `rowCacheDays`）。
+JSONL 扫描以 LF 字节为完整行边界，支持 LF 与 CRLF 混排。文件缓存分别记录日键对应的时区 ID，时区变化或旧缓存缺少 ID 时重新归日；单文件读取失败保留原时区标记与上次快照，恢复后重试。同一时区内，增量扫描按「offset + scanRevision + mtime + inode」四重身份指纹判定跳过与重扫：macOS 13.3+（`fileIdentifier` 可得）同 inode 变大走追加增量快路，inode 变化或等长原地改写清零重扫；13.0-13.2 回退为 mtime 整体复位（替换必重扫，接受追加全量重扫），正确性两分支一致。自检经 gate override 在同一二进制内双分支执行锁定。`TokenAggregator` 对各文件与来源执行原地单趟聚合，并在汇总时裁剪窗口外过期日期（含未变化缓存文件与卸载后 Hermes 的 `rowCacheDays`）。
 
 原始会话与数据库只读。ZCode 在同一只读事务中读取用量和缓存，任一路读取失败则缓存卡跳过该来源。扫描缓存进入聚合前校验数字对长度。目录遍历中途失败时，不清除该目录未枚举到的历史贡献。单个文件读取失败时，面板与命令行均提示来源和失败数量。
 

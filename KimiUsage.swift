@@ -990,9 +990,8 @@ enum TokenAggregator {
                     inode = nil
                 }
                 var st = files[path] ?? FileScanState()
-                // Work v5 / CLI v3：按请求关联模型及双写，并补齐平行缓存明细（cacheDays）；
-                // 旧缓存（无缓存明细）即使文件未变也全量重建，保证窗口内 cacheDays 无空洞。
-                let revision = kimiOnly ? 3 : 5
+                // Work v6 / CLI v4：旧解析器可能跳过 CRLF 记录却已推进 offset，未变文件也要重建。
+                let revision = kimiOnly ? 4 : 6
                 // 文件只增不改：大小、修订与身份指纹（mtime + inode）四重一致才跳过
                 // （绝大多数文件走这里）；同 offset 的整文件替换（等长换内容）靠 mtime 识别，
                 // mtime 相同但 inode 变化（cp -p 保mtime 替换）靠 inode 识别
@@ -1381,7 +1380,7 @@ enum TokenAggregator {
         }
         var requests: [String: WorkRequest] = [:]
         var events: [WorkEvent] = []
-        for (index, line) in text.split(separator: "\n").enumerated() {
+        for (index, line) in jsonLines(text).enumerated() {
             // 只解析请求和逐调用用量；subagent.completed 是子会话汇总，不能再次计入。
             guard line.contains("llm.request") || line.contains("usage.record")
                     || line.contains("context.append_loop_event") else { continue }
@@ -1479,12 +1478,17 @@ enum TokenAggregator {
         st.preferUsageRecord = events.contains { $0.kind == "usage.record" }
     }
 
+    /// Swift 的 CRLF 是单个 Character，按 "\n" 切分会把相邻对象拼在一起。
+    /// 仅接受 JSONL 的 LF / CRLF，不能按 isNewline 切开 JSON 字符串里的 Unicode 分隔符。
+    private static func jsonLines(_ text: String) -> [Substring] {
+        text.split { $0 == "\n" || $0 == "\r\n" }
+    }
+
     /// 解析一批完整行，把 usage 按日累加进 st.days（解析逻辑与旧全量版一致）
     static func parseLines(_ text: String, kimiOnly: Bool,
                            cutoffKey: String, preferUsageRecord: Bool = false, allowMissingModel: Bool = false,
                            into st: inout FileScanState) {
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true)
-        where line.contains("\"usage\"") {
+        for line in jsonLines(text) where line.contains("\"usage\"") {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { continue }
@@ -8468,6 +8472,38 @@ enum KimiOfflineRegression {
         }
     }
 
+    private static func verifyJSONLLineEndings(in root: URL) throws {
+        let now = Date()
+        let day = TokenAggregator.dayString(from: now)
+        let ms = Int64(now.timeIntervalSince1970 * 1000)
+        let usage = #"{"inputOther":8,"inputCacheRead":2,"output":1}"#
+        let record = #"{"type":"usage.record","time":\#(ms),"model":"k3","usage":\#(usage),"text":"a\#u{2028}b"}"#
+        let mirror = #"{"type":"context.append_loop_event","time":\#(ms),"event":{"usage":\#(usage)}}"#
+        for cli in [false, true] {
+            let dir = root.appendingPathComponent(cli ? "cli-crlf" : "work-crlf")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("wire.jsonl")
+            let complete = record + "\r\n" + mirror + "\r\n" + record + "\n"
+            try (complete + record + "\r").write(to: file, atomically: true, encoding: .utf8)
+            var files: [String: TokenAggregator.FileScanState] = [:]
+            _ = TokenAggregator.scan(roots: [dir.path], kimiOnly: cli, into: &files)
+            try expect(files.values.first?.offset == UInt64(complete.utf8.count)
+                       && files.values.first?.modelDays[day]?["k3"] == [20, 2]
+                       && files.values.first?.cacheDays[day]?["k3"] == [4, 0],
+                       "mixed CRLF/LF records lost, duplicated or read past the last LF (cli=\(cli))")
+
+            // 末尾的 CR 与下一批的 LF 拼成完整换行；重复扫描不能再计一次。
+            let append = try FileHandle(forWritingTo: file)
+            try append.seekToEnd()
+            try append.write(contentsOf: Data([0x0a]))
+            try append.close()
+            for _ in 0..<2 { _ = TokenAggregator.scan(roots: [dir.path], kimiOnly: cli, into: &files) }
+            try expect(files.values.first?.days[day] == [30, 3]
+                       && files.values.first?.cacheDays[day]?["k3"] == [6, 0],
+                       "split CRLF was not consumed exactly once (cli=\(cli))")
+        }
+    }
+
     private static func verifyQuotaAndScanBoundaries() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let notices = UsagePanelModel.scanNotices(work: (nil, now, false, 0), cli: ("不可读", nil, true, 0))
@@ -8535,6 +8571,7 @@ enum KimiOfflineRegression {
             calendar.timeZone = .current
             let resetDate = calendar.date(from: DateComponents(year: 2026, month: 11, day: 10, hour: 6, minute: 15))!
             try verifyQuotaAndScanBoundaries()
+            try verifyJSONLLineEndings(in: root)
             try expect(Fmt.resetDateTime(resetDate) == "11-10 周二 06:15", "reset weekday formatting changed")
             try expect(Fmt.dayTime(resetDate) == "11-10 06:15", "existing date formatting changed")
             try expect(Fmt.resetDateTime(nil).isEmpty, "missing reset date formatting changed")
@@ -10360,7 +10397,7 @@ enum KimiOfflineRegression {
                 legacyWork[key]?.modelDays = [TokenAggregator.dayString(from: Date()): ["旧模型": [999, 999]]]
             }
             _ = TokenAggregator.scan(roots: [workRoot], kimiOnly: false, into: &legacyWork)
-            try expect(legacyWork.values.first?.scanRevision == 5 && legacyWork.values.first.map(totals) == [35, 2]
+            try expect(legacyWork.values.first?.scanRevision == 6 && legacyWork.values.first.map(totals) == [35, 2]
                        && legacyWork.values.first?.modelDays.values.first?["旧模型"] == nil,
                        "v6 old revision was not rebuilt")
 
@@ -10368,11 +10405,11 @@ enum KimiOfflineRegression {
             // 全量重建，cacheDays 无空洞；>31 天未修改的新见文件仍走老文件跳过路径。
             var bumpWork = workFiles
             for key in bumpWork.keys {
-                bumpWork[key]?.scanRevision = 4
+                bumpWork[key]?.scanRevision = 5
                 bumpWork[key]?.cacheDays = [TokenAggregator.dayString(from: Date()): ["旧缓存": [999, 999]]]
             }
             _ = TokenAggregator.scan(roots: [workRoot], kimiOnly: false, into: &bumpWork)
-            try expect(bumpWork.values.allSatisfy { $0.scanRevision == 5 && $0.cacheDays["旧缓存"] == nil }
+            try expect(bumpWork.values.allSatisfy { $0.scanRevision == 6 && $0.cacheDays[modelDayKey]?["旧缓存"] == nil }
                        && bumpWork.values.contains { $0.cacheDays[modelDayKey]?["k3.1-pro"] == [20, 5] },
                        "revision bump must rebuild unchanged files and rebuild cacheDays without holes")
             var bumpCLI: [String: TokenAggregator.FileScanState] = [:]
@@ -10381,9 +10418,12 @@ enum KimiOfflineRegression {
             let cliBumpPath = cliBumpRoot + "/session.jsonl"
             try (try jsonLine(usageRecord) + "\n").write(toFile: cliBumpPath, atomically: true, encoding: .utf8)
             _ = TokenAggregator.scan(roots: [cliBumpRoot], kimiOnly: true, into: &bumpCLI)
-            for key in bumpCLI.keys { bumpCLI[key]?.scanRevision = 2 }
+            for key in bumpCLI.keys {
+                bumpCLI[key]?.scanRevision = 3
+                bumpCLI[key]?.cacheDays = [:]
+            }
             _ = TokenAggregator.scan(roots: [cliBumpRoot], kimiOnly: true, into: &bumpCLI)
-            try expect(bumpCLI.values.first?.scanRevision == 3
+            try expect(bumpCLI.values.first?.scanRevision == 4
                        && bumpCLI.values.first?.cacheDays[modelDayKey]?["k3.1-pro"] == [20, 5],
                        "CLI revision bump did not rebuild cacheDays")
             var staleFiles: [String: TokenAggregator.FileScanState] = [:]

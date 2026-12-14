@@ -2728,7 +2728,13 @@ struct UsagePanelModel: Equatable {
         var remaining: Int? { remainingRatio.map { Int(($0 * 100).rounded(.toNearestOrEven)) } }
         /// 匀速参考 T；nil = 当前窗口缺少可信计算条件，不绘制竖线。
         var pace: QuotaPace? = nil
+        var stale: Bool = false
         var notices: [Notice]
+
+        var remainingText: String {
+            guard let remainingRatio else { return "暂无数据" }
+            return "剩余 \(Fmt.pct(remainingRatio))"
+        }
 
         var paceDetail: String? {
             guard let remainingRatio, let pace else { return nil }
@@ -3534,6 +3540,7 @@ final class QuotaWindowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 4)
         let main = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+        main.identifier = NSUserInterfaceItemIdentifier("QuotaWindow.summary")
         main.heightAnchor.constraint(equalToConstant: 24).isActive = true
         let shortTitle = model.title.replacingOccurrences(of: "窗口", with: "")
         let title = PanelUI.label(shortTitle, size: 12, weight: .semibold, wrapping: false)
@@ -3542,7 +3549,7 @@ final class QuotaWindowView: NSView {
         let remainingColor = NSColor(name: nil) { appearance in
             RemainingColorTier(remaining: model.remaining).color(for: appearance)
         }
-        let remaining = PanelUI.label(Fmt.pct(model.remainingRatio),
+        let remaining = PanelUI.label(model.remainingText,
             size: 14, weight: .semibold, color: remainingColor,
             wrapping: false, monospacedDigits: true)
         remaining.setContentHuggingPriority(.required, for: .horizontal)
@@ -3562,11 +3569,17 @@ final class QuotaWindowView: NSView {
             toolTip = paceDetail
             main.toolTip = paceDetail
             progress.toolTip = paceDetail
-            progress.setAccessibilityElement(true)
-            progress.setAccessibilityRole(.staticText)
-            progress.setAccessibilityLabel("\(model.title)额度")
-            progress.setAccessibilityValue(paceDetail)
         }
+        // 每窗读一次完整摘要。参考线是装饰，没画线时也要读出余量或缺失状态。
+        var spoken = model.paceDetail ?? model.remainingText
+        if model.stale { spoken += "，上次结果已过期" }
+        else if model.remainingRatio == 0 { spoken += "，已用尽" }
+        main.setAccessibilityElement(true)
+        main.setAccessibilityRole(.staticText)
+        main.setAccessibilityLabel("\(shortTitle)额度")
+        main.setAccessibilityValue("\(spoken)，重置：\(model.resetText)")
+        main.setAccessibilityChildren([])
+        progress.setAccessibilityElement(false)
         PanelUI.addFullWidth(progress, to: root)
         for notice in PanelUI.notices(model.notices) {
             PanelUI.addFullWidth(notice, to: root)
@@ -3587,7 +3600,7 @@ final class QuotaSectionView: PanelCardView {
         if quotas.contains(where: { $0.pace != nil }) {
             let legend = PanelUI.label("│ 匀速参考", size: 10, color: .secondaryLabelColor, wrapping: false)
             legend.identifier = NSUserInterfaceItemIdentifier("QuotaHeader.paceLegend")
-            legend.toolTip = "参考线表示按剩余时间匀速使用时的剩余额度"
+            legend.toolTip = "竖线表示按时间匀速使用时应剩的额度"
             legend.setContentCompressionResistancePriority(.required, for: .horizontal)
             trailing.append(legend)
         }
@@ -4868,26 +4881,42 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("legend must hide only when every row has no marker")
         }
         guard !fields.contains(where: { $0.stringValue == "重置时间" }),
-              legend == nil || legend?.toolTip == "参考线表示按剩余时间匀速使用时的剩余额度" else {
+              legend == nil || legend?.toolTip == "竖线表示按时间匀速使用时应剩的额度" else {
             return fail("obsolete reset column header or missing pace legend tooltip")
         }
         let protectedTexts = Set(model.quotas.flatMap {
-            [$0.title.replacingOccurrences(of: "窗口", with: ""), Fmt.pct($0.remainingRatio), $0.resetText]
+            [$0.title.replacingOccurrences(of: "窗口", with: ""), $0.remainingText, $0.resetText]
         })
         for field in fields where field.identifier?.rawValue == "QuotaHeader.paceLegend"
             || protectedTexts.contains(field.stringValue) {
-            guard field.frame.width + 0.5 >= field.intrinsicContentSize.width else {
+            guard field.maximumNumberOfLines == 1,
+                  field.frame.width + 0.5 >= field.intrinsicContentSize.width else {
                 return fail("truncated text at \(panelWidth)pt: \(field.stringValue)")
             }
             if model.quotas.contains(where: { $0.resetText == field.stringValue }) {
                 guard field.toolTip == field.stringValue else { return fail("reset tooltip missing") }
             }
         }
-        let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
-        guard progressViews.count == 3 else { return fail("three two-line quota rows changed") }
+        let nodes = descendants(card)
+        let summaries = nodes.filter { $0.identifier?.rawValue == "QuotaWindow.summary" }
+        let progressViews = nodes.compactMap { $0 as? QuotaProgressView }
+        guard summaries.count == 3, progressViews.count == 3 else { return fail("three two-line quota rows changed") }
         card.layoutSubtreeIfNeeded()
         for (index, progress) in progressViews.enumerated() {
             let quota = model.quotas[index]
+            let summary = summaries[index]
+            let visible = descendants(summary).compactMap { ($0 as? NSTextField)?.stringValue }
+            guard visible.contains(quota.remainingText),
+                  abs(summary.bounds.height - 24) < 0.01,
+                  summary.isAccessibilityElement(),
+                  summary.accessibilityLabel() == "\(quota.title)额度",
+                  let spoken = summary.accessibilityValue() as? String,
+                  spoken.hasPrefix(quota.paceDetail ?? quota.remainingText),
+                  spoken.contains("上次结果已过期") == quota.stale,
+                  spoken.contains("已用尽") == (quota.remainingRatio == 0 && !quota.stale),
+                  !progress.isAccessibilityElement() else {
+                return fail("missing quota summary/accessibility or wrapped row \(index)")
+            }
             progress.layoutSubtreeIfNeeded()
             let frame = progress.convert(progress.bounds, to: card)
             guard abs(frame.minX - PanelCardView.contentInset) < 0.5,
@@ -4914,9 +4943,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 let expectedX = (progress.bounds.width - marker.width) * CGFloat(pace.referenceRatio)
                 guard abs(marker.minX - expectedX) < 0.01,
                       abs(progress.markerBorderWidthForTest - 1) < 0.01,
-                      progress.toolTip == quota.paceDetail,
-                      (progress.accessibilityValue() as? String) == quota.paceDetail else {
-                    return fail("marker position, border, tooltip or VoiceOver mismatch")
+                      progress.toolTip == quota.paceDetail else {
+                    return fail("marker position, border or tooltip mismatch")
                 }
             } else if progress.markerFrameForTest != nil {
                 return fail("degraded row unexpectedly drew marker")
@@ -7444,7 +7472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let pace = QuotaPace.make(remainingRatio: paceRemaining, reset: reset, now: now,
                                       duration: duration, error: error, stale: stale)
             return .init(title: title, resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
-                         remainingRatio: remaining, pace: pace, notices: notices)
+                         remainingRatio: remaining, pace: pace, stale: stale, notices: notices)
         }
         func section(_ values: [TokenStat?], notices: [UsagePanelModel.Notice]) -> UsagePanelModel.TokenSection {
             let names = ["今日", "近 7 天", "近 30 天"]
@@ -7706,6 +7734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 缺 reset / 过期 / 错误分别落在三行，全部无线且隐藏图例，其余额度与错误文案照常展示。
         if args.contains("--visual-preview-quota-pace-degraded") {
             usage.fiveHourReset = nil
+            usage.sevenDayUsed = 1   // 已过期的 0% 仍是上次结果，不播报为当前已用尽
             lastSevenDaySuccessAt = now.addingTimeInterval(-3_600)
             usage.monthError = "fixture monthly offline"
         }
@@ -8729,13 +8758,26 @@ enum KimiOfflineRegression {
         try expect(notices.count == 1 && notices[0].text.contains("API 客户端")
                    && notices[0].text.contains("已过期") && notices[0].text.contains("最后成功 --"),
                    "API-only failure showed a healthy Work timestamp")
-        for ratio in [0.0, 0.003, 0.007, 0.01, 1.0] {
-            let view = QuotaWindowView(model: .init(title: "5 小时", resetText: "--", remainingRatio: ratio, notices: []))
-            func texts(_ node: NSView) -> [String] {
-                if let label = node as? NSTextField { return [label.stringValue] }
-                return node.subviews.flatMap(texts)
-            }
-            try expect(texts(view).contains(Fmt.pct(ratio)), "quota label and menu bar disagree")
+        func quotaViews(_ node: NSView) -> [NSView] {
+            [node] + node.subviews.flatMap(quotaViews)
+        }
+        for (ratio, expected, spoken) in [
+            (nil, "暂无数据", "暂无数据"),
+            (0.0, "剩余 0%", "剩余 0%，已用尽"),
+            (0.003, "剩余 <1%", "剩余 <1%"),
+            (0.007, "剩余 <1%", "剩余 <1%"),
+            (0.01, "剩余 1%", "剩余 1%"),
+            (1.0, "剩余 100%", "剩余 100%")
+        ] as [(Double?, String, String)] {
+            let view = QuotaWindowView(model: .init(title: "5 小时", resetText: "时间未知",
+                                                   remainingRatio: ratio, notices: []))
+            let views = quotaViews(view)
+            let summary = views.first { $0.identifier?.rawValue == "QuotaWindow.summary" }
+            try expect(views.compactMap { ($0 as? NSTextField)?.stringValue }.contains(expected)
+                       && summary?.isAccessibilityElement() == true
+                       && summary?.accessibilityLabel() == "5 小时额度"
+                       && (summary?.accessibilityValue() as? String) == "\(spoken)，重置：时间未知",
+                       "quota must label \(expected) and speak \(spoken)")
         }
         try expect(Fmt.pct(0.003) == "<1%" && Fmt.pct(0) == "0%", "low and exhausted quotas indistinguishable")
 
@@ -9400,7 +9442,7 @@ enum KimiOfflineRegression {
                                           duration: duration, error: error, stale: stale)
                 return UsagePanelModel.Quota(title: title,
                     resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
-                    remainingRatio: remaining, pace: pace,
+                    remainingRatio: remaining, pace: pace, stale: stale,
                     notices: error.map { [UsagePanelModel.Notice(text: $0, level: .error)] } ?? [])
             }
             let paceRelations = [
@@ -9413,7 +9455,7 @@ enum KimiOfflineRegression {
             ]
             let paceDegraded = [
                 paceQuota("5 小时", remaining: 0.75, reset: nil, duration: QuotaPace.fiveHourDuration),
-                paceQuota("7 天", remaining: 0.5, reset: paceGeometryNow.addingTimeInterval(302_400),
+                paceQuota("7 天", remaining: 0, reset: paceGeometryNow.addingTimeInterval(302_400),
                           duration: QuotaPace.sevenDayDuration, stale: true),
                 paceQuota("月度", remaining: 0.25, reset: paceGeometryNow.addingTimeInterval(1_944_000),
                           duration: QuotaPace.monthDuration, error: "offline")
@@ -9452,25 +9494,37 @@ enum KimiOfflineRegression {
                     try expect(hasLegend == quotas.contains(where: { $0.pace != nil }),
                                "pace legend visibility wrong for \(fixtureName) at \(width)pt")
                     try expect(!fields.contains(where: { $0.stringValue == "重置时间" })
-                               && (legend == nil || legend?.toolTip == "参考线表示按剩余时间匀速使用时的剩余额度"),
+                               && (legend == nil || legend?.toolTip == "竖线表示按时间匀速使用时应剩的额度"),
                                "obsolete reset column header or missing pace legend tooltip")
                     let protectedTexts = Set(quotas.flatMap {
-                        [$0.title.replacingOccurrences(of: "窗口", with: ""), Fmt.pct($0.remainingRatio), $0.resetText]
+                        [$0.title.replacingOccurrences(of: "窗口", with: ""), $0.remainingText, $0.resetText]
                     })
                     for field in fields where field.identifier?.rawValue == "QuotaHeader.paceLegend"
                         || protectedTexts.contains(field.stringValue) {
-                        try expect(field.frame.width + 0.5 >= field.intrinsicContentSize.width,
+                        try expect(field.maximumNumberOfLines == 1
+                                   && field.frame.width + 0.5 >= field.intrinsicContentSize.width,
                                    "quota text truncated for \(fixtureName) at \(width)pt: \(field.stringValue)")
                         if quotas.contains(where: { $0.resetText == field.stringValue }) {
                             try expect(field.toolTip == field.stringValue, "reset tooltip missing")
                         }
                     }
-                    let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
-                    try expect(progressViews.count == 3,
+                    let nodes = descendants(card)
+                    let summaries = nodes.filter { $0.identifier?.rawValue == "QuotaWindow.summary" }
+                    let progressViews = nodes.compactMap { $0 as? QuotaProgressView }
+                    try expect(summaries.count == 3 && progressViews.count == 3,
                                "quota pace must keep three two-line rows at \(width)pt")
                     card.layoutSubtreeIfNeeded()
                     for (index, progress) in progressViews.enumerated() {
                         let quota = quotas[index]
+                        let summary = summaries[index]
+                        let spoken = summary.accessibilityValue() as? String ?? ""
+                        try expect(summary.isAccessibilityElement()
+                                   && summary.accessibilityLabel() == "\(quota.title)额度"
+                                   && spoken.hasPrefix(quota.paceDetail ?? quota.remainingText)
+                                   && spoken.contains("上次结果已过期") == quota.stale
+                                   && spoken.contains("已用尽") == (quota.remainingRatio == 0 && !quota.stale)
+                                   && !progress.isAccessibilityElement(),
+                                   "quota row lost accessible remaining/unknown/stale details")
                         progress.layoutSubtreeIfNeeded()
                         let frame = progress.convert(progress.bounds, to: card)
                         try expect(abs(frame.minX - PanelCardView.contentInset) < 0.5
@@ -9498,8 +9552,8 @@ enum KimiOfflineRegression {
                                        "marker position mismatch at \(fixtureName) row \(index)")
                             try expect(abs(progress.markerBorderWidthForTest - 1) < 0.01
                                        && progress.toolTip == quota.paceDetail
-                                       && (progress.accessibilityValue() as? String) == quota.paceDetail,
-                                       "marker border, tooltip or VoiceOver missing")
+                                       && summary.toolTip == quota.paceDetail,
+                                       "marker border or row tooltip missing")
                         } else {
                             try expect(progress.markerFrameForTest == nil,
                                        "invalid/degraded row must not draw a marker")

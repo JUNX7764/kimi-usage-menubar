@@ -1,11 +1,11 @@
 # KimiUsage 当前架构概览
 
-> 状态：当前架构摘要。最后核对：2026-12-12。
+> 状态：当前架构摘要。最后核对：2026-12-14。
 > 本文解释模块与边界，函数级行为以源码和测试为准。
 
 ## 1. 应用形态
 
-KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 Swift Package 依赖。凭据、网络、Token 聚合和面板控制仍在 `KimiUsage.swift`；额度周期历史已拆入 `Sources/QuotaCycle*.swift`，悬停开合逻辑拆入 `Sources/PanelHover.swift`，唯一顶层入口为根目录 `main.swift`。面板使用原生 `NSPopover`，不是 SwiftUI 面板。
+KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 Swift Package 依赖。凭据、网络、Token 聚合和面板控制仍在 `KimiUsage.swift`；额度周期历史已拆入 `Sources/QuotaCycle*.swift`，匀速参考纯计算拆入 `Sources/QuotaPace.swift`，Godwit/Power Tools 采集位于 `Sources/ClientUsage.swift`，悬停开合逻辑拆入 `Sources/PanelHover.swift`，唯一顶层入口为根目录 `main.swift`。面板使用原生 `NSPopover`，不是 SwiftUI 面板。
 
 应用身份保持为：
 
@@ -19,7 +19,8 @@ KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 S
 |---|---|
 | `CredStore` | 读取 Kimi 桌面端配置；月度认证续期时合并并原子写回 |
 | `Fetcher` | 查询 5 小时、7 天、月度额度与账号信息；Transport 可注入，401 续期重试支持离线测试 |
-| `TokenAggregator` | 汇总 Kimi Work、Kimi Code、ZCode、Proma、Claude Code、Hermes 等本地用量 |
+| `QuotaPace` | 三窗口匀速参考纯计算：显式 `now`、固定窗口秒数、0.001 量化、异常无线与原始比例比较说明 |
+| `TokenAggregator` | 汇总 Kimi Work、Kimi Code、ZCode、Proma、Claude Code、Hermes、Godwit、Power Tools 的本地用量 |
 | `UpdateChecker` | 检查 GitHub Release 和更新资产 |
 | `UpdateProgressController` | 后台更新、进度恢复和错误展示 |
 | `UsagePanelController` | 原生 Popover、额度与模型明细交互、周期浏览状态、卡片布局（`KimiPanelLayout` 显隐/排序）、⚙ 面板设置菜单与面板背景样式（纯色/液态玻璃/经典毛玻璃）；`PanelRootView` 承接面板窗口内 ⌘Q 兜底 |
@@ -43,15 +44,19 @@ Kimi 桌面端配置 → 内存认证状态 → Kimi 远程接口 → 新鲜度�
 
 401 续期是当前配置写回路径。写回必须保留客户端并发轮换结果、原子替换和仅所有者权限；认证字段不得写入日志、缓存、测试或提交。应用与 `--once` 共用分窗口响应合并，月度备援在汇合后统一处理。月度正源失败而 Kimi Code 新格式响应带有效备援值（`monthUsedFallback`）时，同步推进 `lastMonthSuccessAt`。ISO 时间解析（`ISO.parse`）加锁互斥，按日分桶键基于线程安全的公历 `Calendar`。快轮刷新缓存面板模型以跳过无变化重建，`status.json` 通过单趟指纹剔除 `lastAttemptAt` 控制写盘节奏。
 
+匀速参考不新增数据流或调度：`rebuildMenu` 的统一 `now` + 已合并的三窗口 `used/reset/error/stale` → `QuotaPace.make` → 可选 `UsagePanelModel.Quota.pace` → 原生两行额度卡。参考 `T=(reset-now)/duration`，5h/7d/月度固定 18000/604800/2592000 秒，量化到 0.001 后才进入面板等值比较；月度备援只经合并后的 `monthReset` 进入。缺值、非法值、到期、超窗、错误或过期一律 nil。每窗 24pt 上行放标题、剩余百分比和 reset，下行是独立占满卡片内容宽度的进度条，卡头无「重置时间」列头。视图以原始剩余 R 填充，8pt 轨道居中于 14pt 画布，4pt 参考线以 `labelColor` 实芯加 1pt `windowBackgroundColor` 边框在端点完整显示；tooltip/VoiceOver 的差值使用原始 R，`<1%` 不当作零。
+
 ### 额度周期历史
 
 本次有效 7 天额度响应 → 样本 gate → 凭据加盐作用域与代际 → 串行状态机/持久化 → typed 快照 → 原生单槽卡片。只复用现有 10 秒额度请求，不读取慢轮账号信息、不使用 merged 旧值、不从本地 Token 反推。完整口径见 `17-quota-cycle-history.md`。
 
 ### 本地 Token
 
-本地 JSONL / SQLite → 只读扫描与来源去重 → `scan-state-v6.json` → 今日、近 7 日、近 30 日及模型明细。
+本地 JSONL / JSON / SQLite → 只读扫描与来源去重 → `scan-state-v6.json` → 今日、近 7 日、近 30 日及模型明细。
 
 JSONL 增量扫描按「offset + scanRevision + mtime + inode」四重身份指纹判定跳过与重扫：macOS 13.3+（`fileIdentifier` 可得）同 inode 变大走追加增量快路，inode 变化或等长原地改写清零重扫；13.0-13.2 回退为 mtime 整体复位（替换必重扫，接受追加全量重扫），正确性两分支一致。自检经 gate override 在同一二进制内双分支执行锁定。`TokenAggregator` 对各文件与来源执行原地单趟聚合，并在汇总时裁剪窗口外过期日期（含未变化缓存文件与卸载后 Hermes 的 `rowCacheDays`）。
+
+`Sources/ClientUsage.swift` 每轮替换 Godwit 和 Power Tools 的用量快照，扫描状态只持久化这两个来源的按日模型总量。Godwit 单条只读 SQL 同时取用量和缓存，不叠加会话累计。Power Tools 只解码直连 API 外部代理的统计字段，按会话文件名与轮次 ID 去重，跳过 Claude 等桥接后端和宿主用量镜像。没有外部代理目录属于正常情况，面板注明未覆盖的功能。两个来源的缓存分子、分母只在当轮读取成功时一起加入。
 
 原始会话与数据库只读。ZCode 在同一只读事务中读取用量和缓存，任一路读取失败则缓存卡跳过该来源。扫描缓存进入聚合前校验数字对长度。目录遍历中途失败时，不清除该目录未枚举到的历史贡献。单个文件读取失败时，面板与命令行均提示来源和失败数量。
 

@@ -43,7 +43,7 @@ private func tokenSummary(_ stat: TokenStat) -> String {
 }
 
 if cliArgs.contains("--tokens-once") {
-    // 纯本地验收：不读凭据、不联网、不写扫描状态，只打印两类 token 统计。
+    // 纯本地验收：不读凭据、不联网、不写扫描状态，打印分组和逐工具统计。
     let detailed = TokenAggregator.aggregateBothDetailed(persist: false)
     let diagnostics = detailed.scanDiagnostics
     diagnostics.forEach { print($0) }
@@ -54,6 +54,16 @@ if cliArgs.contains("--tokens-once") {
     }
     printTokens("work", detailed.work)
     printTokens("api", detailed.cli)
+    for tool in detailed.tools where tool.installed || !tool.modelDays.isEmpty {
+        let windows = tool.windows(now: detailed.asOf)
+        if windows.month.total > 0 {
+            printTokens(tool.id.displayName, windows)
+        }
+        if !tool.ok { print("\(tool.id.displayName): read failed") }
+        if tool.id == .powerTools && tool.installed {
+            print("Power Tools: direct API workers only. Translation, prediction and prompt enhancement excluded.")
+        }
+    }
     exit(diagnostics.isEmpty ? 0 : 1)
 }
 

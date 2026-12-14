@@ -485,6 +485,8 @@ enum TokenAggregator {
         var work: [String: FileScanState] = [:]   // Kimi Work 本地会话
         var cli: [String: FileScanState] = [:]    // API 客户端（仅 Kimi 模型）
         var hermes: HermesState?                  // hermes（sqlite 快照差分）
+        var godwitModelDays: ModelDays?
+        var powerToolsModelDays: ModelDays?
         var zcodeDays: [String: [Double]]?         // 最近一次成功快照（兼容旧调用）
         var zcodeModelDays: ModelDays?             // 同一快照的模型维度
     }
@@ -660,6 +662,8 @@ enum TokenAggregator {
             }
             result.hermes = hermes
         }
+        if result.godwitModelDays?.values.allSatisfy(valid) == false { result.godwitModelDays = nil }
+        if result.powerToolsModelDays?.values.allSatisfy(valid) == false { result.powerToolsModelDays = nil }
         if let days = result.zcodeDays, !valid(days) { result.zcodeDays = nil }
         if let days = result.zcodeModelDays, !days.values.allSatisfy(valid) {
             result.zcodeModelDays = nil  // 仍有合法旧版总量时沿用「未知模型」回退。
@@ -705,7 +709,7 @@ enum TokenAggregator {
         var mergedDays: ModelDays
         var daily: [String: [Double]]
         var tools: [ToolStats]
-        /// 缓存命中卡装配快照（六源；zcode 缓存读取失败 → 该源 (input, cache) 同退）
+        /// 缓存命中卡装配快照（逐源；zcode 缓存读取失败 → 该源 (input, cache) 同退）
         var cache: CacheSnapshot
 
         var scanDiagnostics: [String] {
@@ -753,6 +757,9 @@ enum TokenAggregator {
             hermesSnapshot.pruneDays(cutoffKey: cutoffKey)
             st.hermes = hermesSnapshot
         }
+        let clients = readClients(home: NSHomeDirectory(), state: &st,
+                                  cutoff: aggNow.addingTimeInterval(-retainSeconds), now: aggNow)
+        let installedClients = clients.filter { $0.tool.installed }
         state = st
         if persist { saveState(st) }
         // 旧缓存没有模型维度时保留总量并归入未知模型；数据库恢复后会自动替换为真实模型。
@@ -776,7 +783,7 @@ enum TokenAggregator {
         let promaToolCacheDays = cliPartition.toolCacheDays[.proma] ?? [:]
         let claudeToolModelDays = cliPartition.toolModelDays[.claude] ?? [:]
         let claudeToolCacheDays = cliPartition.toolCacheDays[.claude] ?? [:]
-        // v1.5 用量洞察：逐工具贡献（Work + 5 类 API 客户端），与上方窗口同一扫描快照。
+        // v1.5 用量洞察：逐工具贡献（Work + 各类 API 客户端），与上方窗口同一扫描快照。
         var tools: [ToolStats] = [
             fileToolStats(id: .work, roots: [sessionsRoot], okRoots: workScan.okRoots, modelDays: workToolModelDays),
             fileToolStats(id: .cli, roots: [apiSessionsRoots[0]], okRoots: cliScan.okRoots, modelDays: cliToolModelDays),
@@ -794,9 +801,10 @@ enum TokenAggregator {
         } else if let cached = uninstalledCacheTool(id: .zcode, modelDays: zcodeModels) {
             tools.append(cached)
         }
+        tools.append(contentsOf: clients.map(\.tool))
         var mergedDays: ModelDays = [:]
         for tool in tools { mergeModelDays(into: &mergedDays, from: tool.modelDays) }
-        // 缓存命中卡 v2（六源各自成对）：文件源按 root 分区（与 fileToolStats 同款前缀规则），
+        // 缓存命中卡 v2（各源分别配对）：文件源按 root 分区（与 fileToolStats 同款前缀规则），
         // 分子 cacheDays 与分母 modelDays 同区拆，防来源行分子分母错位；Hermes 来自同一段行
         // 快照；ZCode 缓存读取失败 → 该源 (input, cache) 同退（整体缺席，不静默造 0）。
         // 「整体」= 保留源合并，数学与 v1 全源合并一致（self-test 有 parity 断言）。
@@ -812,13 +820,20 @@ enum TokenAggregator {
             cacheSources.append(CacheSnapshot.SourcePair(id: .zcode, modelDays: zcodeModels,
                                                          cacheDays: zcodeCacheDays))
         }
+        for client in clients {
+            if let cache = client.cache {
+                cacheSources.append(.init(id: client.tool.id, modelDays: client.tool.modelDays, cacheDays: cache))
+            }
+        }
         let cacheSnapshot = assembleCacheSnapshot(sources: cacheSources)
         var cliAllModelDays = cliPartition.allModelDays
         mergeModelDays(into: &cliAllModelDays, from: extraModels)
+        for client in clients { mergeModelDays(into: &cliAllModelDays, from: client.tool.modelDays) }
         return BothStats(
             asOf: aggNow, workDays: workPartition.allModelDays, cliDays: cliAllModelDays,
             workError: sourceError(installed: workScan.installed, enumerated: workScan.enumerated, hermesOK: nil),
-            cliError: sourceError(installed: cliScan.installed, enumerated: cliScan.enumerated,
+            cliError: sourceError(installed: cliScan.installed + installedClients.count,
+                                  enumerated: cliScan.enumerated + installedClients.filter { $0.tool.ok }.count,
                                   hermesOK: hermesOK, zcodeOK: zcodeOK),
             workFailedFiles: workScan.failedFiles,
             cliFailedFiles: cliScan.failedFiles,
@@ -1314,7 +1329,7 @@ enum TokenAggregator {
     }
 
     /// 缓存卡装配（纯函数，可离线断言）：分子与分母必须同源。
-    /// v2 按源保留快照对（六源各自成对，与「工具明细」同款 root 分区）：文件源分子分母来自
+    /// v2 按源保留快照对（各源分别配对，与「工具明细」同款 root 分区）：文件源分子分母来自
     /// 同一 FileScanState 按 root 拆分（cacheDays 与 modelDays 同区拆，防分子分母错位），
     /// Hermes 来自同一段行快照；ZCode sibling reader 失败（nil）→ 该源整体缺席
     /// （input 与 cache 同退，防「新分子配旧分母」错位），其余来源照常渲染，不静默造 0。
@@ -1713,9 +1728,9 @@ enum TokenAggregator {
 
     // MARK: 逐工具维度（v1.5 用量洞察）
 
-    /// 面板「工具明细」的来源维度：Work 与 5 类 API 客户端各自独立聚合。
+    /// 面板「工具明细」的来源维度：Work 与各类 API 客户端各自独立聚合。
     enum ToolID: String, CaseIterable {
-        case work, cli, proma, claude, hermes, zcode
+        case work, cli, proma, claude, hermes, zcode, godwit, powerTools
 
         var displayName: String {
             switch self {
@@ -1725,6 +1740,8 @@ enum TokenAggregator {
             case .claude: return "Claude Code"
             case .hermes: return "Hermes"
             case .zcode: return "ZCode"
+            case .godwit: return "Godwit"
+            case .powerTools: return "Power Tools"
             }
         }
 
@@ -1737,6 +1754,8 @@ enum TokenAggregator {
             case .claude: return .systemOrange
             case .hermes: return .systemPurple
             case .zcode: return .systemGreen
+            case .godwit: return .systemPink
+            case .powerTools: return .systemBrown
             }
         }
     }
@@ -2707,7 +2726,16 @@ struct UsagePanelModel: Equatable {
         var resetText: String
         var remainingRatio: Double?
         var remaining: Int? { remainingRatio.map { Int(($0 * 100).rounded(.toNearestOrEven)) } }
+        /// 匀速参考 T；nil = 当前窗口缺少可信计算条件，不绘制竖线。
+        var pace: QuotaPace? = nil
         var notices: [Notice]
+
+        var paceDetail: String? {
+            guard let remainingRatio, let pace else { return nil }
+            return pace.detail(remainingRatio: remainingRatio,
+                               remainingText: Fmt.pct(remainingRatio),
+                               referenceText: Fmt.pct(pace.referenceRatio))
+        }
     }
     struct TokenModel: Equatable {
         var name: String
@@ -2786,7 +2814,7 @@ struct UsagePanelModel: Equatable {
     }
     struct CacheSection: Equatable {
         var periods: [CachePeriodRows] // [今日, 近 7 天, 近 30 天]；每段「整体」行恒置顶
-        /// 由六源快照对预计算三窗口行（v2 来源行结构）。分母复用现有聚合的各模型窗口 input
+        /// 由各源快照对预计算三窗口行（v2 来源行结构）。分母复用现有聚合的各模型窗口 input
         /// （与「用量情况」同源，不重算）；input ≤ 0 不进任何行（除零守卫，也不出行）；
         /// 窗口内 cache_read == 0 且 cache_creation == 0 → 「—」（区分「无缓存证据」与「0% 命中」）；
         /// 零用量源不显示行；来源行按窗口 input 降序（tie 按 ToolID 固定序）；
@@ -3418,40 +3446,85 @@ final class PlanTagView: NSView {
 }
 
 final class QuotaProgressView: NSView {
-    var remaining: Int? { didSet { needsLayout = true; needsDisplay = true } }
-    private let fill = CALayer()
+    static let trackHeight: CGFloat = 8
+    static let canvasHeight: CGFloat = 14
+    static let markerWidth: CGFloat = 4
 
-    init(remaining: Int?) {
-        self.remaining = remaining
+    private let remainingRatio: Double?
+    private let pace: QuotaPace?
+    private let track = CALayer()
+    private let fill = CALayer()
+    private let paceMarker = CALayer()
+
+    init(remainingRatio: Double?, pace: QuotaPace?) {
+        self.remainingRatio = remainingRatio
+        self.pace = pace
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = 4
-        layer?.masksToBounds = true
-        fill.cornerRadius = 4
-        layer?.addSublayer(fill)
-        heightAnchor.constraint(equalToConstant: 8).isActive = true
+        // 竖线可在 0%/100% 端点完整显示，不能用轨道圆角裁掉。
+        layer?.masksToBounds = false
+        track.cornerRadius = Self.trackHeight / 2
+        track.masksToBounds = true
+        fill.cornerRadius = Self.trackHeight / 2
+        track.addSublayer(fill)
+        layer?.addSublayer(track)
+        paceMarker.cornerRadius = 1
+        paceMarker.borderWidth = 1
+        if pace != nil { layer?.addSublayer(paceMarker) }
+        heightAnchor.constraint(equalToConstant: Self.canvasHeight).isActive = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private var roundedRemaining: Int? {
+        remainingRatio.map { Int(($0 * 100).rounded(.toNearestOrEven)) }
+    }
 
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
-            fill.backgroundColor = RemainingColorTier(remaining: remaining).color(for: effectiveAppearance).cgColor
+            track.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+            fill.backgroundColor = RemainingColorTier(remaining: roundedRemaining)
+                .color(for: effectiveAppearance).cgColor
+            // 对齐 Codex/GLM：label 实芯 + windowBackground 1pt 外缘，跨轨道与填充保持可辨。
+            paceMarker.backgroundColor = NSColor.labelColor.cgColor
+            paceMarker.borderColor = NSColor.windowBackgroundColor.cgColor
         }
     }
     override func layout() {
         super.layout()
-        let value = CGFloat(max(0, min(100, remaining ?? 0))) / 100
+        let validRemaining = remainingRatio.flatMap {
+            $0.isFinite && (0...1).contains($0) ? CGFloat($0) : nil
+        }
+        let trackY = (bounds.height - Self.trackHeight) / 2
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * value, height: bounds.height)
+        track.frame = CGRect(x: 0, y: trackY, width: bounds.width, height: Self.trackHeight)
+        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * (validRemaining ?? 0),
+                            height: Self.trackHeight)
+        if let pace {
+            // 以竖线中心在 [w/2, width-w/2] 内移动，0%/100% 都保留完整 4pt 宽度。
+            let travel = max(0, bounds.width - Self.markerWidth)
+            paceMarker.frame = CGRect(x: travel * CGFloat(pace.referenceRatio), y: 0,
+                                      width: Self.markerWidth, height: Self.canvasHeight)
+        }
         CATransaction.commit()
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
+    }
+
+    /// 进度条与参考线都是装饰；tooltip 由整行承载，不把鼠标命中截留在子视图。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    // 离线自检和原生预览共用真实图层几何，不用截图目测替代断言。
+    var trackFrameForTest: CGRect { track.frame }
+    var fillFrameForTest: CGRect { fill.frame }
+    var markerFrameForTest: CGRect? { pace == nil ? nil : paceMarker.frame }
+    var markerBorderWidthForTest: CGFloat { paceMarker.borderWidth }
+    var markerColorsForTest: (background: CGColor?, border: CGColor?) {
+        (paceMarker.backgroundColor, paceMarker.borderColor)
     }
 }
 
@@ -3461,10 +3534,10 @@ final class QuotaWindowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 4)
         let main = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+        main.heightAnchor.constraint(equalToConstant: 24).isActive = true
         let shortTitle = model.title.replacingOccurrences(of: "窗口", with: "")
         let title = PanelUI.label(shortTitle, size: 12, weight: .semibold, wrapping: false)
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
-        title.widthAnchor.constraint(equalToConstant: 43).isActive = true
         main.addArrangedSubview(title)
         let remainingColor = NSColor(name: nil) { appearance in
             RemainingColorTier(remaining: model.remaining).color(for: appearance)
@@ -3472,22 +3545,29 @@ final class QuotaWindowView: NSView {
         let remaining = PanelUI.label(Fmt.pct(model.remainingRatio),
             size: 14, weight: .semibold, color: remainingColor,
             wrapping: false, monospacedDigits: true)
-        // 保留两位百分比时的对齐宽度；100% 按实际文字宽度扩展，避免百分号被截断。
-        remaining.widthAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
         remaining.setContentHuggingPriority(.required, for: .horizontal)
         remaining.setContentCompressionResistancePriority(.required, for: .horizontal)
         main.addArrangedSubview(remaining)
-        let progress = QuotaProgressView(remaining: model.remaining)
-        progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
-        progress.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        main.addArrangedSubview(progress)
-        let reset = PanelUI.label(model.resetText, size: 12, weight: .semibold,
+        main.addArrangedSubview(PanelUI.spacer())
+        let reset = PanelUI.label(model.resetText, size: 12, color: .secondaryLabelColor,
             wrapping: false, monospacedDigits: true)
         reset.alignment = .right
+        reset.toolTip = model.resetText
         reset.setContentHuggingPriority(.required, for: .horizontal)
         reset.setContentCompressionResistancePriority(.required, for: .horizontal)
         main.addArrangedSubview(reset)
         PanelUI.addFullWidth(main, to: root)
+        let progress = QuotaProgressView(remainingRatio: model.remainingRatio, pace: model.pace)
+        if let paceDetail = model.paceDetail {
+            toolTip = paceDetail
+            main.toolTip = paceDetail
+            progress.toolTip = paceDetail
+            progress.setAccessibilityElement(true)
+            progress.setAccessibilityRole(.staticText)
+            progress.setAccessibilityLabel("\(model.title)额度")
+            progress.setAccessibilityValue(paceDetail)
+        }
+        PanelUI.addFullWidth(progress, to: root)
         for notice in PanelUI.notices(model.notices) {
             PanelUI.addFullWidth(notice, to: root)
         }
@@ -3497,15 +3577,21 @@ final class QuotaWindowView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// 三个额度窗口与各自异常状态组成一张完整卡片；单行布局、文案和语义色保持原样。
+/// 三个额度窗口与各自异常状态组成一张完整卡片；每窗上行为标题/余量/重置，下行为全宽进度条。
 final class QuotaSectionView: PanelCardView {
     init(quotas: [UsagePanelModel.Quota]) {
         super.init()
         contentStack.spacing = 6
-        // 卡片头部沿用共享头部工厂（14pt 图标 + 13pt 标题）；"重置时间"继续右对齐充当列头。
-        let resetLabel = PanelUI.label("重置时间", size: 10, color: .secondaryLabelColor, wrapping: false)
-        resetLabel.alignment = .right
-        let heading = PanelUI.cardHeader(icon: "stopwatch", title: KimiPanelCardID.quota.title, trailing: [resetLabel])
+        // 对齐 Codex/GLM：卡头不设置“重置时间”列头，仅在至少一窗有线时展示图例。
+        var trailing: [NSView] = []
+        if quotas.contains(where: { $0.pace != nil }) {
+            let legend = PanelUI.label("│ 匀速参考", size: 10, color: .secondaryLabelColor, wrapping: false)
+            legend.identifier = NSUserInterfaceItemIdentifier("QuotaHeader.paceLegend")
+            legend.toolTip = "参考线表示按剩余时间匀速使用时的剩余额度"
+            legend.setContentCompressionResistancePriority(.required, for: .horizontal)
+            trailing.append(legend)
+        }
+        let heading = PanelUI.cardHeader(icon: "stopwatch", title: KimiPanelCardID.quota.title, trailing: trailing)
         PanelUI.addFullWidth(heading, to: contentStack)
         for (index, quota) in quotas.enumerated() {
             let view = QuotaWindowView(model: quota)
@@ -4268,6 +4354,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 + view.subviews.flatMap { labels($0) }
         }
         guard isOpen, usageExpanded, briefExpanded else { return false }
+        if toolsExpanded, model?.tools.periods.first?.isEmpty == false {
+            contentController.view.layoutSubtreeIfNeeded()
+            let toolLabels = allViews(stack).compactMap { $0 as? NSTextField }
+            for name in ["Power Tools", "Godwit"] {
+                guard let field = toolLabels.first(where: { $0.stringValue == name }),
+                      field.frame.width + 1 >= field.intrinsicContentSize.width,
+                      field.toolTip?.contains("Token") == true else {
+                    fputs("KimiUsage visual test: missing or truncated \(name) details\n", stderr)
+                    return false
+                }
+            }
+        }
         if expectScroll {
             guard scrollToEndForPreview(), let model = model else { return false }
             let oldOrigin = scrollView.contentView.bounds.origin
@@ -4738,6 +4836,112 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard canvas.focusRingTypeForPreview == .none else {
             return fail("canvas must not draw a full-canvas focus ring outline")
+        }
+        return true
+    }
+
+    /// 三窗口匀速参考原生几何守门。只读当前固定预览模型和真实 Popover 视图树，
+    /// 不访问真实凭据、额度接口、扫描状态或 UserDefaults。
+    func verifyQuotaPaceGeometryForPreview() -> Bool {
+        func fail(_ message: String) -> Bool {
+            fputs("KimiUsage quota pace geometry test: FAIL: \(message)\n", stderr)
+            return false
+        }
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        guard isOpen, let model, model.quotas.count == 3 else { return fail("three-window fixture missing") }
+        contentController.view.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
+        guard let card = descendants(stack).compactMap({ $0 as? QuotaSectionView }).first else {
+            return fail("quota card missing")
+        }
+        let cardFrame = card.convert(card.bounds, to: contentController.view)
+        guard abs(cardFrame.width - (panelWidth - 32)) < 0.5,
+              cardFrame.minX >= 15.5, cardFrame.maxX <= panelWidth - 15.5 else {
+            return fail("quota card overflows panel: \(cardFrame) in \(panelWidth)")
+        }
+        let fields = descendants(card).compactMap { $0 as? NSTextField }
+        let legend = fields.first { $0.identifier?.rawValue == "QuotaHeader.paceLegend" }
+        let hasLegend = legend != nil
+        guard hasLegend == model.quotas.contains(where: { $0.pace != nil }) else {
+            return fail("legend must hide only when every row has no marker")
+        }
+        guard !fields.contains(where: { $0.stringValue == "重置时间" }),
+              legend == nil || legend?.toolTip == "参考线表示按剩余时间匀速使用时的剩余额度" else {
+            return fail("obsolete reset column header or missing pace legend tooltip")
+        }
+        let protectedTexts = Set(model.quotas.flatMap {
+            [$0.title.replacingOccurrences(of: "窗口", with: ""), Fmt.pct($0.remainingRatio), $0.resetText]
+        })
+        for field in fields where field.identifier?.rawValue == "QuotaHeader.paceLegend"
+            || protectedTexts.contains(field.stringValue) {
+            guard field.frame.width + 0.5 >= field.intrinsicContentSize.width else {
+                return fail("truncated text at \(panelWidth)pt: \(field.stringValue)")
+            }
+            if model.quotas.contains(where: { $0.resetText == field.stringValue }) {
+                guard field.toolTip == field.stringValue else { return fail("reset tooltip missing") }
+            }
+        }
+        let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
+        guard progressViews.count == 3 else { return fail("three two-line quota rows changed") }
+        card.layoutSubtreeIfNeeded()
+        for (index, progress) in progressViews.enumerated() {
+            let quota = model.quotas[index]
+            progress.layoutSubtreeIfNeeded()
+            let frame = progress.convert(progress.bounds, to: card)
+            guard abs(frame.minX - PanelCardView.contentInset) < 0.5,
+                  abs(frame.width - (card.bounds.width - 2 * PanelCardView.contentInset)) < 0.5,
+                  abs(progress.bounds.height - QuotaProgressView.canvasHeight) < 0.01,
+                  abs(progress.trackFrameForTest.height - QuotaProgressView.trackHeight) < 0.01,
+                  abs(progress.trackFrameForTest.midY - progress.bounds.midY) < 0.01 else {
+                return fail("progress must be full-width with an 8pt track centered in 14pt: \(frame)")
+            }
+            let expectedFill = progress.trackFrameForTest.width * CGFloat(quota.remainingRatio ?? 0)
+            guard abs(progress.fillFrameForTest.width - expectedFill) < 0.01 else {
+                return fail("fill does not use raw remaining ratio")
+            }
+            guard progress.hitTest(NSPoint(x: progress.bounds.midX, y: progress.bounds.midY)) == nil else {
+                return fail("decorative layer intercepted mouse")
+            }
+            if let pace = quota.pace {
+                guard let marker = progress.markerFrameForTest else { return fail("marker missing") }
+                guard abs(marker.width - QuotaProgressView.markerWidth) < 0.01,
+                      abs(marker.height - QuotaProgressView.canvasHeight) < 0.01,
+                      marker.minX >= -0.01, marker.maxX <= progress.bounds.width + 0.01 else {
+                    return fail("marker clipped: \(marker) in \(progress.bounds)")
+                }
+                let expectedX = (progress.bounds.width - marker.width) * CGFloat(pace.referenceRatio)
+                guard abs(marker.minX - expectedX) < 0.01,
+                      abs(progress.markerBorderWidthForTest - 1) < 0.01,
+                      progress.toolTip == quota.paceDetail,
+                      (progress.accessibilityValue() as? String) == quota.paceDetail else {
+                    return fail("marker position, border, tooltip or VoiceOver mismatch")
+                }
+            } else if progress.markerFrameForTest != nil {
+                return fail("degraded row unexpectedly drew marker")
+            }
+        }
+        let args = CommandLine.arguments
+        if args.contains("--visual-preview-quota-pace") {
+            guard model.quotas[0].paceDetail?.contains("比参考多") == true,
+                  model.quotas[1].paceDetail?.hasSuffix("持平") == true,
+                  model.quotas[2].paceDetail?.contains("比参考少") == true else {
+                return fail("above/equal/below fixture mismatch")
+            }
+        }
+        if args.contains("--visual-preview-quota-pace-degraded") {
+            guard model.quotas.allSatisfy({ $0.pace == nil }), !hasLegend else {
+                return fail("missing reset/stale/error fixture did not fully degrade")
+            }
+        }
+        if args.contains("--visual-preview-quota-pace-endpoints") {
+            guard model.quotas[0].pace?.referenceRatio == 0,
+                  model.quotas[1].pace?.referenceRatio == 1,
+                  model.quotas[2].paceDetail?.contains("剩余 <1%") == true,
+                  model.quotas[2].paceDetail?.contains("49.7 个百分点") == true else {
+                return fail("endpoint or raw <1% delta mismatch")
+            }
         }
         return true
     }
@@ -6320,7 +6524,6 @@ private final class ShareBarView: NSView {
         layer?.masksToBounds = true
         layer?.addSublayer(fill)
         heightAnchor.constraint(equalToConstant: 6).isActive = true
-        widthAnchor.constraint(equalToConstant: 72).isActive = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -6344,8 +6547,7 @@ private final class ShareBarView: NSView {
     }
 }
 
-/// 工具行：名称 + 占比条 + 总量；固定列宽保证跨行对齐（占比条 72 ｜ % 34 ｜ 总量 64）。
-/// 卡片内宽比旧面板少 20pt，占比条让出 12pt，避免默认宽度下 Claude Code 被截断。
+/// 占比条随行宽缩放，各行数字列对齐，窄面板也为 Power Tools 等名称留足空间。
 /// 状态/输入/输出/占比入悬停与 VoiceOver（v0.4 规格）。
 private final class ToolRowView: NSView {
     init(row: UsagePanelModel.ToolRow) {
@@ -6355,12 +6557,12 @@ private final class ToolRowView: NSView {
         let name = PanelUI.label(row.name, size: 11, weight: .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // 名称截断时悬停可读全称（行级详情 tooltip 保留在整行上）
-        name.toolTip = row.name
+        name.toolTip = row.name + "\n" + row.detail
         main.addArrangedSubview(name)
         main.addArrangedSubview(PanelUI.spacer())
         let bar = ShareBarView(ratio: CGFloat(row.share), color: row.id.shareColor)
         main.addArrangedSubview(bar)
+        bar.widthAnchor.constraint(equalTo: main.widthAnchor, multiplier: 0.18).isActive = true
         let shareLabel = PanelUI.label(row.shareText, size: 10, color: .secondaryLabelColor,
             wrapping: false, monospacedDigits: true)
         shareLabel.alignment = .right
@@ -7224,15 +7426,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildMenu() {
+        // 本帧统一时间快照：三条匀速参考与 brief / tools / cache 共用，避免跨窗口或跨午夜错位。
+        let now = Date()
         func notice(_ text: String, _ level: UsagePanelModel.NoticeLevel = .info) -> UsagePanelModel.Notice {
             UsagePanelModel.Notice(text: text, level: level)
         }
-        func quota(_ title: String, _ used: Double?, _ reset: Date?, _ error: String?, _ last: Date?, _ stale: Bool) -> UsagePanelModel.Quota {
+        func quota(_ title: String, _ used: Double?, _ reset: Date?, _ error: String?, _ last: Date?,
+                   _ stale: Bool, duration: TimeInterval) -> UsagePanelModel.Quota {
             var notices: [UsagePanelModel.Notice] = []
             if stale { notices.append(notice("⚠ 已过期 · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")", .warning)) }
             if let error = error { notices.append(notice("刷新失败：\(error) · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")", .error)) }
+            let remaining = UsageNumber.remaining(used)
+            // 展示层保留既有钳制语义；匀速参考必须严格拒绝非法 used，不能借钳制伪造 0%/100%。
+            let paceRemaining = used.flatMap { value in
+                value.isFinite && (0...1).contains(value) ? 1 - value : nil
+            }
+            let pace = QuotaPace.make(remainingRatio: paceRemaining, reset: reset, now: now,
+                                      duration: duration, error: error, stale: stale)
             return .init(title: title, resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
-                         remainingRatio: UsageNumber.remaining(used), notices: notices)
+                         remainingRatio: remaining, pace: pace, notices: notices)
         }
         func section(_ values: [TokenStat?], notices: [UsagePanelModel.Notice]) -> UsagePanelModel.TokenSection {
             let names = ["今日", "近 7 天", "近 30 天"]
@@ -7251,8 +7463,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: key); item.target = self; return item
         }
         let update = UpdateChecker.shared.available ? item("⬆ 新版本可用，点击更新", #selector(onUpdateApp)) : nil
-        // 本帧统一时间快照：避免跨午夜时 brief / tools / cache 各自取 Date() 造成日界错位。
-        let now = Date()
         // v1.5 用量洞察：用量情况（合并 Work + API 客户端）+ 用量简析 + 工具明细，同一扫描快照
         // 覆盖口径：首轮扫描未完成时一切缺失日都不可证实，日图显示缺口、比较显示数据不足
         let coverageOK = DailyCoverage.missingDayCovered(scanCompleted: usage.scanCompleted,
@@ -7345,20 +7555,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if !tool.installed { status = "标准路径未发现" }
                         else if !tool.ok { status = "部分记录 · 缓存" }
                         else { status = tool.modelDays.isEmpty ? "可读取 · 无记录" : "可读取 · 近似归日" }
-                    case .work, .cli, .proma, .claude, .zcode:
+                    case .work, .cli, .proma, .claude, .zcode, .godwit, .powerTools:
                         if !tool.installed { status = "标准路径未发现" }
                         else if !tool.ok { status = "部分记录 · 缓存" }
                         else if tool.modelDays.isEmpty { status = "可读取 · 无记录" }
                         else { status = "可读取" }
                     }
-                    let detail = "\(status) · 输入 \(Fmt.tokens(stat.input)) · 输出 \(Fmt.tokens(stat.output)) · 占比 \(shareText)"
+                    let detail = "\(status) · \(stat.total.formatted(.number.precision(.fractionLength(0)))) Token · 占比 \(shareText)\n"
+                        + "输入 \(stat.input.formatted(.number.precision(.fractionLength(0)))) · 输出 \(stat.output.formatted(.number.precision(.fractionLength(0))))"
                     return UsagePanelModel.ToolRow(id: tool.id, name: tool.id.displayName, total: Fmt.tokens(stat.total),
                         share: share.isFinite ? share : 0, shareText: shareText, status: status, detail: detail)
                 }
             }
-            toolsSection = UsagePanelModel.ToolsSection(periods: [toolRows(0), toolRows(1), toolRows(2)], notices: [])
+            var toolNotices: [UsagePanelModel.Notice] = []
+            for tool in usage.tools where tool.installed {
+                if !tool.ok && (tool.id == .godwit || tool.id == .powerTools) {
+                    toolNotices.append(notice("\(tool.id.displayName) 读取失败，统计可能不完整", .warning))
+                }
+                if tool.id == .powerTools {
+                    toolNotices.append(notice("Power Tools 仅统计直连 API 的外部代理。翻译、预测和提示词增强未计入。"))
+                }
+            }
+            toolsSection = UsagePanelModel.ToolsSection(periods: [toolRows(0), toolRows(1), toolRows(2)], notices: toolNotices)
             // 缓存命中卡：分母复用现有聚合的各模型窗口 input（与「用量情况」同源），分子为平行缓存明细；
-            // 六源各自成对（v2 来源行结构），zcode 缓存读取失败 → 该源 (input, cache) 已在装配层
+            // 各源分别配对（v2 来源行结构），zcode 缓存读取失败 → 该源 (input, cache) 已在装配层
             // 同退，此处不再感知来源失败面。
             cacheSection = UsagePanelModel.CacheSection.building(sources: usage.cache?.sources ?? [], now: now)
             cachedTokenSections = (tokenSectionsKey, usageSection, brief, toolsSection, cacheSection)
@@ -7379,9 +7599,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }()
         panelController.update(model: UsagePanelModel(updateItem: update,
             title: "Kimi 用量", planName: usage.planName, accountLine: accountLine,
-            quotas: [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError, lastFiveHourSuccessAt, fiveHourStale),
-                     quota("7 天", usage.sevenDayUsed, usage.sevenDayReset, usage.sevenDayError, lastSevenDaySuccessAt, sevenDayStale),
-                     quota("月度", usage.monthUsed, usage.monthReset, usage.monthError, lastMonthSuccessAt, monthStale)],
+            quotas: [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError,
+                           lastFiveHourSuccessAt, fiveHourStale, duration: QuotaPace.fiveHourDuration),
+                     quota("7 天", usage.sevenDayUsed, usage.sevenDayReset, usage.sevenDayError,
+                           lastSevenDaySuccessAt, sevenDayStale, duration: QuotaPace.sevenDayDuration),
+                     quota("月度", usage.monthUsed, usage.monthReset, usage.monthError,
+                           lastMonthSuccessAt, monthStale, duration: QuotaPace.monthDuration)],
             usage: usageSection,
             brief: brief,
             tools: toolsSection,
@@ -7464,6 +7687,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.planName = "Allegretto"
         usage.accountName = "Junxiao"; usage.accountPhone = "185****5369"
         usage.fiveHourReset = now.addingTimeInterval(18000); usage.sevenDayReset = now.addingTimeInterval(604800); usage.monthReset = now.addingTimeInterval(2592000)
+        // 匀速参考固定夹具：5h 高于参考、7d 持平、月度低于参考。月度从「正源失败 + 有效 code 备援」
+        // 经既有 MonthFallbackPolicy 合并，验证 monthResetFallback 与正源走同一绘制入口。
+        if args.contains("--visual-preview-quota-pace") {
+            usage.fiveHourUsed = 0.25; usage.fiveHourReset = now.addingTimeInterval(4_500)
+            usage.sevenDayUsed = 0.5; usage.sevenDayReset = now.addingTimeInterval(302_400)
+            usage.monthUsed = nil; usage.monthUsedFallback = 0.75
+            usage.monthReset = nil; usage.monthResetFallback = now.addingTimeInterval(1_944_000)
+            usage.monthError = "fixture monthly primary unavailable"
+            lastMonthSuccessAt = MonthFallbackPolicy.resolve(&usage, previousSuccessAt: lastMonthSuccessAt, at: now)
+        }
+        // 两个合法端点 + 原始 <1%：0% 参考来自极短正剩余时间的量化，不伪造 reset<=now。
+        if args.contains("--visual-preview-quota-pace-endpoints") {
+            usage.fiveHourUsed = 0; usage.fiveHourReset = now.addingTimeInterval(1)
+            usage.sevenDayUsed = 1; usage.sevenDayReset = now.addingTimeInterval(QuotaPace.sevenDayDuration)
+            usage.monthUsed = 0.997; usage.monthReset = now.addingTimeInterval(QuotaPace.monthDuration / 2)
+        }
+        // 缺 reset / 过期 / 错误分别落在三行，全部无线且隐藏图例，其余额度与错误文案照常展示。
+        if args.contains("--visual-preview-quota-pace-degraded") {
+            usage.fiveHourReset = nil
+            lastSevenDaySuccessAt = now.addingTimeInterval(-3_600)
+            usage.monthError = "fixture monthly offline"
+        }
         if args.contains("--visual-preview-empty") {
             lastFiveHourSuccessAt = nil; lastSevenDaySuccessAt = nil; lastMonthSuccessAt = nil
             workTokensLastSuccessAt = nil; cliTokensLastSuccessAt = nil
@@ -7505,7 +7750,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 TokenAggregator.ToolStats(id: .proma, modelDays: previewAPIDays(0.24), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .claude, modelDays: previewAPIDays(0.18), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .zcode, modelDays: previewAPIDays(0.1), installed: true, ok: true),
-                TokenAggregator.ToolStats(id: .hermes, modelDays: previewAPIDays(0.12), installed: true, ok: true)
+                TokenAggregator.ToolStats(id: .hermes, modelDays: previewAPIDays(0.08), installed: true, ok: true),
+                TokenAggregator.ToolStats(id: .godwit, modelDays: previewAPIDays(0.03), installed: true, ok: true),
+                TokenAggregator.ToolStats(id: .powerTools, modelDays: previewAPIDays(0.01), installed: true, ok: true)
             ]
             var allDays: TokenAggregator.ModelDays = [:]
             for tool in usage.tools {
@@ -7514,7 +7761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usage.daily = TokenAggregator.dailyTotals(allDays)
             usage.mergedDays = allDays
             // 缓存命中卡固定 fixture（模式对齐上方 preview*Days，不读真实库/会话）：
-            // v2 六源各自成对、整体数学与 v1 一致——k3.1-pro 恒 98% 命中（Kimi Work 40M/日 +
+            // v2 各源分别配对、整体数学与 v1 一致——k3.1-pro 恒 98% 命中（Kimi Work 40M/日 +
             // Kimi CLI 24M/日），kimi-for-coding 无缓存证据显示「—」（Hermes）；
             // Proma / Claude / ZCode 零用量不出行。样本日跨今日 / 近 7 天 / 近 30 天三窗口，
             // 默认「近 7 天」= day 0 与 day -3 两天：来源行 input 降序 Work(80M) > CLI(48M) > Hermes(1.4M)。
@@ -7619,6 +7866,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if args.contains("--visual-preview-quota-geometry") {
                 guard self.panelController.verifyQuotaHistoryGeometryForPreview() else { exit(1) }
                 print("KimiUsage quota history geometry test: PASS")
+                exit(0)
+            }
+            if args.contains("--visual-preview-quota-pace-geometry") {
+                // 连续子进程回归时，transient Popover 偶发被真实桌面焦点变化提前收起；
+                // 仅在预览守门里经同一 toggle 路径补开一次，生产路径不受影响。
+                if !self.panelController.isOpen { self.panelController.toggle(anchoredTo: button) }
+                guard self.panelController.verifyQuotaPaceGeometryForPreview() else { exit(1) }
+                print("KimiUsage quota pace geometry test: PASS width=\(self.panelController.previewWindowInfoForTest?.frame.width ?? 0)")
                 exit(0)
             }
             if let arg = args.first(where: { $0.hasPrefix("--visual-preview-popover-test=") }) {
@@ -8484,6 +8739,45 @@ enum KimiOfflineRegression {
         }
         try expect(Fmt.pct(0.003) == "<1%" && Fmt.pct(0) == "0%", "low and exhausted quotas indistinguishable")
 
+        // 匀速参考：三窗口固定周期、0.001 量化、异常无线与原始 <1% 差值。
+        let paceNow = Date(timeIntervalSince1970: 1_800_000_000)
+        try expect(QuotaPace.make(remainingRatio: 0.75, reset: paceNow.addingTimeInterval(4_500),
+                                  now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 0.25,
+                   "5h pace must use the fixed five-hour duration")
+        try expect(QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(302_400),
+                                  now: paceNow, duration: QuotaPace.sevenDayDuration)?.referenceRatio == 0.5,
+                   "7d pace must use the fixed seven-day duration")
+        try expect(QuotaPace.make(remainingRatio: 0.25, reset: paceNow.addingTimeInterval(1_944_000),
+                                  now: paceNow, duration: QuotaPace.monthDuration)?.referenceRatio == 0.75,
+                   "month pace must use fixed 30 days")
+        try expect(QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(0.1),
+                                  now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 0
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(18_000),
+                                     now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 1,
+                   "legal pace endpoints were lost")
+        for invalid in [Double.nan, .infinity, -0.1, 1.1] {
+            try expect(QuotaPace.make(remainingRatio: invalid, reset: paceNow.addingTimeInterval(100),
+                                      now: paceNow, duration: 1_000) == nil,
+                       "invalid remaining ratio must not be clamped into a pace")
+        }
+        try expect(QuotaPace.make(remainingRatio: nil, reset: paceNow.addingTimeInterval(100),
+                                  now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: nil,
+                                     now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow,
+                                     now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(1_001),
+                                     now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(100),
+                                     now: paceNow, duration: 1_000, error: "offline") == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(100),
+                                     now: paceNow, duration: 1_000, stale: true) == nil,
+                   "missing/expired/error/stale pace inputs must degrade to no marker")
+        let lowPaceDetail = QuotaPace(referenceRatio: 0).detail(
+            remainingRatio: 0.003, remainingText: Fmt.pct(0.003), referenceText: Fmt.pct(0))
+        try expect(lowPaceDetail == "剩余 <1%，匀速参考 0%，比参考多 0.3 个百分点",
+                   "<1% display must not turn the raw remaining ratio into zero")
+
         let day = TokenAggregator.dayString(from: now)
         let inconsistent = TokenAggregator.CacheSnapshot.SourcePair(id: .cli,
             modelDays: [day: ["k3": [100, 5]]], cacheDays: [day: ["k3": [120, 0]]])
@@ -8506,7 +8800,8 @@ enum KimiOfflineRegression {
                    && recovered.zcodeModelDays == nil && recovered.zcodeDays?["day"] == [2,3],
                    "incomplete scan pairs not isolated")
         let code = Fetcher.parseCodeUsagePayload(["usages": ["limit_5h": ["used_ratio": 0.5],
-                                                            "limit_month_total": ["used_ratio": 0.4]]])
+                                                            "limit_month_total": ["used_ratio": 0.4,
+                                "reset_time": Fmt.iso8601.string(from: now.addingTimeInterval(1_944_000))]]])
         for codeFirst in [true, false] {
             for success in [true, false] {
                 var merged = UsageData()
@@ -8518,10 +8813,89 @@ enum KimiOfflineRegression {
                            && merged.monthUsed == (success ? 0.6 : 0.4) && merged.monthError == nil
                            && (merged.monthUsedFallback == nil) == success, "quota merge depends on response order")
                 try expect(!merged.hasCompleteQuota, "missing 7-day quota was reported as CLI success")
+                let monthlyPace = QuotaPace.make(remainingRatio: UsageNumber.remaining(merged.monthUsed),
+                    reset: merged.monthReset, now: now, duration: QuotaPace.monthDuration,
+                    error: merged.monthError, stale: false)
+                try expect(monthlyPace?.referenceRatio == (success ? nil : 0.75),
+                           "valid monthly fallback reset did not feed the pace marker")
                 merged.sevenDayError = nil; merged.sevenDayUsed = 0.2
                 try expect(merged.hasCompleteQuota, "valid monthly fallback was reported as CLI failure")
             }
         }
+    }
+
+    private static func testClientUsage(root: URL, path: String, now: Date,
+                                        exec: (String) throws -> Void) throws {
+        typealias A = TokenAggregator
+        let today = A.dayString(from: now)
+        let cutoff = now.addingTimeInterval(-31 * 86400)
+        let seconds = Int64(now.timeIntervalSince1970)
+        try exec("CREATE TABLE runs (model TEXT, created_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)")
+        try exec("""
+            INSERT INTO runs VALUES
+            ('kimi/kimi-for-coding', \(seconds), 100, 5, 80),
+            ('kimi/k3.1-pro', \(seconds), 20, 2, 9),
+            ('kimi/gpt-5', \(seconds), 500, 1, 0),
+            (NULL, \(seconds), 1000, 1, 0),
+            ('kimi/k3', \(seconds - 40 * 86400), 1000, 1, 0),
+            ('kimi/k3', \(seconds + 86400), 1000, 1, 0)
+            """)
+        var state = A.ScanState()
+        func mail() -> A.ClientRead? {
+            A.clientRead(id: .godwit, installed: true, cutoffKey: A.dayString(from: cutoff),
+                         saved: &state.godwitModelDays) {
+                A.scanGodwit(path: path, cutoff: cutoff, now: now)
+            }
+        }
+        let first = mail()
+        try expect(first?.tool.modelDays[today]?["kimi-for-coding"] == [100, 5]
+            && first?.cache?[today]?["kimi-for-coding"] == [80, 0]
+            && first?.tool.windows(now: now).today.total == 127
+            && first?.tool.modelDays.count == 1, "Godwit filtering, normalization or cache double count")
+        try exec("UPDATE runs SET input_tokens = 110 WHERE model = 'kimi/kimi-for-coding'")
+        try expect(mail()?.tool.windows(now: now).today.total == 137
+            && mail()?.tool.windows(now: now).today.total == 137, "Godwit snapshots must replace, not append")
+        try exec("ALTER TABLE runs RENAME TO unavailable_runs")
+        let stale = mail()
+        try expect(stale?.tool.ok == false && stale?.cache == nil && stale?.tool.modelDays == state.godwitModelDays
+            && stale?.tool.windows(now: now).today.total == 137, "Godwit read failure lost snapshot or reused cache")
+
+        let power = root.appendingPathComponent(".gemini/antigravity/plugin_data/agy-powertools")
+        try FileManager.default.createDirectory(at: power, withIntermediateDirectories: true)
+        func plugin() -> A.ClientRead? {
+            A.readClients(home: root.path, state: &state, cutoff: cutoff, now: now).first { $0.tool.id == .powerTools }
+        }
+        let empty = plugin()
+        try expect(empty?.tool.ok == true && empty?.tool.modelDays.isEmpty == true,
+                   "Power Tools without workers must not cause scan failure")
+        let sessions = power.appendingPathComponent("external-workers/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let turn = """
+            {"id":"turn_1","startedAt":\(seconds * 1000),"usage":{"inputTokens":100,"cachedInputTokens":75,"outputTokens":5},
+             "compactionUsage":{"inputTokens":8,"cachedInputTokens":3,"outputTokens":2}}
+            """
+        let worker = """
+            {"backend":"api","sessionId":"ext_1","model":"k3.1-pro","usage":{"inputTokens":100,"outputTokens":5},
+             "turns":[\(turn),\(turn)],"prompt":"not-for-scan-state"}
+            """
+        let file = sessions.appendingPathComponent("ext_1.json")
+        try Data(worker.utf8).write(to: file)
+        try Data(worker.utf8).write(to: sessions.appendingPathComponent("copy.json"))
+        let mirror = worker.replacingOccurrences(of: "ext_1", with: "ext_2").replacingOccurrences(of: "api", with: "claude")
+        try Data(mirror.utf8).write(to: sessions.appendingPathComponent("ext_2.json"))
+        let current = plugin()
+        try expect(current?.tool.modelDays[today]?["k3.1-pro"] == [108, 7]
+            && current?.cache?[today]?["k3.1-pro"] == [78, 0]
+            && plugin()?.tool.windows(now: now).today.total == 115, "Power Tools session/turn dedup or cache error")
+        let encoded = try ScanStateFile.encoded(state)
+        let decoded = try A.decodedState(encoded)
+        try expect(!String(decoding: encoded, as: UTF8.self).contains("not-for-scan-state")
+            && decoded.powerToolsModelDays == state.powerToolsModelDays
+            && decoded.godwitModelDays == state.godwitModelDays, "client snapshot round trip or privacy failure")
+        try Data("{".utf8).write(to: file)
+        let failed = plugin()
+        try expect(failed?.tool.ok == false && failed?.cache == nil && failed?.tool.windows(now: now).today.total == 115,
+                   "Power Tools bad snapshot must preserve prior usage")
     }
 
     static func run() -> Int32 {
@@ -9000,9 +9374,10 @@ enum KimiOfflineRegression {
             let gapItem = previewItems.first { $0.detailTitle.contains("观测缺口") }
             try expect(gapItem?.detailValue.contains("剩余无法判定") == true,
                        "gap must not present a determinate remaining percentage")
-            func makeHistoryPanelModel(history: QuotaCycleSnapshot) -> UsagePanelModel {
+            func makeHistoryPanelModel(history: QuotaCycleSnapshot,
+                                       quotas: [UsagePanelModel.Quota] = []) -> UsagePanelModel {
                 UsagePanelModel(
-                    updateItem: nil, title: "Kimi 用量", planName: nil, accountLine: nil, quotas: [],
+                    updateItem: nil, title: "Kimi 用量", planName: nil, accountLine: nil, quotas: quotas,
                     usage: UsagePanelModel.TokenSection(title: "用量情况", accent: .codex, buckets: [], notices: []),
                     brief: UsagePanelModel.BriefSection(days: [],
                         day: UsagePanelModel.BriefComparison(label: "较昨日", text: "数据不足",
@@ -9016,6 +9391,148 @@ enum KimiOfflineRegression {
                     notices: [], version: "版本 --",
                     refreshItem: NSMenuItem(title: "刷新", action: nil, keyEquivalent: ""))
             }
+
+            // MARK: 三窗口匀速参考（真实 AppKit 几何 / tooltip / VoiceOver / 330/300 / 深浅外观）
+            let paceGeometryNow = Date(timeIntervalSince1970: 1_800_000_000)
+            func paceQuota(_ title: String, remaining: Double, reset: Date?, duration: TimeInterval,
+                           error: String? = nil, stale: Bool = false) -> UsagePanelModel.Quota {
+                let pace = QuotaPace.make(remainingRatio: remaining, reset: reset, now: paceGeometryNow,
+                                          duration: duration, error: error, stale: stale)
+                return UsagePanelModel.Quota(title: title,
+                    resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
+                    remainingRatio: remaining, pace: pace,
+                    notices: error.map { [UsagePanelModel.Notice(text: $0, level: .error)] } ?? [])
+            }
+            let paceRelations = [
+                paceQuota("5 小时", remaining: 0.75, reset: paceGeometryNow.addingTimeInterval(4_500),
+                          duration: QuotaPace.fiveHourDuration),
+                paceQuota("7 天", remaining: 0.5, reset: paceGeometryNow.addingTimeInterval(302_400),
+                          duration: QuotaPace.sevenDayDuration),
+                paceQuota("月度", remaining: 0.25, reset: paceGeometryNow.addingTimeInterval(1_944_000),
+                          duration: QuotaPace.monthDuration)
+            ]
+            let paceDegraded = [
+                paceQuota("5 小时", remaining: 0.75, reset: nil, duration: QuotaPace.fiveHourDuration),
+                paceQuota("7 天", remaining: 0.5, reset: paceGeometryNow.addingTimeInterval(302_400),
+                          duration: QuotaPace.sevenDayDuration, stale: true),
+                paceQuota("月度", remaining: 0.25, reset: paceGeometryNow.addingTimeInterval(1_944_000),
+                          duration: QuotaPace.monthDuration, error: "offline")
+            ]
+            let paceEndpoints = [
+                paceQuota("5 小时", remaining: 1, reset: paceGeometryNow.addingTimeInterval(0.1),
+                          duration: QuotaPace.fiveHourDuration),
+                paceQuota("7 天", remaining: 0, reset: paceGeometryNow.addingTimeInterval(604_800),
+                          duration: QuotaPace.sevenDayDuration),
+                paceQuota("月度", remaining: 0.003, reset: paceGeometryNow.addingTimeInterval(1_296_000),
+                          duration: QuotaPace.monthDuration)
+            ]
+            try expect(paceRelations[0].paceDetail?.contains("比参考多 50.0 个百分点") == true
+                       && paceRelations[1].paceDetail?.hasSuffix("持平") == true
+                       && paceRelations[2].paceDetail?.contains("比参考少 50.0 个百分点") == true,
+                       "three-window above/equal/below fixture details changed")
+            try expect(paceDegraded.allSatisfy { $0.pace == nil }, "degraded fixture unexpectedly drew a marker")
+            try expect(paceEndpoints[0].pace?.referenceRatio == 0
+                       && paceEndpoints[1].pace?.referenceRatio == 1
+                       && paceEndpoints[2].paceDetail?.contains("剩余 <1%") == true,
+                       "endpoint/<1% fixture did not preserve its intended values")
+
+            let paceController = UsagePanelController()
+            paceController.previewReduceTransparencyOverride = false
+            for (fixtureName, quotas) in [("relations", paceRelations), ("degraded", paceDegraded),
+                                           ("endpoints", paceEndpoints)] {
+                for width in [CGFloat(330), CGFloat(300)] {
+                    paceController.update(model: makeHistoryPanelModel(history: .inactive, quotas: quotas))
+                    let rows = paceController.rebuildContentForTest(width: width)
+                    guard let card = rows.compactMap({ $0 as? QuotaSectionView }).first else {
+                        throw Failure(description: "quota pace card missing at \(width)pt")
+                    }
+                    let fields = descendants(card).compactMap { $0 as? NSTextField }
+                    let legend = fields.first { $0.identifier?.rawValue == "QuotaHeader.paceLegend" }
+                    let hasLegend = legend != nil
+                    try expect(hasLegend == quotas.contains(where: { $0.pace != nil }),
+                               "pace legend visibility wrong for \(fixtureName) at \(width)pt")
+                    try expect(!fields.contains(where: { $0.stringValue == "重置时间" })
+                               && (legend == nil || legend?.toolTip == "参考线表示按剩余时间匀速使用时的剩余额度"),
+                               "obsolete reset column header or missing pace legend tooltip")
+                    let protectedTexts = Set(quotas.flatMap {
+                        [$0.title.replacingOccurrences(of: "窗口", with: ""), Fmt.pct($0.remainingRatio), $0.resetText]
+                    })
+                    for field in fields where field.identifier?.rawValue == "QuotaHeader.paceLegend"
+                        || protectedTexts.contains(field.stringValue) {
+                        try expect(field.frame.width + 0.5 >= field.intrinsicContentSize.width,
+                                   "quota text truncated for \(fixtureName) at \(width)pt: \(field.stringValue)")
+                        if quotas.contains(where: { $0.resetText == field.stringValue }) {
+                            try expect(field.toolTip == field.stringValue, "reset tooltip missing")
+                        }
+                    }
+                    let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
+                    try expect(progressViews.count == 3,
+                               "quota pace must keep three two-line rows at \(width)pt")
+                    card.layoutSubtreeIfNeeded()
+                    for (index, progress) in progressViews.enumerated() {
+                        let quota = quotas[index]
+                        progress.layoutSubtreeIfNeeded()
+                        let frame = progress.convert(progress.bounds, to: card)
+                        try expect(abs(frame.minX - PanelCardView.contentInset) < 0.5
+                                   && abs(frame.width - (card.bounds.width - 2 * PanelCardView.contentInset)) < 0.5
+                                   && abs(progress.bounds.height - QuotaProgressView.canvasHeight) < 0.01
+                                   && abs(progress.trackFrameForTest.height - QuotaProgressView.trackHeight) < 0.01
+                                   && abs(progress.trackFrameForTest.midY - progress.bounds.midY) < 0.01,
+                                   "progress must be full-width with an 8pt track centered in 14pt: \(frame)")
+                        let expectedFill = progress.trackFrameForTest.width * CGFloat(quota.remainingRatio ?? 0)
+                        try expect(abs(progress.fillFrameForTest.width - expectedFill) < 0.01,
+                                   "fill must use the raw remaining ratio for \(fixtureName)")
+                        try expect(progress.hitTest(NSPoint(x: progress.bounds.midX,
+                                                            y: progress.bounds.midY)) == nil,
+                                   "decorative progress view intercepted mouse hit testing")
+                        if let pace = quota.pace {
+                            guard let marker = progress.markerFrameForTest else {
+                                throw Failure(description: "pace marker missing for \(fixtureName) row \(index)")
+                            }
+                            try expect(abs(marker.width - QuotaProgressView.markerWidth) < 0.01
+                                       && abs(marker.height - QuotaProgressView.canvasHeight) < 0.01
+                                       && marker.minX >= -0.01 && marker.maxX <= progress.bounds.width + 0.01,
+                                       "marker clipped at \(fixtureName) row \(index), \(width)pt: \(marker)")
+                            let expectedX = (progress.bounds.width - marker.width) * CGFloat(pace.referenceRatio)
+                            try expect(abs(marker.minX - expectedX) < 0.01,
+                                       "marker position mismatch at \(fixtureName) row \(index)")
+                            try expect(abs(progress.markerBorderWidthForTest - 1) < 0.01
+                                       && progress.toolTip == quota.paceDetail
+                                       && (progress.accessibilityValue() as? String) == quota.paceDetail,
+                                       "marker border, tooltip or VoiceOver missing")
+                        } else {
+                            try expect(progress.markerFrameForTest == nil,
+                                       "invalid/degraded row must not draw a marker")
+                        }
+                    }
+                    // 强制两种外观解析动态色，验证 label 实芯与 windowBackground 1pt 边框的对比。
+                    for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+                        guard let appearance = NSAppearance(named: appearanceName),
+                              let progress = progressViews.first(where: { $0.markerFrameForTest != nil }) else { continue }
+                        progress.appearance = appearance
+                        progress.updateLayer()
+                        let colors = progress.markerColorsForTest
+                        guard let borderCG = colors.border, let backgroundCG = colors.background,
+                              let border = NSColor(cgColor: borderCG)?.usingColorSpace(.sRGB),
+                              let background = NSColor(cgColor: backgroundCG)?.usingColorSpace(.sRGB) else {
+                            throw Failure(description: "pace marker colors did not resolve")
+                        }
+                        func brightness(_ color: NSColor) -> CGFloat {
+                            (color.redComponent + color.greenComponent + color.blueComponent) / 3
+                        }
+                        try expect(abs(brightness(border) - brightness(background)) > 0.5,
+                                   "pace marker lacks contrast for \(appearanceName.rawValue)")
+                        if appearanceName == .aqua {
+                            try expect(brightness(background) < 0.5 && brightness(border) > 0.5,
+                                       "light appearance marker core/border colors are reversed")
+                        } else {
+                            try expect(brightness(background) > 0.5 && brightness(border) < 0.5,
+                                       "dark appearance marker core/border colors are reversed")
+                        }
+                    }
+                }
+            }
+
             let historyController = UsagePanelController()
             historyController.previewReduceTransparencyOverride = false
             /// 各行 → 卡片标题（剩余额度 / 用量情况 / 用量简析 / 额度周期回顾 / 工具明细 / 缓存命中）
@@ -10722,6 +11239,7 @@ enum KimiOfflineRegression {
             }
             try exec("CREATE TABLE model_usage (model_id TEXT, input_tokens INTEGER, output_tokens INTEGER, started_at INTEGER)")
             let usageNow = Date()
+            try testClientUsage(root: root, path: sqlitePath, now: usageNow, exec: exec)
             let nowSeconds = usageNow.timeIntervalSince1970
             let nowMS = Int64(nowSeconds * 1000)
             let oldMS = nowMS - Int64(40 * 86400 * 1000)
@@ -11367,7 +11885,7 @@ enum KimiOfflineRegression {
                        && (decodedPlist?["ProgramArguments"] as? [String]) == ["/tmp/fake-kimi-usage"],
                        "LaunchAgentFiles.writePlist output must decode as a valid property list")
 
-            print("KimiUsage --self-test: PASS (strict quota parsing, per-window partial success, Kimi Work/Kimi Code/Proma dedup, ZCode/Hermes sqlite accounting with uninstall cache retention, parallel cache-days aggregation for the cache hit card across Work/CLI/Proma/Claude/Hermes/ZCode with failure fallback, refresh gate/schedule, account scope switching/logout/read failure/own rotation/in-flight isolation, credential merge/permissions/failure, kimi account line parsing, cache no-op, update check release version compare/assets, status write dedup/heartbeat, first-scan daily coverage, menu bar 10pt pixel render, fetcher transport single-flight/401-retry-once, panel background style parse/persist/menu/degradation/reduce-force/no-rebuild, six-card layout registration/legacy migration/cache row building, quota history sample gate/coordinator scope/generation isolation/preview fixture, panel hover geometry/intent/click-outcome/preference/wiring, login item default-on decision/wiring, thread-safe dayString/ISO.parse, month fallback freshness, unchanged-file stale-day pruning, single-pass file partitioning, LaunchAgent parent-dir creation)")
+            print("KimiUsage --self-test: PASS (strict quota parsing, per-window partial success, Kimi Work/Kimi Code/Proma dedup, Godwit/Power Tools snapshot accounting, ZCode/Hermes sqlite accounting with uninstall cache retention, parallel cache-days aggregation for the cache hit card across Work/CLI/Proma/Claude/Hermes/ZCode with failure fallback, refresh gate/schedule, account scope switching/logout/read failure/own rotation/in-flight isolation, credential merge/permissions/failure, kimi account line parsing, cache no-op, update check release version compare/assets, status write dedup/heartbeat, first-scan daily coverage, menu bar 10pt pixel render, fetcher transport single-flight/401-retry-once, panel background style parse/persist/menu/degradation/reduce-force/no-rebuild, six-card layout registration/legacy migration/cache row building, quota history sample gate/coordinator scope/generation isolation/preview fixture, panel hover geometry/intent/click-outcome/preference/wiring, login item default-on decision/wiring, thread-safe dayString/ISO.parse, month fallback freshness, unchanged-file stale-day pruning, single-pass file partitioning, LaunchAgent parent-dir creation)")
             return 0
         } catch {
             fputs("KimiUsage --self-test: FAIL: \(error)\n", stderr)

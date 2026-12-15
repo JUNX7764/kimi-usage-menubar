@@ -143,16 +143,26 @@ exit 0
 ''')
         self._mock("launchctl", r'''
 echo "launchctl $*" >> "$MOCK_LOG"
+# launchd 注册状态独立于进程存活：bootstrap 成功后应用可以立即退出。
+job="$MOCK_STATE.job"
+if [ ! -f "$job" ]; then echo "${MOCK_AGENT_ACTIVE:-0}" > "$job"; fi
 case "$1" in
-    print) [ "${MOCK_AGENT_ACTIVE:-0}" = 1 ] || exit 1; printf "\tprogram = %s\n" "${MOCK_LOADED_BINARY:-$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE}" ;;
+    print)
+        [ "$(cat "$job")" = 1 ] || exit 1
+        program="${MOCK_LOADED_BINARY:-$MOCK_TARGET/Contents/MacOS/$MOCK_EXECUTABLE}"
+        if [ -f "$MOCK_UNHEALTHY_MARKER" ]; then program="${MOCK_ROLLBACK_BINARY:-$program}"; fi
+        printf "\tprogram = %s\n" "$program"
+        ;;
     bootout)
         if [ "${MOCK_BOOTOUT_FAIL:-0}" = 1 ]; then exit 42; fi
+        echo 0 > "$job"
         if [ "${MOCK_KILL_INEFFECTIVE:-0}" != 1 ] && [ "${MOCK_EXIT_AFTER_PS_CHECKS:-0}" = 0 ]; then
             rm -f "$MOCK_STATE"
         fi
         ;;
     bootstrap)
-        if [ "${MOCK_BOOTSTRAP_FAIL:-0}" = 1 ]; then exit 49; fi
+        if [ "${MOCK_BOOTSTRAP_FAIL:-0}" = 1 ] || [ "$(cat "$job")" = 1 ]; then exit 49; fi
+        echo 1 > "$job"
         if [ "${MOCK_UNHEALTHY_ONCE:-0}" = 1 ] && [ ! -e "$MOCK_UNHEALTHY_MARKER" ]; then
             : > "$MOCK_UNHEALTHY_MARKER"
             exit 0
@@ -448,6 +458,26 @@ exit 0
         self.assertTrue(self.state.exists())
         bootstraps = [line for line in self.log_lines() if "bootstrap" in line]
         self.assertEqual(len(bootstraps), 2)
+
+    def test_rollback_unloads_new_job_even_if_not_loaded_before_update(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_AGENT_ACTIVE="0", MOCK_UNHEALTHY_ONCE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("启动后未稳定驻留", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertTrue(self.state.exists())
+        actions = [line.split()[1] for line in self.log_lines()
+                   if line.startswith(("launchctl bootstrap ", "launchctl bootout "))]
+        self.assertEqual(actions, ["bootstrap", "bootout", "bootstrap"])
+        self.assertFalse(any(line.startswith("open -n") for line in self.log_lines()))
+
+    def test_rollback_leaves_job_that_now_points_to_another_copy(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_UNHEALTHY_ONCE="1", MOCK_ROLLBACK_BINARY="/other/KimiUsage")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        # 只允许卸载更新前核实过的旧服务，不可在回滚时卸载路径已变化的服务。
+        self.assertEqual(sum(line.startswith("launchctl bootout ") for line in self.log_lines()), 1)
 
     def test_bootout_failure_does_not_replace_old_app(self):
         installed = self.prepare_update()

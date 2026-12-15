@@ -93,7 +93,26 @@ extension TokenAggregator {
 
     // Power Tools 2.20 的 external-agent.mjs 直接 API 会话。仅解码归属、时间及计数。
     // usage-history-cache.json 是宿主的活动记录，含其他客户端镜像，不能归给插件。
-    private struct WorkerSession: Decodable {
+    private enum WorkerSession: Decodable {
+        case excluded
+        case matched(model: String, turns: [Turn])
+
+        // 先核对归属，再要求每轮有直连 API 的计数字段。桥接后端可能只有活动记录。
+        static let expectedID = CodingUserInfoKey(rawValue: "expectedSessionID")!
+        private enum CodingKeys: String, CodingKey { case backend, sessionId, model, turns }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            guard try fields.decode(String.self, forKey: .backend) == "api",
+                  try fields.decode(String.self, forKey: .sessionId) == decoder.userInfo[Self.expectedID] as? String,
+                  let raw = try fields.decodeIfPresent(String.self, forKey: .model),
+                  let model = TokenAggregator.clientModel(raw) else {
+                self = .excluded
+                return
+            }
+            self = .matched(model: model, turns: try fields.decode([Turn].self, forKey: .turns))
+        }
+
         struct Counts: Decodable {
             let inputTokens, outputTokens: Int64
             let cachedInputTokens: Int64?
@@ -104,10 +123,6 @@ extension TokenAggregator {
             let usage: Counts
             let compactionUsage: Counts?
         }
-        let backend: String
-        let sessionId: String
-        let model: String?
-        let turns: [Turn]?
     }
 
     static func scanPowerTools(directory: URL, cutoff: Date, now: Date) -> ClientUsage? {
@@ -127,11 +142,10 @@ extension TokenAggregator {
                                                                 .contentModificationDateKey]) else { return nil }
             guard meta.isRegularFile == true, meta.isSymbolicLink != true,
                   (meta.contentModificationDate ?? now) >= cutoff else { continue }
+            decoder.userInfo[WorkerSession.expectedID] = url.deletingPathExtension().lastPathComponent
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   let session = try? decoder.decode(WorkerSession.self, from: data) else { return nil }
-            guard session.backend == "api", session.sessionId == url.deletingPathExtension().lastPathComponent,
-                  let model = clientModel(session.model ?? "") else { continue }
-            guard let turns = session.turns else { return nil }
+            guard case let .matched(model, turns) = session else { continue }
             var seen = Set<String>()
             for turn in turns {
                 let time = Date(timeIntervalSince1970: Double(turn.startedAt) / 1000)

@@ -4580,6 +4580,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc private func confirmUpdate() {
         guard let confirmation = updateConfirmation else { return }
         updateConfirmation = nil
+        AnonymousStats.updateConfirmed()
         onConfirmUpdate?(confirmation.tag, confirmation.notes)
         refreshPanelLayout()
     }
@@ -7736,6 +7737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.quitItemHandler = { [weak self] in self?.onQuit() }
         panelController.onQuitRequest = { [weak self] in self?.onQuit() }
         if visualPreview { configureVisualPreview(); return }
+        AnonymousStats.activeAtLaunch()
         autoInstallLoginItemIfNeeded()
         setupQuotaHistory()
         rebuildMenu()

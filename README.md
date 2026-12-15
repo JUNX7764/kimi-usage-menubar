@@ -1,6 +1,6 @@
 # KimiUsage
 
-匿名统计：仅上报随机 ID+版本号，不含账号/硬件信息，可关闭（`defaults write com.local.kimi-usage anonStatsEnabled -bool false`）。
+匿名统计：仅上报随机 ID、应用名、事件和版本号，不含账号/路径/硬件信息，可关闭（`defaults write com.local.kimi-usage anonStatsEnabled -bool false`）。
 
 在 Mac 菜单栏查看 Kimi 额度和本机 Token 用量。
 

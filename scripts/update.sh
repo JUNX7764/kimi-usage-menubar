@@ -16,6 +16,7 @@ BACKUP=""
 INSTALLED=""
 AGENT_PREF=0   # 偏好：plist 存在且指向本副本（启动/回滚阶段按它 bootstrap）
 JOB_LOADED=0   # 加载态：launchd job 的 program 是本副本（停旧阶段按它 bootout）
+BOOTSTRAPPED=0 # 本轮成功加载过的 job；启动失败时可与进程存活状态不同
 STOPPED=0
 SUCCESS=0
 NEW_VERSION=""
@@ -95,6 +96,12 @@ function run(a) {
 JXA
 }
 
+loaded_program() {
+    local info
+    info="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)" || return 1
+    awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }' <<< "$info"
+}
+
 # 偏好与加载态解耦：
 # - JOB_LOADED（加载态）：print 成功且 program 是本副本 → 停旧阶段按它 bootout；program
 #   不是本副本仍中止（安全校验保留）。
@@ -105,8 +112,7 @@ JXA
 inspect_launch_agent() {
     JOB_LOADED=0
     AGENT_PREF=0
-    if JOB_INFO="$(launchctl print "gui/${MYUID}/${LABEL}" 2>/dev/null)"; then
-        LOADED_BINARY="$(printf '%s\n' "$JOB_INFO" | awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*program = /, ""); print; exit }')"
+    if LOADED_BINARY="$(loaded_program)"; then
         [ "$LOADED_BINARY" = "$BINARY" ] || { echo "!! 已加载的 LaunchAgent 指向另一副本或无法确认，已中止"; exit 1; }
         JOB_LOADED=1
     fi
@@ -133,10 +139,12 @@ TMP="$(mktemp -d)" || { echo "!! 无法创建下载临时目录，已中止"; ex
 
 start_and_wait() {
     if [ "$AGENT_PREF" = 1 ]; then
-        launchctl bootstrap "gui/${MYUID}" "$AGENT_PLIST" || {
+        if launchctl bootstrap "gui/${MYUID}" "$AGENT_PLIST"; then
+            BOOTSTRAPPED=1
+        else
             echo "!! LaunchAgent 加载失败，尝试直接启动应用"
             open -n "$INSTALLED" || { echo "!! 应用启动命令失败"; return 1; }
-        }
+        fi
     else
         open -n "$INSTALLED" || { echo "!! 应用启动命令失败"; return 1; }
     fi
@@ -156,7 +164,8 @@ start_and_wait() {
 rollback() {
     echo "==> 更新失败，恢复旧版本"
     set +e
-    if [ "$JOB_LOADED" = 1 ]; then
+    # 停旧时可能尚无 job。只卸载本轮成功加载、且当前仍指向本副本的服务。
+    if [ "$BOOTSTRAPPED" = 1 ] && [ "$(loaded_program)" = "$BINARY" ]; then
         launchctl bootout "gui/${MYUID}/${LABEL}" >/dev/null 2>&1
     fi
     stop_target

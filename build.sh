@@ -47,6 +47,7 @@ swiftc -O -target arm64-apple-macos13.0 -o "$DIR/KimiUsage-bin" \
   "$DIR/Sources/QuotaOverview.swift" \
   "$DIR/Sources/QuotaPace.swift" \
   "$DIR/Sources/PanelHover.swift" \
+  "$DIR/Sources/AnonymousStats.swift" \
   "$DIR/KimiUsage.swift" \
   "$DIR/main.swift"
 

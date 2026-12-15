@@ -1,5 +1,7 @@
 # KimiUsage
 
+匿名统计：仅上报随机 ID+版本号，不含账号/硬件信息，可关闭（`defaults write com.local.kimi-usage anonStatsEnabled -bool false`）。
+
 在 Mac 菜单栏查看 Kimi 额度和本机 Token 用量。
 
 - **Kimi 账号还剩多少额度？** 菜单栏显示 5 小时和 7 天的剩余比例，点开面板还能看月度额度和各周期的重置时间。

@@ -83,7 +83,7 @@ enum KimiPanelVisuals {
 
 // MARK: - 涨跌胶囊（比较条数值的 soft chip）
 
-/// 比较条「日环比 / 7 日环比」数值胶囊：同色系低透明底 + 现有方向语义色文字。
+/// 比较条「日环比 / 7 日环比」数值胶囊：同色系低透明底 + 中性等宽数字。
 /// 不理解比较口径——文本与颜色都由调用方给；AX 由外层比较条承担，胶囊不重复读数。
 final class KimiDeltaChip: NSView {
     let valueLabel: NSTextField
@@ -134,7 +134,7 @@ final class KimiDeltaChip: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let dark = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             self.layer?.backgroundColor = self.foreground
-                .withAlphaComponent(dark ? 0.16 : 0.10).cgColor
+                .withAlphaComponent(dark ? 0.08 : 0.045).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -225,6 +225,7 @@ final class KimiAnimatedTokenLabel: NSTextField {
         timer = nil
         let allowed = animated && window != nil
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !CommandLine.arguments.contains("--visual-preview-reduce-motion")
         transition.set(tokens, at: ProcessInfo.processInfo.systemUptime, animated: allowed)
         exactText = transition.target.map(format) ?? "数据不足"
         render()

@@ -445,7 +445,7 @@ struct QuotaCycleSnapshot: Equatable {
         currentUsed: 36, pending: false)
     static let previewCrossYearFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged)], currentUsed: 36, pending: false,
-        base: Date(timeIntervalSince1970: 1_767_225_600)) // 2026-01-01 00:00 UTC
+        base: Date(timeIntervalSince1970: 1_767_312_000)) // 2026-01-02 UTC，各时区的当前轮均落在一月
     static let previewLoadFailedFixture = QuotaCycleSnapshot(
         loaded: false, closed: [], current: nil,
         pendingTransition: nil, persistenceFailed: true)

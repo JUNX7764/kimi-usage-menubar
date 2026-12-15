@@ -1,6 +1,6 @@
 # KimiUsage 发布与回滚说明
 
-> 状态：当前发布清单。最后核对：2026-12-12。
+> 状态：当前发布清单。最后核对：2026-12-15。
 > 本文区分脚本自动检查与仍需人工完成的验收。
 
 ## 1. 发布资产
@@ -33,7 +33,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 **脚本不会自动执行 Python 回归、真实面板更新、崩溃回滚或最低系统版本验收。**
 
-`build.sh` 会校验构建环境为 macOS 26+ SDK（编译部署目标仍是 macOS 13；液态玻璃背景依赖新 SDK 的原生 NSPopover chrome 语义），旧 SDK 直接报错退出。背景样式离线证据：`--self-test` 覆盖解析回退、持久化、菜单结构、旧系统降级、reduce 强制与切换不重建；`--visual-preview-background-test=<目录>`（需 GUI 会话）产出 3 样式 × 明暗 + reduce 强制共 9 张屏幕合成截图。真实验收仍需覆盖：macOS 13–25 上液态玻璃菜单项禁用与降级渲染、系统「降低透明度」实时切换、菜单选择不关闭主面板。
+`build.sh` 会校验构建环境为 macOS 26+ SDK（编译部署目标仍是 macOS 13；卡片级 `NSGlassEffectView` 受运行时可用性保护），旧 SDK 直接报错退出。背景样式离线证据：`--self-test` 覆盖解析回退、持久化、菜单结构、旧系统降级、reduce 强制与切换不重建；`--visual-preview-background-test=<目录>`（需 GUI 会话）产出 3 样式 × 明暗 + reduce 强制共 9 张屏幕合成截图。真实验收仍需覆盖：macOS 13–25 上液态玻璃菜单项禁用与降级渲染、系统「降低透明度」实时切换、菜单选择不关闭主面板。
 
 ## 3. 更新链路验收
 

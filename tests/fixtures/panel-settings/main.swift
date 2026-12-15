@@ -1,6 +1,6 @@
 import AppKit
 
-// 面板设置与视觉原语离线 fixture：只编译 Sources/PanelCustomization.swift + KimiPanelVisuals.swift，
+// 面板设置与视觉原语离线 fixture：只编译 Sources/PanelCustomization.swift + PanelPresentation.swift + KimiPanelVisuals.swift，
 // 不引入主文件入口；每项断言独立 case，输出「PASS: <case>」供 tests/panel_settings_test.py 驱动。
 
 func check(_ value: @autoclosure () -> Bool, _ message: String) {
@@ -33,6 +33,16 @@ case "layoutModel":
     check(sparseMigrated.order == [.quota, .usage, .brief, .history, .tools, .cache],
           "sparse legacy migration must insert before first known successor: \(sparseMigrated.order)")
     check(migrated.hidden == [.tools], "unknown hidden dropped")
+    check(migrated.collapsed == [.tools, .cache], "legacy collapsed defaults")
+    var expanded = KimiPanelLayout.decode(Data(#"{"order":[],"hidden":[],"collapsed":[]}"#.utf8))
+    check(expanded.collapsed.isEmpty && KimiPanelLayout.decode(try! expanded.encoded()) == expanded,
+          "explicit empty collapsed must survive round trip")
+    for id in KimiPanelCardID.allCases { expanded.setExpanded(false, for: id) }
+    expanded.restoreDefaultArrangement()
+    check(expanded.collapsed == [.usage, .brief, .history, .tools, .cache]
+          && KimiPanelLayout.decode(try! expanded.encoded()) == expanded, "five persistent disclosures")
+    check(!KimiPanelDragLogic.shouldBegin(from: .zero, to: NSPoint(x: 3.99, y: 0))
+          && KimiPanelDragLogic.shouldBegin(from: .zero, to: NSPoint(x: 0, y: 4)), "drag threshold")
     var allHidden = KimiPanelLayout.default
     for id in KimiPanelCardID.allCases { allHidden.setVisible(false, for: id) }
     check(allHidden.visibleOrder.isEmpty && allHidden.order == KimiPanelCardID.allCases,
@@ -52,6 +62,31 @@ case "layoutModel":
     KimiPanelLayoutStore.setRawDataForTest(Data("broken".utf8))
     check(KimiPanelLayoutStore.load() == .default, "corrupt store falls back")
     print("PASS: layoutModel")
+
+case "presentation":
+    typealias Reading = KimiDailyComparison.Reading
+    let zero = Reading(covered: true, isToday: false, total: 0)
+    let complete = Reading(covered: true, isToday: false, total: 300)
+    check(KimiDailyComparison.difference(from: zero, to: complete) == 300
+          && KimiDailyComparison.difference(from: complete, to: zero) == -300, "real zero comparison")
+    for day in [Reading(covered: true, isToday: true, total: 3), Reading(covered: false, isToday: false, total: 0)]
+        + [Double.nan, .infinity, -1].map({ Reading(covered: true, isToday: false, total: $0) }) {
+        check(KimiDailyComparison.difference(from: zero, to: day) == nil
+              && KimiDailyComparison.difference(from: day, to: complete) == nil, "invalid day comparison")
+    }
+    var refresh = KimiManualRefreshState()
+    check(refresh.begin() && !refresh.begin() && !refresh.showsBusy, "lock on click")
+    check(!refresh.finish() && !refresh.delayElapsed(), "fast refresh must not flash")
+    check(refresh.begin() && refresh.delayElapsed() && !refresh.delayElapsed() && refresh.finish(), "delayed busy")
+    typealias Result = KimiPanelRefreshResult
+    let before = [Result.Window(title: "5 小时", remaining: "<1%")]
+    let after = [Result.Window(title: "5 小时", remaining: "0%")]
+    check(Result.comparing(before, after)?.text == "5 小时 <1% → 0%" && Result.comparing(after, after)?.text == "额度无变化", "receipt")
+    check(Result.comparing(before, [.init(title: "5 小时", remaining: "0%", valid: false)]) == nil, "no receipt on stale")
+    let week = Result.Window(title: "7 天", remaining: "45%")
+    check(Result.comparing(before + [week], after + [.init(title: "7 天", remaining: "44%")])?.text == "5h/7d 已变",
+          "multiple changed windows must be named")
+    print("PASS: presentation")
 
 case "chipSizing":
     for value in ["+100.0%", "-22.5%", "持平", "新增 9.99B", "数据不足"] {

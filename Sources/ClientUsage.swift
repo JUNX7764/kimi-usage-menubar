@@ -50,7 +50,8 @@ extension TokenAggregator {
                                 cutoffKey: cutoffKey, saved: &state.powerToolsModelDays) {
             scanPowerTools(directory: URL(fileURLWithPath: power), cutoff: cutoff, now: now)
         }
-        return [mail, plugin].compactMap { $0 }
+        let nowledge = NowledgeUsageReader.read(home: home, saved: &state.nowledge, now: now)
+        return [mail, plugin, nowledge].compactMap { $0 }
     }
 
     // 只看模型标识的最后一段。提供商别名或项目名中含有 kimi 不能证明模型归属。

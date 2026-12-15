@@ -60,6 +60,10 @@ if cliArgs.contains("--tokens-once") {
             printTokens(tool.id.displayName, windows)
         }
         if !tool.ok { print("\(tool.id.displayName): read failed") }
+        if tool.id == .nowledge {
+            let missing = tool.unreportedCalls(now: detailed.asOf)
+            print("\(tool.id.displayName): built-in tasks only; unreported calls today=\(missing[0]) 7d=\(missing[1]) 30d=\(missing[2])")
+        }
         if tool.id == .powerTools && tool.installed {
             print("Power Tools: direct API workers only. Translation, prediction and prompt enhancement excluded.")
         }

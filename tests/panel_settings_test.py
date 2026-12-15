@@ -5,11 +5,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LAYOUT = ROOT / "Sources" / "PanelCustomization.swift"
+PRESENTATION = ROOT / "Sources" / "PanelPresentation.swift"
 VISUALS = ROOT / "Sources" / "KimiPanelVisuals.swift"
 FIXTURE = ROOT / "tests" / "fixtures" / "panel-settings" / "main.swift"
 
 CASES = [
     "layoutModel",
+    "presentation",
     "chipSizing",
     "slotGeometry",
     "dailyCorners",
@@ -24,7 +26,7 @@ class PanelSettingsTest(unittest.TestCase):
         cls.runner = Path(cls._tmp.name) / "panel-settings-runner"
         compile_result = subprocess.run(
             ["swiftc", "-target", "arm64-apple-macos13.0",
-             str(LAYOUT), str(VISUALS), str(FIXTURE), "-o", str(cls.runner)],
+             str(LAYOUT), str(PRESENTATION), str(VISUALS), str(FIXTURE), "-o", str(cls.runner)],
             capture_output=True, text=True)
         if compile_result.returncode != 0:
             raise RuntimeError(
@@ -43,6 +45,9 @@ class PanelSettingsTest(unittest.TestCase):
 
     def test_layout_model(self):
         self.run_case("layoutModel")
+
+    def test_presentation(self):
+        self.run_case("presentation")
 
     def test_chip_sizing(self):
         self.run_case("chipSizing")

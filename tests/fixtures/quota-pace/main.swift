@@ -62,4 +62,101 @@ expect(detail == "剩余 <1%，匀速参考 0%，比参考多 0.3 个百分点",
 let tiny = lowRemaining.detail(remainingRatio: 0.0001, remainingText: "<1%", referenceText: "0%")
 expect(tiny.contains("比参考多 <0.1 个百分点"), "tiny nonzero delta was rounded to zero")
 
+// 结构等分只由窗口决定，与 pace 是否有效无关。
+expect(QuotaOverview.divisions(for: QuotaPace.fiveHourDuration) == 5, "5h must have five divisions")
+expect(QuotaOverview.divisions(for: QuotaPace.sevenDayDuration) == 7, "7d must have seven divisions")
+expect(QuotaOverview.divisions(for: QuotaPace.monthDuration) == 4, "30d must have four divisions")
+expect(QuotaOverview.divisions(for: nil) == 1 && QuotaOverview.divisions(for: 123) == 1,
+       "unknown window fabricated structural dots")
+
+// 可用时长使用完整窗口和原始 Double 余量，reset 不截断 allowance。
+expect(QuotaOverview.allowance(remainingRatio: 0.94, duration: QuotaPace.fiveHourDuration)
+       == "还可用 4 小时 42 分", "5h allowance mismatch")
+expect(QuotaOverview.allowance(remainingRatio: 0.96, duration: QuotaPace.sevenDayDuration)
+       == "还可用 6 天 17 小时", "7d allowance mismatch")
+expect(QuotaOverview.allowance(remainingRatio: 0.5, duration: QuotaPace.monthDuration)
+       == "还可用 15 天", "30d allowance mismatch")
+expect(QuotaOverview.allowance(remainingRatio: 1, duration: QuotaPace.monthDuration)
+       == "还可用 30 天", "full 30d allowance mismatch")
+expect(QuotaOverview.allowance(remainingRatio: 0.0001, duration: QuotaPace.fiveHourDuration)
+       == "还可用 不足 1 分钟", "raw <1% allowance was truncated to zero")
+expect(QuotaOverview.allowance(remainingRatio: 0, duration: QuotaPace.sevenDayDuration)
+       == "本轮额度已用完", "exhausted allowance mismatch")
+for invalid in [Double.nan, .infinity, -.infinity, -0.001, 1.001] {
+    expect(QuotaOverview.allowance(remainingRatio: invalid, duration: 1_000) == nil,
+           "invalid allowance remaining accepted: \(invalid)")
+}
+expect(QuotaOverview.allowance(remainingRatio: nil, duration: 1_000) == nil
+       && QuotaOverview.allowance(remainingRatio: 0.5, duration: 0) == nil
+       && QuotaOverview.allowance(remainingRatio: 0.5, duration: .infinity) == nil,
+       "missing allowance input or invalid duration accepted")
+
+func comparisonDetail(_ remaining: Double, _ reference: Double,
+                      duration: TimeInterval = QuotaPace.fiveHourDuration) -> String? {
+    QuotaOverview.comparison(remainingRatio: remaining,
+        pace: QuotaPace(referenceRatio: reference), duration: duration)?.detail
+}
+expect(comparisonDetail(0.94, 0.55) == "还可用 4 小时 42 分 · 节余 39%",
+       "above-reference Double comparison mismatch")
+expect(comparisonDetail(0.5, 0.5) == "还可用 2 小时 30 分 · 进度正常",
+       "equal comparison mismatch")
+expect(comparisonDetail(0.4, 0.5) == "还可用 2 小时 · 超前消耗 10%",
+       "below-reference comparison mismatch")
+expect(comparisonDetail(0.003, 0) == "还可用 不足 1 分钟 · 节余 0.3%",
+       "<1% was degraded to an Int comparison")
+expect(comparisonDetail(0.0001, 0) == "还可用 不足 1 分钟 · 节余 <0.1%",
+       "tiny nonzero comparison lost its direction")
+expect(comparisonDetail(0, 0.5, duration: QuotaPace.sevenDayDuration)
+       == "本轮额度已用完 · 超前消耗 50%", "exhausted comparison mismatch")
+expect(comparisonDetail(0.5, 0.65, duration: QuotaPace.monthDuration)
+       == "还可用 15 天 · 超前消耗 15%", "30d comparison used another window")
+let rawComparison = QuotaOverview.comparison(remainingRatio: 0.003,
+    pace: QuotaPace(referenceRatio: 0), duration: QuotaPace.fiveHourDuration)
+expect(rawComparison.map { abs($0.difference - 0.3) < 0.000_001 } == true,
+       "comparison did not retain the raw percentage-point delta")
+expect(QuotaOverview.comparison(remainingRatio: 0.5,
+           pace: QuotaPace(referenceRatio: 0.5), duration: nil) == nil
+       && QuotaOverview.comparison(remainingRatio: 0.5,
+           pace: QuotaPace(referenceRatio: 0.5), duration: 1_000, resetElapsed: true) == nil
+       && QuotaOverview.comparison(remainingRatio: 0.5,
+           pace: QuotaPace(referenceRatio: 0.5), duration: 1_000, degraded: true) == nil
+       && QuotaOverview.comparison(remainingRatio: 0.5, pace: nil, duration: 1_000) == nil
+       && QuotaOverview.comparison(remainingRatio: 0.5,
+           pace: QuotaPace(referenceRatio: .nan), duration: 1_000) == nil,
+       "unavailable/abnormal comparison did not degrade")
+
+// reset：今天/明天、最后一小时、到期和完整原时间；fresh=false 不制造倒计时。
+var calendar = Calendar(identifier: .gregorian)
+calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+let resetNow = calendar.date(from: DateComponents(year: 2026, month: 12, day: 15,
+                                                  hour: 10, minute: 15))!
+let nextMinute = QuotaOverview.resetPresentation(resetNow.addingTimeInterval(1),
+                                                 now: resetNow, calendar: calendar)
+let oneHour = QuotaOverview.resetPresentation(resetNow.addingTimeInterval(3_600),
+                                              now: resetNow, calendar: calendar)
+let far = QuotaOverview.resetPresentation(resetNow.addingTimeInterval(3_601),
+                                          now: resetNow, calendar: calendar)
+let tomorrow = QuotaOverview.resetPresentation(resetNow.addingTimeInterval(86_400),
+                                               now: resetNow, calendar: calendar)
+let elapsed = QuotaOverview.resetPresentation(resetNow, now: resetNow, calendar: calendar)
+expect(nextMinute?.text == "1 分钟后重置 · 今天 10:15"
+       && nextMinute?.phase == .approaching
+       && nextMinute?.originalTime == "12-15 周二 10:15 重置",
+       "next-minute reset or original time mismatch: \(String(describing: nextMinute))")
+expect(oneHour?.text == "1 小时后重置 · 今天 11:15" && oneHour?.phase == .approaching,
+       "one-hour reset boundary mismatch")
+expect(far?.text == "今天 11:15 重置" && far?.phase == .scheduled,
+       "today reset mismatch")
+expect(tomorrow?.text == "明天 10:15 重置" && tomorrow?.phase == .scheduled,
+       "tomorrow reset mismatch")
+expect(elapsed?.text == "已到重置时间" && elapsed?.phase == .elapsed
+       && elapsed?.originalTime == "12-15 周二 10:15 重置",
+       "elapsed reset did not retain its original time")
+expect(QuotaOverview.resetPresentation(resetNow.addingTimeInterval(30), now: resetNow,
+                                       fresh: false, calendar: calendar)?.phase == .scheduled
+       && QuotaOverview.resetPresentation(resetNow.addingTimeInterval(-1), now: resetNow,
+                                          calendar: calendar)?.phase == .elapsed
+       && QuotaOverview.resetPresentation(nil, now: resetNow, calendar: calendar) == nil,
+       "stale/elapsed/missing reset presentation mismatch")
+
 print("QuotaPace pure regression: PASS")

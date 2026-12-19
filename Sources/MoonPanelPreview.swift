@@ -111,7 +111,7 @@ extension UsagePanelController {
                   meter.trackRect.width == width, meter.trackRect.height == (row === hero ? 4 : 3),
                   meter.bounds.contains(line), line.height > meter.trackRect.height,
                   line.midY == meter.trackRect.midY, marker >= line.minX, marker <= line.maxX,
-                  meter.dotDiameter == (row === hero ? 2.5 : 2),
+                  meter.dotDiameter == (row === hero ? 4 : 3),
                   meter.dotCenters.allSatisfy({ abs($0 - line.midX) > (line.width + meter.dotDiameter) / 2 + 1 }),
                   abs(meter.fillWidth - width * CGFloat(remaining)) < 0.01,
                   abs(marker - width * CGFloat(pace.referenceRatio)) < 0.01,

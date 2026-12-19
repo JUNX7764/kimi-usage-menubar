@@ -34,7 +34,7 @@ final class MoonQuotaMeter: NSView {
                       y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    var dotDiameter: CGFloat { hero ? 2.5 : 2 }
+    var dotDiameter: CGFloat { hero ? 4 : 3 }
 
     var dotCenters: [CGFloat] {
         // 按圆点边缘避让参考线，尺寸变化时仍留出 1pt。

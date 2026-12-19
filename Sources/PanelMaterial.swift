@@ -44,6 +44,7 @@ struct KimiPanelMaterial: Equatable {
 /// 页头和页脚没有卡片承托，在两端增加遮罩浓度。中间保留原生玻璃的桌面透色。
 final class KimiMaterialVeil: NSView {
     private var material = KimiPanelMaterial.solid
+    private var moon = false
     private let tint = CAGradientLayer()
 
     override init(frame: NSRect) {
@@ -59,9 +60,10 @@ final class KimiMaterialVeil: NSView {
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func apply(_ next: KimiPanelMaterial) {
-        guard material != next else { return }
+    func apply(_ next: KimiPanelMaterial, moon: Bool = false) {
+        guard material != next || self.moon != moon else { return }
         material = next
+        self.moon = moon
         isHidden = next.style == .solid
         updateColors()
         needsLayout = true
@@ -82,7 +84,14 @@ final class KimiMaterialVeil: NSView {
                        alpha: material.increasedContrast ? 0.97 : (liquid ? 0.70 : 0.84)).cgColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        tint.colors = [edge, edge, middle, middle, edge, edge]
+        if moon {
+            // 月相概览没有独立卡片衬底，用一整层浅色雾面保证细刻度和每日柱图清晰。
+            let opacity: CGFloat = material.increasedContrast ? 0.97 : (liquid ? 0.62 : 0.78)
+            let paper = rgb(dark ? 0x191C24 : 0xFBFCFE, alpha: opacity).cgColor
+            tint.colors = [paper, paper, paper, paper, paper, paper]
+        } else {
+            tint.colors = [edge, edge, middle, middle, edge, edge]
+        }
         CATransaction.commit()
     }
 

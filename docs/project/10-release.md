@@ -25,7 +25,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 发布前由 Agent 对比上一正式版与目标版本，核实实际改动并编写、提交 `release-notes/vX.Y.Z.md`。脚本拒绝缺失或空白说明；已有 Release 正文与文件不一致时停止，不自动覆盖。
 
-发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry` 及 `--visual-preview-quota-history --visual-preview-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry`、`--visual-preview-quota-history --visual-preview-test` 和 `--visual-preview --visual-preview-moon-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
 
 确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 
@@ -40,7 +40,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 更新器或更新控制器变化后，至少在真实安装副本上验收：
 
 1. 安装上一个正式 Release；
-2. 从面板点击更新，观察下载、安装和重启；
+2. 核对经典版底栏与月相版齿轮菜单的检查更新入口，从面板确认更新后观察下载、安装和重启。
 3. 核对新版版本、额度加载、Token 明细和自启状态；
 4. 注入启动失败，确认旧包恢复并能重新运行；
 5. 覆盖 LaunchAgent 正常、关闭自启和路径含空格等状态；

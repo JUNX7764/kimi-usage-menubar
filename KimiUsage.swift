@@ -3301,10 +3301,11 @@ enum PanelBackgroundStyleStore {
 }
 
 final class PanelSolidBackgroundView: NSView {
+    var moon = false { didSet { if oldValue != moon { needsDisplay = true } } }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = KimiPanelMaterial.canvas.cgColor
+            layer?.backgroundColor = (moon ? MoonPalette.paper : KimiPanelMaterial.canvas).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -3441,7 +3442,7 @@ final class PanelHeaderView: NSView {
     /// 标题行右侧「面板设置」按钮（无 target/action 时为 nil）。
     private(set) var panelSettingsButton: NSButton?
     /// settingsTarget/settingsAction：标题行右侧 ⚙ 统一面板设置入口（生产由 UsagePanelController 注入）。
-    init(model: UsagePanelModel, settingsTarget: AnyObject? = nil, settingsAction: Selector? = nil) {
+    init(model: UsagePanelModel, settingsTarget: AnyObject? = nil, settingsAction: Selector? = nil, moon: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         // 最外层一行：icon + 标题区 + 弹性间隔 + 面板设置按钮（24×24）。
@@ -3453,16 +3454,19 @@ final class PanelHeaderView: NSView {
             icon.widthAnchor.constraint(equalToConstant: 32),
             icon.heightAnchor.constraint(equalToConstant: 32)
         ])
-        row.addArrangedSubview(icon)
+        if !moon { row.addArrangedSubview(icon) }
         let titles = PanelUI.stack(spacing: 2)
         titles.alignment = .leading
         let titleRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-        let title = PanelUI.label(model.title, size: 15, weight: .semibold, wrapping: false)
+        let title = PanelUI.label(moon ? "Kimi" : model.title, size: moon ? 19 : 15, weight: .semibold,
+                                  color: moon ? .white : .labelColor, wrapping: false)
         // 标题与套餐都完整保留；横向空间不足时只压缩下方账号行，避免刷新后标题被截断。
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
         titleRow.addArrangedSubview(title)
         if let plan = model.planName, !plan.isEmpty {
-            let tag = PlanTagView(text: plan)
+            let tag: NSView = moon
+                ? PanelUI.label("  ·  " + plan, size: 12, color: MoonPalette.mist, wrapping: false)
+                : PlanTagView(text: plan)
             tag.toolTip = plan
             tag.setAccessibilityLabel("套餐 \(plan)")
             titleRow.addArrangedSubview(tag)
@@ -3470,7 +3474,7 @@ final class PanelHeaderView: NSView {
         PanelUI.addFullWidth(titleRow, to: titles)
         if let accountLine = model.accountLine, !accountLine.isEmpty {
             // 单行截断（同 PlanTag 惯例）：超长昵称不得换行撑高固定头部；全名进 toolTip
-            let accountLabel = PanelUI.label(accountLine, size: 11, color: KimiPanelMaterial.secondary, wrapping: false)
+            let accountLabel = PanelUI.label(accountLine, size: 11, color: moon ? MoonPalette.mist : KimiPanelMaterial.secondary, wrapping: false)
             accountLabel.toolTip = accountLine
             PanelUI.addFullWidth(accountLabel, to: titles)
         }
@@ -3486,9 +3490,9 @@ final class PanelHeaderView: NSView {
             (settingsButton.cell as? NSButtonCell)?.highlightsBy = []
             settingsButton.image = NSImage(systemSymbolName: "gearshape",
                                            accessibilityDescription: "面板设置")?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: moon ? 13 : 11, weight: .medium))
             settingsButton.imagePosition = .imageOnly
-            settingsButton.contentTintColor = KimiPanelMaterial.secondary
+            settingsButton.contentTintColor = moon ? MoonPalette.mist : KimiPanelMaterial.secondary
             settingsButton.identifier = NSUserInterfaceItemIdentifier("PanelRole.header.settings")
             settingsButton.target = settingsTarget
             settingsButton.action = settingsAction
@@ -3900,11 +3904,14 @@ final class QuotaWindowView: NSView {
 final class QuotaSectionView: PanelCardView {
     /// 手动刷新反馈只短暂强调实际变动的读数，不改变字体或行高。
     func highlightChange(_ title: String) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              !CommandLine.arguments.contains("--visual-preview-reduce-motion"),
-              let row = contentStack.arrangedSubviews.compactMap({ $0 as? QuotaWindowView })
+        guard let row = contentStack.arrangedSubviews.compactMap({ $0 as? QuotaWindowView })
                 .first(where: { $0.title == title }) else { return }
-        let label = row.remainingLabel
+        Self.flash(row.remainingLabel)
+    }
+
+    static func flash(_ label: NSTextField) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              !CommandLine.arguments.contains("--visual-preview-reduce-motion") else { return }
         label.wantsLayer = true
         let flash = CABasicAnimation(keyPath: "backgroundColor")
         label.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -4006,6 +4013,27 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var renderedModel: UsagePanelModel?
     private var renderedLayout: KimiPanelLayout?
     private var renderedCards: [KimiPanelCardID: NSView] = [:]
+    private(set) var design = KimiPanelDesign.classic
+    private var moonDetails = false
+    private var moonPinned: String?
+    private var classicPosition: KimiPanelReadingPosition?
+    fileprivate var usesMoon: Bool { design == .moon }
+    fileprivate var canShowMoonSummary: Bool {
+        usesMoon && panelLayout.isVisible(.quota) && !showingCardSettings && updateConfirmation == nil
+            && panelLayout.visibleOrder.contains(where: { $0 != .quota })
+    }
+    fileprivate var showingMoonSummary: Bool { canShowMoonSummary && (!moonDetails || presentedByHover) }
+    /// 概览是一层展示，不向卡片偏好写入临时排序、显隐和开合。
+    private var visiblePanelCards: [KimiPanelCardID] {
+        guard showingMoonSummary else { return panelLayout.visibleOrder }
+        return panelLayout.isVisible(.brief) && briefExpanded ? [.quota, .brief] : [.quota]
+    }
+
+    func loadDesign(_ value: KimiPanelDesign, details: Bool = false) {
+        design = value
+        moonDetails = details
+        needsRebuild = true
+    }
     private var savedPosition: KimiPanelReadingPosition?
     private var returnPosition: KimiPanelReadingPosition?
     private var displayedFailures: [String] = []
@@ -4116,7 +4144,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         popover.contentViewController = contentController
         // 自动截图或定时合成事件期间隔离真实桌面焦点变化；生产、菜单跟踪等仍为 transient。
         let isolatedPreview = CommandLine.arguments.contains { arg in
-            ["--visual-preview-panel-test", "--visual-preview-hover-test", "--visual-preview-key-test", "--visual-preview-test"].contains(arg)
+            ["--visual-preview-panel-test", "--visual-preview-hover-test", "--visual-preview-key-test",
+             "--visual-preview-test", "--visual-preview-moon-test"].contains(arg)
                 || arg.hasPrefix("--visual-preview-output=") || arg.hasPrefix("--visual-preview-popover-test=")
         }
         popover.behavior = isolatedPreview ? .applicationDefined : .transient
@@ -4270,6 +4299,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 self.refreshPanelLayout(reusingStableCards: true)
                 if let quota = self.renderedCards[.quota] as? QuotaSectionView {
                     self.pendingHighlights.forEach { quota.highlightChange($0) }
+                } else if let quota = self.renderedCards[.quota] as? MoonQuotaSection {
+                    for reading in quota.readings where self.pendingHighlights.contains(reading.quota.title) {
+                        QuotaSectionView.flash(reading.valueLabel)
+                    }
                 }
                 self.pendingHighlights = []
             }
@@ -4291,16 +4324,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         clear(container: footerContainer)
 
         let header = PanelHeaderView(model: model, settingsTarget: self,
-                                     settingsAction: #selector(showPanelSettingsMenu(_:)))
+                                     settingsAction: #selector(showPanelSettingsMenu(_:)), moon: usesMoon)
         headerViewForTest = header
+        headerContainer.wantsLayer = true
+        headerContainer.layer?.backgroundColor = usesMoon ? MoonPalette.sky.cgColor : nil
+        solid.moon = usesMoon
         let headerLine = PanelUI.separator()
+        headerLine.isHidden = usesMoon
         headerContainer.addSubview(header)
         headerContainer.addSubview(headerLine)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: 12),
-            header.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
+            header.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: usesMoon ? 21 : 16),
             header.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16),
-            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor, constant: usesMoon ? 6 : 12),
             headerLine.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
             headerLine.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16),
             headerLine.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor)
@@ -4327,9 +4364,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     private func addContentRow(_ view: NSView, at index: Int? = nil) {
         (view as? PanelCardView)?.surface.apply(material)
+        (view as? MoonQuotaSection)?.applyContrast(material.increasedContrast)
         if let index { stack.insertArrangedSubview(view, at: index) }
         else { stack.addArrangedSubview(view) }
-        let width = panelWidth - 32
+        let width = view is MoonQuotaSection ? panelWidth : panelWidth - 32
         if let constraint = view.constraints.first(where: {
             ($0.firstItem as? NSView) === view && $0.firstAttribute == .width && $0.secondItem == nil
         }) {
@@ -4361,6 +4399,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 PanelUI.addFullWidth(PanelUI.label(prompt, size: 12, color: .secondaryLabelColor), to: content)
                 return PanelCardView(containing: content)
             }
+            if usesMoon, [QuotaPace.fiveHourDuration, QuotaPace.sevenDayDuration, QuotaPace.monthDuration]
+                .allSatisfy({ duration in model.quotas.contains { $0.windowDuration == duration } }) {
+                return MoonQuotaSection(quotas: model.quotas, pinned: moonPinned) { [weak self] in self?.moonPinned = $0 }
+            }
             return QuotaSectionView(quotas: model.quotas)
         case .usage:
             let view = TokenSectionView(model: model.usage, expanded: usageExpanded,
@@ -4376,14 +4418,26 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }) {
                 briefBaselineLabel = nil
             }
+            let compact = showingMoonSummary
+            let initialDay = compact ? briefBaselineLabel.flatMap { baseline in
+                model.brief.days.firstIndex { $0.label == baseline }
+            } : selectedIndex
             let view = DailyBriefSectionView(model: model.brief, expanded: briefExpanded,
-                selectedIndex: selectedIndex, baselineLabel: briefBaselineLabel,
+                selectedIndex: initialDay, baselineLabel: briefBaselineLabel,
                 target: self, action: #selector(toggleBrief),
                 onSelect: { [weak self] index, label in
-                    self?.briefSelectedIndex = index
-                    self?.briefSelectedLabel = label
+                    self?.briefSelectedIndex = compact ? nil : index
+                    self?.briefSelectedLabel = compact ? nil : label
                 },
-                onBaseline: { [weak self] label in self?.briefBaselineLabel = label })
+                onBaseline: { [weak self] label in self?.briefBaselineLabel = label }, compact: compact)
+            if compact {
+                let group = PanelUI.stack(spacing: 12)
+                PanelUI.addFullWidth(PanelUI.separator(), to: group)
+                PanelUI.addFullWidth(view, to: group)
+                let card = PanelCardView(containing: group, padding: 5)
+                card.surface.isHidden = true
+                return card
+            }
             return PanelCardView(containing: view)
         case .history:
             return PanelCardView(containing: makeQuotaHistoryView(model: model))
@@ -4410,16 +4464,31 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let oldCards = renderedCards
         let oldModel = renderedModel
         let oldLayout = renderedLayout
+        let visibleCards = visiblePanelCards
+        if let pinned = moonPinned, !model.quotas.contains(where: { $0.title == pinned && $0.comparison != nil }) {
+            moonPinned = nil
+        }
+        // 被概览收起的本机卡片仍应能报告单项读取失败，含从正常刷新进入失败的那一帧。
+        let summaryError = showingMoonSummary && displayedFailures.count == 1
+            && (raw.usage.notices + raw.tools.notices).contains(where: { $0.level == .error })
+            ? displayedFailures.first : nil
+        let lunarFirst = usesMoon && visibleCards.first == .quota && model.quotaPlaceholder == nil
+            && !showingCardSettings && updateConfirmation == nil && model.updateItem == nil
+            && !UpdateProgressController.shared.isActive && displayedFailures.count < 2
+        let side: CGFloat = usesMoon && visibleCards.contains(.quota) && model.quotaPlaceholder == nil
+            && !showingCardSettings && updateConfirmation == nil ? 0 : 16
+        stack.edgeInsets = NSEdgeInsets(top: lunarFirst ? 0 : 12, left: side, bottom: showingMoonSummary ? 6 : 12, right: side)
+        stack.spacing = showingMoonSummary && lunarFirst && !model.scanningLocalUsage ? 0 : 10
         installChrome(model: model)
         // 正常轮询只替换变化的卡。未变的图表不离开 window，保留焦点、tracking 和临时选择。
         if reusingStableCards, let oldModel, !model.scanningLocalUsage, !oldModel.scanningLocalUsage,
            let oldLayout, oldLayout.visibleOrder == panelLayout.visibleOrder,
            !showingCardSettings,
            updateConfirmation == nil, !UpdateProgressController.shared.isActive,
-           model.updateItem == nil, model.notices.isEmpty, displayedFailures.count < 2,
+           model.updateItem == nil, model.notices.isEmpty, displayedFailures.count < 2, summaryError == nil,
            !oldCards.isEmpty, stack.arrangedSubviews.count == oldCards.count,
-           panelLayout.visibleOrder.allSatisfy({ oldCards[$0] != nil }) {
-            for (index, id) in panelLayout.visibleOrder.enumerated()
+           visibleCards.count == oldCards.count, visibleCards.allSatisfy({ oldCards[$0] != nil }) {
+            for (index, id) in visibleCards.enumerated()
                 where id == changedCard || oldLayout.isExpanded(id) != panelLayout.isExpanded(id)
                    || !cardContent(id, unchangedFrom: oldModel, to: model) {
                 guard let old = oldCards[id] else { continue }
@@ -4430,6 +4499,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 renderedCards[id] = card
             }
             renderedModel = model
+            renderedLayout = panelLayout
             return
         }
         for row in stack.arrangedSubviews {
@@ -4463,7 +4533,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             stack.needsLayout = true
             return
         }
-        let visibleCards = panelLayout.visibleOrder
         if visibleCards.isEmpty {
             addContentRow(makeAllHiddenPlaceholder())
         } else {
@@ -4487,6 +4556,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }
         }
         for notice in PanelUI.notices(model.notices) { addContentRow(notice) }
+        if let error = summaryError {
+            addContentRow(PanelUI.label(error, size: 11, color: .systemRed))
+        }
         renderedModel = model
         renderedLayout = panelLayout
         stack.needsLayout = true
@@ -4748,6 +4820,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// 重启进程不经过这里——新控制器自带默认状态，天然回到最新页。
     func resetQuotaHistoryBrowsing() {
         invalidateRefreshFeedback()
+        moonPinned = nil
         quotaBrowser.reset()
         quotaHistoryRecordIDs = []
         if model != nil && !showingCardSettings && updateConfirmation == nil { refreshPanelLayout() }
@@ -5440,7 +5513,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let storedBefore = UserDefaults.standard.data(forKey: defaultsKey)
         func cardTitleSequence() -> [String] {
             stack.arrangedSubviews.map { row in
-                descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
+                if let lunar = row as? MoonQuotaSection, lunar.readings.count == 3 {
+                    return KimiPanelCardID.quota.title
+                }
+                return descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
                     .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
             }.compactMap { $0 }
         }
@@ -6175,12 +6251,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     // Runs against one real popover after AppKit has settled the initial presentation.
     func runPopoverResizeTest(outputDirectory: String) {
         func fail(_ message: String) { fputs("KimiUsage popover test: FAIL: \(message)\n", stderr); exit(1) }
-        func row() -> TokenBucketRow? {
+        let measureMoon = showingMoonSummary
+        func row() -> NSButton? {
             func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { all($0) } }
+            if measureMoon {
+                return all(footerContainer).first { $0.identifier?.rawValue == "PanelRole.footer.details" } as? NSButton
+            }
             return all(stack).compactMap { $0 as? TokenBucketRow }
                 .first { $0.action == #selector(toggleUsageBucket(_:)) && $0.tag == 0 }
         }
-        toggleBrief()
+        if !measureMoon { toggleBrief() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             guard self.isOpen, let window = self.contentController.view.window,
                   let button = self.anchorButton, let buttonWindow = button.window,
@@ -6350,9 +6430,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// hover 面板第一次主动点击后固定，并恢复真实账号行。延迟到当前按钮/菜单事件结束再换展示副本。
     func pinPreview(restoreReading: Bool = false) {
         guard presentedByHover else { return }
+        let resumeDetails = showingMoonSummary && moonDetails && restoreReading
+        if showingMoonSummary && !restoreReading { moonDetails = false }
         presentedByHover = false
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isOpen, !self.presentedByHover, let model = self.model else { return }
+            if resumeDetails && self.usesMoon {
+                self.refreshPanelLayout()
+                self.restore(self.savedPosition)
+                return
+            }
             let visible = self.presentation(model)
             self.installChrome(model: visible)
             self.renderedModel?.accountLine = visible.accountLine
@@ -6406,6 +6493,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                     if self.showingCardSettings { self.finishCardSettings(); return nil }
                     if self.updateConfirmation != nil { self.cancelUpdateConfirmation(); return nil }
                     if self.activeDailyChart?.cancelComparison() == true { return nil }
+                    if (self.renderedCards[.quota] as? MoonQuotaSection)?.cancelSelection() == true { return nil }
                     self.close()
                     return nil
                 }
@@ -6438,8 +6526,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         if reduceTransparency { style = .solid }
         let contrast = previewIncreaseContrastOverride ?? NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         material = KimiPanelMaterial(style: style, increasedContrast: contrast)
-        veil.apply(material)
+        veil.apply(material, moon: usesMoon)
         for case let card as PanelCardView in stack.arrangedSubviews { card.surface.apply(material) }
+        (renderedCards[.quota] as? MoonQuotaSection)?.applyContrast(contrast)
         switch style {
         case .solid:
             solid.isHidden = false
@@ -6476,6 +6565,42 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return menu
     }
 
+    private func designMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "面板样式（\(design.title)）", action: nil, keyEquivalent: "")
+        item.isEnabled = !showingCardSettings && updateConfirmation == nil
+        let choices = NSMenu()
+        for choice in KimiPanelDesign.allCases {
+            let option = NSMenuItem(title: choice.title, action: #selector(selectDesign(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = choice.rawValue
+            option.state = choice == design ? .on : .off
+            choices.addItem(option)
+        }
+        item.submenu = choices
+        return item
+    }
+
+    @objc private func selectDesign(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let next = KimiPanelDesign(rawValue: raw),
+              next != design, !showingCardSettings, updateConfirmation == nil else { return }
+        if !usesMoon { classicPosition = readingPosition() }
+        design = next
+        if persistenceEnabled { UserDefaults.standard.set(next.rawValue, forKey: KimiPanelDesign.key) }
+        moonDetails = false
+        savedPosition = usesMoon ? nil : classicPosition
+        refreshPanelLayout()
+        applyBackgroundStyle()
+        restore(savedPosition)
+        contentController.view.window?.recalculateKeyViewLoop()
+    }
+
+    @objc fileprivate func toggleMoonDetails() {
+        guard canShowMoonSummary else { return }
+        moonDetails.toggle()
+        refreshPanelLayout()
+        scroll(to: 0)
+    }
+
     /// ⚙ 面板设置菜单（分组结构）：外观与布局（卡片设置入口 + 背景样式子菜单，父标题带当前
     /// 生效样式）+ 通用设置（悬停自动展开 + 开机自启开关）+ 退出 KimiUsage（⌘Q）。
     /// 禁用组头仅作分区导航（无 action、isEnabled=false）；退出语义经 quitItemHandler 在宿主
@@ -6491,6 +6616,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(groupHeader("外观与布局"))
+        menu.addItem(designMenuItem())
         let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
         cards.target = self
         cards.isEnabled = !showingCardSettings && updateConfirmation == nil
@@ -6516,6 +6642,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         login.target = self
         login.state = (loginItemMenuStateProvider?() ?? false) ? .on : .off
         menu.addItem(login)
+        if usesMoon {
+            let item = NSMenuItem(title: "检查更新…   \(model?.version ?? "")", action: #selector(requestUpdateCheck), keyEquivalent: "")
+            item.target = self
+            item.toolTip = BuildInfo.version
+            menu.addItem(item)
+        }
         menu.addItem(NSMenuItem.separator())
         let quit = NSMenuItem(title: "退出 KimiUsage", action: #selector(quitFromMenu), keyEquivalent: "q")
         quit.target = self
@@ -6774,11 +6906,23 @@ private extension UsagePanelModel.BriefDay {
 }
 
 /// 近 30 天每日柱状图。中性色表示其他日期，品牌蓝表示当前读数，固定的比较基准用正文色区分。
-/// 选中制交互：悬停/点击/左右方向键切换，鼠标离开保留最后选中；缺失日缺口不画、不当 0；
+/// 经典版保留最后读数，月相概览把悬停视为临时查看，移出回到固定日或今天。缺失日留空，不当 0。
 /// 命中覆盖整天宽度；面板重建经 configure(initialIndex:) 保留选择。
 final class DailyBarChartCanvas: NSView {
     enum SelectionSource { case initial, hover, click, keyboard }
 
+    private(set) var compact = false
+    private static let mutedBar = NSColor(name: nil) { appearance in
+        switch appearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua,
+                                            .accessibilityHighContrastDarkAqua]) {
+        case .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua:
+            return .secondaryLabelColor
+        case .darkAqua:
+            return NSColor(srgbRed: 0.34, green: 0.39, blue: 0.47, alpha: 1)
+        default:
+            return NSColor(srgbRed: 0.66, green: 0.72, blue: 0.81, alpha: 1)
+        }
+    }
     private var days: [UsagePanelModel.BriefDay] = []
     private(set) var selectedIndex = 0
     private(set) var selectionSource: SelectionSource = .initial
@@ -6809,8 +6953,10 @@ final class DailyBarChartCanvas: NSView {
         KimiDailyComparison.comparableAmount(day.reading)
     }
 
-    func configure(days: [UsagePanelModel.BriefDay], initialIndex: Int, baselineLabel: String? = nil) {
+    func configure(days: [UsagePanelModel.BriefDay], initialIndex: Int, baselineLabel: String? = nil,
+                   compact: Bool = false) {
         self.days = days
+        self.compact = compact
         selectedIndex = clamped(initialIndex)
         selectionSource = .initial
         if let baselineLabel, let day = days.first(where: { $0.label == baselineLabel }), comparable(day) != nil {
@@ -6832,8 +6978,10 @@ final class DailyBarChartCanvas: NSView {
 
     private func select(_ index: Int, source: SelectionSource) {
         let next = clamped(index)
+        // 概览指针移到或点击今天再移出时，下标可能不变，仍需覆盖控制器上次保存的选择。
+        let restore = compact && selectionSource != .initial && source == .initial
         selectionSource = source
-        guard next != selectedIndex else { return }
+        guard next != selectedIndex || restore else { return }
         selectedIndex = next
         needsDisplay = true
         updateAccessibilityValue()
@@ -6855,8 +7003,11 @@ final class DailyBarChartCanvas: NSView {
     private func toggleBaseline() {
         guard days.indices.contains(selectedIndex) else { return }
         let day = days[selectedIndex]
-        if baselineLabel == day.label { baselineLabel = nil }
-        else if comparable(day) != nil { baselineLabel = day.label }
+        if baselineLabel == day.label {
+            cancelComparison()
+            return
+        }
+        if comparable(day) != nil { baselineLabel = day.label }
         needsDisplay = true
         updateAccessibilityValue()
         onBaselineChange?(baselineLabel)
@@ -6866,6 +7017,7 @@ final class DailyBarChartCanvas: NSView {
     func cancelComparison() -> Bool {
         guard baselineLabel != nil else { return false }
         baselineLabel = nil
+        if compact { restoreReading() }
         needsDisplay = true
         updateAccessibilityValue()
         onBaselineChange?(nil)
@@ -6873,18 +7025,21 @@ final class DailyBarChartCanvas: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(0.15).setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        if !compact {
+            NSColor.labelColor.withAlphaComponent(0.15).setFill()
+            NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        }
         guard !days.isEmpty else { return }
         let peak = max(days.compactMap(\.displayAmount).max() ?? 0, 1)
         let chartHeight = bounds.height - 3
-        let width = min(6, columnWidth)
+        let width = compact ? min(6.5, columnWidth * 0.66) : min(6, columnWidth)
+        let other: NSColor = compact ? Self.mutedBar : .tertiaryLabelColor
         let inset = (columnWidth - width) / 2
         for (index, day) in days.enumerated() {
             guard let amount = day.displayAmount else { continue }
             let x = CGFloat(index) * columnWidth + inset
             let color: NSColor = day.label == baselineLabel ? .labelColor
-                : index == selectedIndex ? PanelAccent.codex.color : .tertiaryLabelColor
+                : index == selectedIndex ? PanelAccent.codex.color : other
             color.setFill()
             if amount == 0 {
                 NSRect(x: x, y: 1, width: width, height: 2).fill()
@@ -6927,9 +7082,13 @@ final class DailyBarChartCanvas: NSView {
         toggleBaseline()
     }
     override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
-    override func mouseExited(with event: NSEvent) {
+    override func mouseExited(with event: NSEvent) { restoreReading() }
+
+    private func restoreReading() {
         if let baselineLabel, let index = days.firstIndex(where: { $0.label == baselineLabel }) {
             select(index, source: .initial)
+        } else if compact, !days.isEmpty {
+            select(days.firstIndex(where: { $0.isToday }) ?? days.count - 1, source: .initial)
         }
     }
     override func keyDown(with event: NSEvent) {
@@ -6967,56 +7126,78 @@ private final class DailyBriefSectionView: NSView {
     private let canvas = DailyBarChartCanvas()
     private let comparisonMessage = PanelUI.label("", size: 11, color: .secondaryLabelColor)
     private var fixedComparison: ComparisonRowView?
+    private var compactTicks: NSStackView?
 
     init(model: UsagePanelModel.BriefSection, expanded: Bool, selectedIndex: Int?, baselineLabel: String?,
          target: AnyObject, action: Selector, onSelect: @escaping (Int, String) -> Void,
-         onBaseline: @escaping (String?) -> Void) {
-        dateLabel = PanelUI.label("", size: 10, color: .secondaryLabelColor, wrapping: false,
+         onBaseline: @escaping (String?) -> Void, compact: Bool = false) {
+        dateLabel = PanelUI.label("", size: compact ? 12 : 10, weight: compact ? .medium : .regular,
+                                  color: compact ? .labelColor : .secondaryLabelColor, wrapping: false,
                                   monospacedDigits: true)
-        valueLabel = KimiAnimatedTokenLabel(valueColor: PanelAccent.codex.color, format: Fmt.tokens)
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
+        valueLabel = KimiAnimatedTokenLabel(valueColor: compact ? .labelColor : PanelAccent.codex.color,
+                                            format: Fmt.tokens)
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: compact ? 17 : 18, weight: .semibold)
         valueLabel.identifier = NSUserInterfaceItemIdentifier("kimi-brief-value")
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         comparisonMessage.identifier = NSUserInterfaceItemIdentifier("daily-comparison-message")
         comparisonMessage.alignment = .center
-        comparisonMessage.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        comparisonMessage.heightAnchor.constraint(equalToConstant: compact ? 16 : 30).isActive = true
         let root = PanelUI.stack(spacing: 6)
         let values = model.days.compactMap(\.displayAmount)
         let complete = model.days.count == 30 && values.count == 30 && model.days.allSatisfy(\.scanComplete)
-        let summary = complete ? "30 天 · \(Fmt.tokens(values.reduce(0, +)))" : "数据不足"
-        let header = KimiSectionHeading.make(title: KimiPanelCardID.brief.title, icon: "chart.bar.fill",
-                                             expanded: expanded, target: target, action: action, summary: summary)
-        PanelUI.addFullWidth(header, to: root)
+        if !compact {
+            let summary = complete ? "30 天 · \(Fmt.tokens(values.reduce(0, +)))" : "数据不足"
+            let header = KimiSectionHeading.make(title: KimiPanelCardID.brief.title, icon: "chart.bar.fill",
+                                                 expanded: expanded, target: target, action: action, summary: summary)
+            PanelUI.addFullWidth(header, to: root)
+        }
 
-        if expanded && !values.isEmpty {
-            let selectionRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+        let showBody = expanded || compact
+        if showBody && !values.isEmpty {
+            let selectionRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: compact ? 4 : 6)
+            if compact {
+                dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+                unitLabel.font = .systemFont(ofSize: 11)
+                selectionRow.addArrangedSubview(dateLabel)
+            }
             selectionRow.addArrangedSubview(valueLabel)
             selectionRow.addArrangedSubview(unitLabel)
             selectionRow.addArrangedSubview(PanelUI.spacer())
-            selectionRow.addArrangedSubview(dateLabel)
+            if compact {
+                let scope = PanelUI.label(complete ? "本机 · 近 30 天" : "统计不完整",
+                                          size: 11, color: .secondaryLabelColor, wrapping: false)
+                selectionRow.setCustomSpacing(2, after: valueLabel)
+                selectionRow.addArrangedSubview(scope)
+            } else {
+                selectionRow.addArrangedSubview(dateLabel)
+            }
             PanelUI.addFullWidth(selectionRow, to: root)
-            root.setCustomSpacing(2, after: selectionRow)
+            root.setCustomSpacing(compact ? 7 : 2, after: selectionRow)
 
             canvas.configure(days: model.days, initialIndex: selectedIndex ?? model.days.count - 1,
-                             baselineLabel: baselineLabel)
+                             baselineLabel: baselineLabel, compact: compact)
             canvas.focusRingType = .default
             canvas.onSelect = { [weak self] index in
                 guard let self, self.canvas.dayList.indices.contains(index) else { return }
                 let label = self.canvas.dayList[index].label
                 let source = self.canvas.selectionSource
                 self.syncSelection(index, animated: source == .keyboard || source == .click)
-                onSelect(index, label)
+                // 概览移过柱子只更新当前读数，避免下次刷新误把鼠标路过的日期当作固定选择。
+                if !compact || source == .initial || source == .keyboard { onSelect(index, label) }
             }
             canvas.onBaselineChange = { [weak self] label in
-                self?.syncSelection(self?.canvas.selectedIndex ?? 0)
+                guard let self else { return }
+                let i = self.canvas.selectedIndex
+                self.syncSelection(i)
+                if compact, let label, self.canvas.dayList[i].label == label { onSelect(i, label) }
                 onBaseline(label)
             }
             canvas.setAccessibilityElement(true)
             canvas.setAccessibilityRole(.group)
             canvas.setAccessibilityLabel("近 30 天每日用量柱状图，左右方向键选日，空格固定或取消基准，Esc 取消比较")
-            canvas.heightAnchor.constraint(equalToConstant: 50).isActive = true
+            canvas.heightAnchor.constraint(equalToConstant: compact ? 41 : 50).isActive = true
             PanelUI.addFullWidth(canvas, to: root)
 
             let ticks = PanelUI.stack(orientation: .horizontal, spacing: 0)
@@ -7026,8 +7207,8 @@ private final class DailyBriefSectionView: NSView {
                let last = model.days.last {
                 for (tick, alignment) in [(first.label, NSTextAlignment.left),
                                           (mid.label, NSTextAlignment.center),
-                                          (last.label, NSTextAlignment.right)] {
-                    let label = PanelUI.label(tick, size: 10, color: .secondaryLabelColor,
+                                          (compact && last.isToday ? "今天" : last.label, NSTextAlignment.right)] {
+                    let label = PanelUI.label(tick, size: compact ? 11 : 10, color: .secondaryLabelColor,
                         wrapping: false, monospacedDigits: true)
                     label.alignment = alignment
                     ticks.addArrangedSubview(label)
@@ -7037,15 +7218,23 @@ private final class DailyBriefSectionView: NSView {
             root.setCustomSpacing(6, after: ticks)
 
             PanelUI.addFullWidth(comparisonMessage, to: root)
-            let fixed = ComparisonRowView(day: model.day, week: model.week)
-            fixed.identifier = NSUserInterfaceItemIdentifier("daily-comparison-baseline")
-            fixedComparison = fixed
-            PanelUI.addFullWidth(fixed, to: root)
+            if compact {
+                // 比较时占用原来的日期轴位置，固定或解除不会改变面板高度。
+                comparisonMessage.maximumNumberOfLines = 1
+                comparisonMessage.cell?.lineBreakMode = .byTruncatingTail
+                ticks.heightAnchor.constraint(equalToConstant: 16).isActive = true
+                compactTicks = ticks
+            } else {
+                let fixed = ComparisonRowView(day: model.day, week: model.week)
+                fixed.identifier = NSUserInterfaceItemIdentifier("daily-comparison-baseline")
+                fixedComparison = fixed
+                PanelUI.addFullWidth(fixed, to: root)
+            }
             syncSelection(canvas.selectedIndex)
-        } else if expanded && model.notices.isEmpty {
+        } else if showBody && model.notices.isEmpty {
             PanelUI.addFullWidth(PanelUI.label("暂无可用的每日记录", size: 11, color: .secondaryLabelColor), to: root)
         }
-        if expanded {
+        if showBody {
             for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
         }
         addSubview(root)
@@ -7056,13 +7245,22 @@ private final class DailyBriefSectionView: NSView {
     private func syncSelection(_ index: Int, animated: Bool = false) {
         guard canvas.dayList.indices.contains(index) else { return }
         let day = canvas.dayList[index]
-        dateLabel.stringValue = canvas.selectionDateText(day)
+        if canvas.compact {
+            dateLabel.stringValue = day.isToday ? "今日用量" : "\(day.label) 用量"
+            dateLabel.toolTip = canvas.selectionDateText(day)
+        } else {
+            dateLabel.stringValue = canvas.selectionDateText(day)
+        }
         unitLabel.isHidden = day.displayAmount == nil
         valueLabel.setTokens(day.displayAmount, animated: animated)
         let comparison = canvas.comparisonText
         comparisonMessage.stringValue = comparison ?? ""
         comparisonMessage.setAccessibilityValue(comparison)
         comparisonMessage.isHidden = comparison == nil
+        if let compactTicks {
+            compactTicks.isHidden = comparison != nil
+            comparisonMessage.toolTip = comparison
+        }
         fixedComparison?.isHidden = comparison != nil
     }
 }
@@ -7698,7 +7896,26 @@ private final class PanelFooterView: NSView {
             dot.heightAnchor.constraint(equalToConstant: 6),
             dot.topAnchor.constraint(equalTo: version.topAnchor, constant: -2),
             dot.trailingAnchor.constraint(equalTo: version.trailingAnchor, constant: -2)])
-        meta.addArrangedSubview(version)
+        if target.canShowMoonSummary {
+            let more = PanelActionButton()
+            more.title = target.showingMoonSummary ? "查看明细" : "返回概览"
+            more.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            more.image = NSImage(systemSymbolName: target.showingMoonSummary ? "chevron.down" : "chevron.up",
+                                 accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+            more.contentTintColor = .labelColor
+            more.imagePosition = .imageTrailing
+            more.isBordered = false
+            more.setButtonType(.momentaryChange)
+            more.identifier = .init("PanelRole.footer.details")
+            more.setAccessibilityExpanded(!target.showingMoonSummary)
+            more.target = target
+            more.action = #selector(UsagePanelController.toggleMoonDetails)
+            more.widthAnchor.constraint(equalToConstant: 74).isActive = true
+            more.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            meta.addArrangedSubview(more)
+        } else {
+            meta.addArrangedSubview(version)
+        }
         meta.addArrangedSubview(PanelUI.spacer())
 
         // 这个时间只代表 7 天额度，月度额度和本机扫描的更新频率不同。
@@ -7736,6 +7953,14 @@ private final class PanelFooterView: NSView {
         refresh.wantsLayer = true
         refresh.alignment = .center
         refresh.attributedTitle = Self.refreshAttributedTitle(inFlight: model.refreshBusyVisible)
+        if target.usesMoon && !model.refreshBusyVisible {
+            refresh.style = .plain
+            refresh.title = ""
+            refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+            refresh.imagePosition = .imageOnly
+            refresh.contentTintColor = KimiPanelMaterial.secondary
+        }
         // 点击当帧即禁用；文案则由延迟 busy 位控制，快速完成不显示“刷新中…”。
         refresh.setAccessibilityLabel(model.refreshBusyVisible ? "刷新中" : "刷新额度和本机用量")
         refresh.toolTip = "刷新额度和本机用量（⌘R）"
@@ -7744,7 +7969,8 @@ private final class PanelFooterView: NSView {
         refresh.keyEquivalentModifierMask = model.refreshItem.keyEquivalentModifierMask
         refresh.identifier = NSUserInterfaceItemIdentifier("PanelRole.footer.refresh")
         refresh.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        refresh.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(refresh.attributedTitle.size().width) + 24).isActive = true
+        let refreshWidth = target.usesMoon && !model.refreshBusyVisible ? 28 : ceil(refresh.attributedTitle.size().width) + 24
+        refresh.widthAnchor.constraint(greaterThanOrEqualToConstant: refreshWidth).isActive = true
         meta.addArrangedSubview(refresh)
 
         root.addArrangedSubview(meta)
@@ -7939,6 +8165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.quitItemHandler = { [weak self] in self?.onQuit() }
         panelController.onQuitRequest = { [weak self] in self?.onQuit() }
         if visualPreview { configureVisualPreview(); return }
+        panelController.loadDesign(.load())
         autoInstallLoginItemIfNeeded()
         setupQuotaHistory()
         rebuildMenu()
@@ -8708,6 +8935,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments
         // 所有 --visual-preview* 路径统一禁止持久化：预览运行真实二进制，样式选择只影响本次渲染。
         panelController.previewSuppressesPersistence = true
+        if args.contains("--visual-preview-moon") || args.contains("--visual-preview-moon-test") {
+            panelController.loadDesign(.moon, details: args.contains("--visual-preview-details"))
+        }
         panelController.previewOverrideHoverPrivacy()
         // 卡片布局预览基线一律默认布局：忽略生产 UserDefaults 里可能存在的自定义顺序/显隐（GLM 同款），
         // 保证预览矩阵确定性；下述专用旗标再在其上覆盖状态。
@@ -8777,6 +9007,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.planName = "Allegretto"
         usage.accountName = "示例用户"; usage.accountPhone = "100****0000"
         usage.fiveHourReset = now.addingTimeInterval(18000); usage.sevenDayReset = now.addingTimeInterval(604800); usage.monthReset = now.addingTimeInterval(2592000)
+        if args.contains("--visual-preview-moon-sample") {
+            usage.fiveHourUsed = 0.36
+            usage.sevenDayUsed = 0.21
+            usage.fiveHourReset = now.addingTimeInterval(0.38 * QuotaPace.fiveHourDuration)
+            usage.sevenDayReset = now.addingTimeInterval(0.64 * QuotaPace.sevenDayDuration)
+            usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
+        }
         if args.contains("--visual-preview-tight") {
             usage.fiveHourUsed = 0.21; usage.sevenDayUsed = 0.90
             usage.fiveHourReset = now.addingTimeInterval(0.94 * QuotaPace.fiveHourDuration)
@@ -8940,6 +9177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.panelController.toggle(anchoredTo: button)
+            if args.contains("--visual-preview-moon-test") {
+                guard self.panelController.verifyMoonForPreview() else { exit(1) }
+                print("KimiUsage moon test: PASS")
+                exit(0)
+            }
             if args.contains("--visual-preview-hover-test") {
                 // 必须用 Timer 而非 dispatch 调度：本块处于 didFinishLaunching 的主队列 drain
                 // 链中，测试内的 RunLoop.run(until:) 嵌套运行不会服务被外层 dispatch 块占住
@@ -9156,16 +9398,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fputs("KimiUsage background menu test: FAIL: \(message)\n", stderr)
             exit(1)
         }
-        guard panelController.keyWindowForPreview() != nil,
-              let headerButton = panelController.headerSettingsButtonForTest else {
+        guard panelController.keyWindowForPreview() != nil else {
             fail("header panel settings button not found")
         }
         let defaultsKey = PanelBackgroundStyle.defaultsKey
         let storedBefore = UserDefaults.standard.string(forKey: defaultsKey)
-        // 统一菜单（分组结构）：0=外观与布局（组头）1=卡片显示与排序… 2=背景样式（子菜单）
-        // 3=分隔线 4=通用设置（组头）5=悬停自动展开 6=悬停隐私 7=开机自启 8=分隔线 9=退出 KimiUsage；
-        // 子菜单顺序固定 0=纯色 1=液态玻璃 2=经典毛玻璃
-        let plan: [(index: Int, style: PanelBackgroundStyle)] = [(1, .liquidGlass), (2, .classicMaterial)]
+        let originalDesign = UserDefaults.standard.string(forKey: KimiPanelDesign.key)
+        // 每次从当前页眉重新打开原生菜单，验证切换后新按钮仍接线、背景选择不丢。
+        let plan: [(design: KimiPanelDesign, style: PanelBackgroundStyle)] = [
+            (.classic, .liquidGlass), (.moon, .liquidGlass), (.moon, .classicMaterial), (.classic, .classicMaterial)
+        ]
         var step = 0
         func scheduleSelection() -> NSObjectProtocol {
             // 只在真实菜单开始跟踪时派发动作，避免合成点击比固定延迟更早结束。
@@ -9173,23 +9415,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                    object: nil, queue: nil) { [weak self] notification in
                 guard let self, let menu = self.panelController.activePanelMenu,
                       notification.object as? NSMenu === menu else { return }
-                guard menu.items.count == 10,
+                let current = self.panelController.design
+                guard menu.items.count == (current == .moon ? 12 : 11),
                       menu.items[0].title == "外观与布局", !menu.items[0].isEnabled,
-                      menu.items[1].title == "卡片显示与排序…",
-                      menu.items[2].title.hasPrefix("背景样式（"), let submenu = menu.items[2].submenu,
-                      menu.items[4].title == "通用设置", !menu.items[4].isEnabled,
-                      menu.items[5].title == "悬停自动展开", menu.items[6].title == "悬停时隐藏账号信息",
-                      menu.items[7].title == "开机自启", menu.items[8].title.isEmpty, menu.items[9].title == "退出 KimiUsage" else {
+                      menu.items[1].title == "面板样式（\(current.title)）", let designs = menu.items[1].submenu,
+                      menu.items[2].title == "卡片显示与排序…",
+                      menu.items[3].title.hasPrefix("背景样式（"), let submenu = menu.items[3].submenu,
+                      menu.items[5].title == "通用设置", !menu.items[5].isEnabled,
+                      menu.items[6].title == "悬停自动展开", menu.items[7].title == "悬停时隐藏账号信息",
+                      menu.items[8].title == "开机自启", menu.items.last?.title == "退出 KimiUsage" else {
                     fputs("KimiUsage background menu test: FAIL: panel menu structure changed\n", stderr)
                     exit(1)
                 }
-                submenu.performActionForItem(at: plan[step].index)
+                let goal = plan[step]
+                let choices = goal.design == current ? submenu : designs
+                let desired = goal.design == current ? goal.style.rawValue : goal.design.rawValue
+                guard let index = choices.items.firstIndex(where: { $0.representedObject as? String == desired }) else {
+                    fail("missing submenu item")
+                }
+                choices.performActionForItem(at: index)
                 let cancel = Timer(timeInterval: 0.05, repeats: false) { _ in menu.cancelTracking() }
                 RunLoop.main.add(cancel, forMode: .common)
             }
         }
         func verify(_ style: PanelBackgroundStyle) {
-            guard panelController.storedBackgroundStyle == style else {
+            guard panelController.storedBackgroundStyle == style, panelController.design == plan[step].design else {
                 fail("menu selection was not applied (\(style.rawValue))")
             }
             guard panelController.isOpen else {
@@ -9202,10 +9452,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func next() {
             guard step < plan.count else {
                 let storedAfter = UserDefaults.standard.string(forKey: defaultsKey)
-                guard storedAfter == storedBefore else { fail("preview wrote real UserDefaults") }
-                print("KimiUsage background menu test: PASS liquidGlass+classicMaterial selected, popover kept open, monitors restored, real defaults untouched")
+                guard storedAfter == storedBefore, UserDefaults.standard.string(forKey: KimiPanelDesign.key) == originalDesign
+                    else { fail("preview wrote real UserDefaults") }
+                print("KimiUsage background menu test: PASS classic → moon → classic, liquidGlass + classicMaterial, monitors restored, real defaults untouched")
                 exit(0)
             }
+            guard let headerButton = panelController.headerSettingsButtonForTest else { fail("settings button missing") }
             let observer = scheduleSelection()
             let watchdog = Timer(timeInterval: 10, repeats: false) { [weak self] _ in
                 self?.panelController.activePanelMenu?.cancelTracking()
@@ -9458,12 +9710,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.panelController.containsReceiptForPreview($0, changed ? "5h/7d 已变" : "额度无变化")
             }) else { return fail("refresh receipt (open=\(self.panelController.isOpen), busy=\(self.manualRefreshInFlight))") }
             if changed {
-                let rows = self.panelController.arrangedContentViewsForTest.compactMap { $0 as? QuotaSectionView }
-                    .flatMap { $0.contentStack.arrangedSubviews.compactMap { $0 as? QuotaWindowView } }
-                let highlights = rows.filter { $0.remainingLabel.layer?.animation(forKey: "panel.refresh") != nil }
+                let cards = self.panelController.arrangedContentViewsForTest
+                let rows: [(title: String, value: NSTextField)]
+                if self.panelController.usesMoon {
+                    rows = cards.compactMap { $0 as? MoonQuotaSection }
+                        .flatMap { $0.readings.map { ($0.quota.title, $0.valueLabel) } }
+                } else {
+                    rows = cards.compactMap { $0 as? QuotaSectionView }
+                        .flatMap { $0.contentStack.arrangedSubviews.compactMap { $0 as? QuotaWindowView } }
+                        .map { ($0.title, $0.remainingLabel) }
+                }
+                let highlights = rows.filter { $0.value.layer?.animation(forKey: "panel.refresh") != nil }
                 let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                     || CommandLine.arguments.contains("--visual-preview-reduce-motion")
-                guard rows.count == 3, highlights.map(\.title) == (reduce ? [] : ["5 小时", "7 天"])
+                guard rows.count == 3, highlights.map({ $0.title }) == (reduce ? [] : ["5 小时", "7 天"])
                     else { return fail("changed quota highlights") }
             }
             // 刷新不再收起面板（与点击「立即刷新」同路径），随后手动走关闭→重开→⌘Q
@@ -11202,37 +11462,42 @@ enum KimiOfflineRegression {
             defer { endHoverBackend() }
             _ = KimiPanelLayoutStore.beginMemoryOverride()   // 重置 backend：设置页会话从干净状态开始
             let settingsController = UsagePanelController()
+            try expect(KimiPanelDesign.parse(nil) == .classic && KimiPanelDesign.parse("future") == .classic &&
+                       KimiPanelDesign.parse("moon") == .moon && KimiPanelDesign.parse("classic") == .classic,
+                       "面板选择的缺省值或存储值有误")
             settingsController.previewReduceTransparencyOverride = false
             settingsController.previewSuppressesPersistence = true
             let panelMenu = settingsController.makePanelSettingsMenu()
-            try expect(panelMenu.items.map(\.title) == ["外观与布局", "卡片显示与排序…", "背景样式（纯色）", "",
+            try expect(panelMenu.items.first(where: { $0.title.hasPrefix("面板样式") })?.submenu?.items.map(\.title)
+                       == ["经典", "月相 · 探索版"], "面板样式菜单缺少可选样式")
+            try expect(panelMenu.items.map(\.title) == ["外观与布局", "面板样式（经典）", "卡片显示与排序…", "背景样式（纯色）", "",
                                                         "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 KimiUsage"],
                        "panel settings menu structure changed: \(panelMenu.items.map(\.title))")
             try expect(!panelMenu.items[0].isEnabled && panelMenu.items[0].action == nil
-                       && !panelMenu.items[4].isEnabled && panelMenu.items[4].action == nil,
+                       && !panelMenu.items[5].isEnabled && panelMenu.items[5].action == nil,
                        "group headers must be disabled with no action")
-            try expect(panelMenu.items[1].target != nil && panelMenu.items[1].action != nil
-                       && panelMenu.items[1].isEnabled,
+            try expect(panelMenu.items[2].target != nil && panelMenu.items[2].action != nil
+                       && panelMenu.items[2].isEnabled,
                        "card settings entry missing target/action or wrongly disabled")
-            try expect(panelMenu.items[2].submenu?.items.count == PanelBackgroundStyle.allCases.count,
+            try expect(panelMenu.items[3].submenu?.items.count == PanelBackgroundStyle.allCases.count,
                        "background submenu lost styles")
-            try expect(panelMenu.items[5].target != nil && panelMenu.items[5].action != nil,
+            try expect(panelMenu.items[6].target != nil && panelMenu.items[6].action != nil,
                        "hover toggle missing target/action")
-            try expect(panelMenu.items[5].state == .on,
+            try expect(panelMenu.items[6].state == .on,
                        "hover toggle must default to on (no stored value)")
-            try expect(panelMenu.items[6].state == .on && !PanelHoverPrivacyPreference.hasValueForTest,
+            try expect(panelMenu.items[7].state == .on && !PanelHoverPrivacyPreference.hasValueForTest,
                        "hover privacy must default to on")
-            panelMenu.performActionForItem(at: 6)
-            try expect(settingsController.makePanelSettingsMenu().items[6].state == .off && !PanelHoverPrivacyPreference.hasValueForTest,
+            panelMenu.performActionForItem(at: 7)
+            try expect(settingsController.makePanelSettingsMenu().items[7].state == .off && !PanelHoverPrivacyPreference.hasValueForTest,
                        "preview privacy toggle must not persist")
-            try expect(panelMenu.items[7].target != nil && panelMenu.items[7].action != nil,
+            try expect(panelMenu.items[8].target != nil && panelMenu.items[8].action != nil,
                        "login toggle missing target/action")
-            try expect(panelMenu.items[7].state == .off,
+            try expect(panelMenu.items[8].state == .off,
                        "login toggle must default to off (no provider on isolated controller)")
-            try expect(panelMenu.items[9].target === settingsController
-                       && panelMenu.items[9].action == #selector(UsagePanelController.quitFromMenu)
-                       && panelMenu.items[9].keyEquivalent == "q"
-                       && panelMenu.items[9].keyEquivalentModifierMask == .command,
+            try expect(panelMenu.items[10].target === settingsController
+                       && panelMenu.items[10].action == #selector(UsagePanelController.quitFromMenu)
+                       && panelMenu.items[10].keyEquivalent == "q"
+                       && panelMenu.items[10].keyEquivalentModifierMask == .command,
                        "menu quit item wiring/keyEquivalent changed")
 
             // 原位设置页（离线可断言部分）：编辑器结构、排序按钮、进出与布局应用。

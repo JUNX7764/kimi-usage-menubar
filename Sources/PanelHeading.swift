@@ -8,7 +8,8 @@ final class KimiSectionHeading: NSStackView {
     private var pressed = false
 
     static func make(title: String, icon: String, expanded: Bool, target: AnyObject,
-                     action: Selector, accessory: NSView? = nil, summary: String? = nil) -> NSStackView {
+                     action: Selector, accessory: NSView? = nil, summary: String? = nil,
+                     moonDetails: Bool = false, preview: MoonSectionPreview? = nil) -> NSStackView {
         let row = KimiSectionHeading()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
@@ -16,23 +17,32 @@ final class KimiSectionHeading: NSStackView {
         row.spacing = 6
         row.wantsLayer = true
         row.layer?.cornerRadius = 6
-        row.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        let symbol = PanelUI.symbol(icon, size: 14, color: KimiPanelMaterial.secondary)
-        symbol.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        symbol.setAccessibilityElement(false)
-        row.addArrangedSubview(symbol)
-        let name = PanelUI.label(title, size: 12, weight: .semibold, wrapping: false)
+        row.heightAnchor.constraint(equalToConstant: moonDetails ? (expanded ? 34 : 41) : 24).isActive = true
+        if !moonDetails {
+            let symbol = PanelUI.symbol(icon, size: 14, color: KimiPanelMaterial.secondary)
+            symbol.widthAnchor.constraint(equalToConstant: 18).isActive = true
+            symbol.setAccessibilityElement(false)
+            row.addArrangedSubview(symbol)
+        }
+        let visibleTitle = moonDetails && title == KimiPanelCardID.brief.title ? "每日趋势" : title
+        let name = PanelUI.label(visibleTitle, size: moonDetails ? 13 : 12, weight: .semibold,
+            color: moonDetails && expanded ? MoonDetailSection.ink : .labelColor, wrapping: false)
         name.setContentCompressionResistancePriority(.required, for: .horizontal)
         name.setAccessibilityElement(false)
         row.addArrangedSubview(name)
         row.addArrangedSubview(PanelUI.spacer())
         let button = row.disclosure
         if expanded, let accessory {
-            row.accessory = accessory
+            // 只有周期控件有独立动作；日期和数值仍属于整行开合热区。
+            if !moonDetails || accessory is KimiPeriodSelector { row.accessory = accessory }
             row.addArrangedSubview(accessory)
-        } else if !expanded, let summary, !summary.isEmpty {
-            let text = PanelUI.label(summary, size: 11, color: KimiPanelMaterial.secondary,
+        } else if !expanded || moonDetails, let summary, !summary.isEmpty {
+            if moonDetails, !expanded, let preview, preview.hasContent {
+                row.addArrangedSubview(MoonSummaryGraphic(preview))
+            }
+            let text = PanelUI.label(summary, size: moonDetails ? 11.5 : 11, color: KimiPanelMaterial.secondary,
                                      wrapping: false, monospacedDigits: true)
+            if moonDetails { text.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal) }
             text.alignment = .right
             text.toolTip = summary
             text.setAccessibilityElement(false)
@@ -46,12 +56,12 @@ final class KimiSectionHeading: NSStackView {
         button.wantsLayer = true
         button.image = NSImage(systemSymbolName: expanded ? "chevron.down" : "chevron.right",
                                accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: moonDetails ? 10 : 12, weight: .regular))
         button.contentTintColor = KimiPanelMaterial.secondary
         button.setAccessibilityExpanded(expanded)
         button.setAccessibilityLabel((expanded ? "折叠" : "展开") + title)
         button.setButtonType(.momentaryChange)
-        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        button.widthAnchor.constraint(equalToConstant: moonDetails ? 18 : 24).isActive = true
         button.heightAnchor.constraint(equalToConstant: 24).isActive = true
         row.addArrangedSubview(button)
         return row

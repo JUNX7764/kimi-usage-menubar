@@ -33,14 +33,15 @@
 - **三窗口匀速参考与结构刻度**：`Sources/QuotaPace.swift` 以显式传入的同一个 `now` 计算 `T=(reset-now)/窗口总时长`，填充仍表示剩余比例 `R`；5 小时 / 7 天 / 月度分别固定为 18000 / 604800 / 2592000 秒（月度按 30 天），结果按 0.001 量化后进入 `UsagePanelModel.Quota.pace` 参与等值跳过。月度正源与有效备援统一使用合并后的 `monthReset`。缺剩余或 reset、非法比例、`reset<=now`、超出窗口、窗口 error 或 stale 均返回 nil，不硬夹成 0/1。经典版标题列 38pt、余额列 42pt 且数值右对齐。实际不足 20% 但取整会显示 20% 时，面板与菜单栏显示 `<20%` 并保持低额颜色。经典版正常窗口采用上下两行：24pt 上行为「标题—剩余百分比—弹性间隔—reset」，下行为独立占满卡片内容宽度的进度条，卡头不再设置「重置时间」列头。8pt 轨道居中在 18pt 绘制区，4×14pt 竖线使用 `labelColor` 实芯和 1pt `windowBackgroundColor` 边框，0%/100% 端点保留完整线宽；任一窗口有线时卡头显示带说明 tooltip 的「│ 匀速参考」，全部无线则隐藏。结构圆点由窗口时长而非 pace 决定：5 小时 / 7 天 / 月度分别在 5 / 7 / 4 等分点绘制 4 / 6 / 3 个 3.2pt 半透明圆点，无有效参考线时也保留。每点由轨道侧底层和按原始填充宽度裁切的填充侧 overlay 组成，跨越填充边缘、明暗外观和 stale/error 灰态均分别保持对比；圆点与参考线的 1pt 外扩范围相交时隐藏圆点，参考线优先。tooltip 与 VoiceOver 播报剩余、参考和百分点差，`<1%` 仅影响文本，填充和差值仍用原始 R；图形不截获鼠标命中。
 - **额度行 reset、原位匀速估算与菜单栏失效**：`Sources/QuotaOverview.swift` 只做确定性展示计算。reset 在今天/明天显示「今天/明天 HH:mm 重置」，最后一小时按向上取整分钟倒计时（整一小时显示「1 小时后重置」），`reset<=now` 显示「等待重置确认」并隐藏旧比例；完整原时间始终保留在 tooltip/VoiceOver，stale/error 时不制造分钟倒计时。有效且没有异常的额度行在悬停或 Tab 聚焦时显示匀速折合时长与百分点差。在经典版中，差值通常临时替换重置时间。若真实余额低于 20%、低于参考且重置还需超过一小时，则保留重置时间并在进度条下常显提醒。经典版悬停或聚焦时显示差值线，在轨道下方留出 3pt 间隔，画出 2pt 高的圆头下划线，连接实际填充末端与参考线中心。超前消耗用橙色，节余用绿色，文字同色；持平或无有效比较时不画，移开且失焦后恢复。可用时长按各自完整窗口时长 × 原始 Double 剩余比例匀速估算，节余/超前使用原始 R 与 T 的 Double 百分点差，微小非零差显示 `<0.1` 且保留方向，不先转 Int。估算口径和完整 reset 在 tooltip/VoiceOver 中明确；无有效 pace 或数据异常时不生成比较，保留 reset 与既有降级。菜单栏继续按实际富文本内容计算宽度、保持 21pt 两行；5H/7D 的 `reset<=now` 时统一显示文本符号「⚠」和「--」，不继续显示旧剩余百分比。以上仅由现有 10 秒刷新和本地时间驱动，不新增网络请求。
 - **头部账号行**：`GET https://www.kimi.com/api/user`（Kimi Web 认证）取昵称与手机号；手机号由服务端打码返回，仅在固定面板或关闭悬停隐私后展示。Kimi 账号可能为手机号/微信注册，无 email 字段，账号行显示「昵称（打码手机号）」，两者皆缺时隐藏。随月度接口同在慢轮刷新，401 走相同的 refresh→重试链，同一账号内失败保留旧值。
-- **面板卡片布局**：固定头尾，默认 330pt、窄预览 300pt，高度不超过屏幕可用高度的 85%。`panelCardLayout.v1` 保存 order、hidden、collapsed。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开；额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。隐藏仍统计，全部隐藏时提供恢复入口。
+- **面板卡片布局**：固定头尾，默认 330pt、窄预览 300pt，高度不超过屏幕可用高度的 85%。`panelCardLayout.v1` 保存 order、hidden、collapsed 和可选的 useMoonHistoryDefault。只有新布局且用户尚未手动开合过周期回顾时，才保存该标记。调整其他分区或排序后，月相的周期回顾仍默认收起。已有旧布局、或用户明确开合过周期时，两种样式都使用原有折叠偏好。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开；额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。隐藏仍统计，全部隐藏时提供恢复入口。
 - **卡片交互**　五张可折叠卡片通过 `KimiSectionHeading` 提供整行点击和独立周期控件，收起时放摘要。卡头只有一个键盘焦点。切换时复用其他卡片，按控件标识恢复焦点。主动开合使用 160ms 箭头旋转、展开时 120ms 渐显。系统减少动态效果时禁用。
 - **阅读位置与隐私**：悬停定位剩余额度，不覆盖点击打开的卡片锚点和相对偏移。`panel.hoverOpen.hideAccount` 缺省开启，悬停仅将展示副本的账号行替换为「当前账号」，点击固定恢复。后台轮询复用未变卡片，设置编辑器和长更新说明保留原视图及滚动位置。Esc 先取消拖动，再退出眼前的设置或更新说明。主面板上的每日比较基准保留到用户回到主面板后取消。
-- **额度周期回顾**：仅将本次有效 7 天额度响应写入本地历史，不新增网络请求，不使用 merged 旧值或本地 Token 反推。每轮一根居中 12pt 灰色上限槽（圆角 2pt），Kimi 动态蓝填充从槽底按该轮自身上限归一化生长（0% 不画填充、100% 填满，不用最小高度伪造面积；填充透明度 0.72、选中/悬停 1.0，灰槽 0.25）——对齐 GLMUsage v1.5.3，仅色系不同；每屏 6 轮，首批 12 轮并可逐批扩展。图上方一行放已用、距上限与当前轮图例与「更早记录」+ 翻页（单页隐藏，行高固定不漂移），96pt 图布/66pt 柱区，图下一行选中轮次窗口/状态；柔和列底三级（悬停 0.11 / 固定选中 0.08 / 当前轮 0.05）；完整双行详情只在画布原生延迟 tooltip 呈现（真实命中区域有效），不再有图内即时浮层。选中列仅以日期/百分比品牌蓝表达，无整列底板、额外基线或整幅焦点外框（点击固定后画布仍是第一响应者，可方向键逐组）。每轮日期正下方显示该轮已用百分比，短历史按固定六列槽宽靠右且不伪造记录。卡片图标为 `clock.arrow.circlepath`，与每日趋势 · 本机 `chart.bar.fill` 区分。状态机区分正常到期、窗口变化原因未知和观测缺口，候选需独立请求确认，缺口不补零。完整口径见 `docs/project/17-quota-cycle-history.md`。
+- **额度周期回顾**　仅将本次有效的 7 天额度响应写入本地历史，不增加请求，不用合并保留的旧值或本机 Token 反推。每页最多 6 轮，短历史靠右，首批 12 轮并可逐批扩展。96pt 画布中，经典版用 12×66pt 连续槽，月相明细用 17×54pt 分段槽。两者都按已用比例从底部填充，0% 留空，缺口不补零。悬停时同步更新日期、百分比、轮次状态和原生 tooltip，移出恢复固定选择，左右键可以跨页。观测、结束和候选确认规则见 `docs/project/17-quota-cycle-history.md`。
 - **周期历史存储**：`~/Library/Application Support/KimiUsage/quota-history/` 按 Kimi Code API Key 的加盐 SHA256 作用域分区，原始 key/salt 不进入历史 JSON；目录 0700、文件 0600，复用 `AtomicJSONFile`。key 轮换后重新记录，等值样本只在五分钟心跳落盘；损坏/未来版本不得自动覆盖。协调器串行读写，快照经 generation 防止旧账号回调覆盖 UI。
-- **面板样式**　⚙ → 面板样式可即时切换「经典」与「月相 · 探索版」。`panel.design.v1` 保存 `classic` 或 `moon`，缺失或未知值回退到经典。两种样式共用 `UsagePanelModel`、背景和卡片偏好。月相概览展示可见的额度卡和已展开且可见的每日趋势，隐藏额度卡时直接展示其余可见卡片。「查看明细」恢复原六卡顺序、显隐和折叠状态。
+- **面板样式**　⚙ → 面板样式可即时切换「经典」与「月相 · 探索版」。`panel.design.v1` 保存 `classic` 或 `moon`，缺失或未知值回退到经典。两种样式共用 `UsagePanelModel`、背景和卡片偏好。月相概览展示可见的额度卡和已展开且可见的每日趋势，隐藏额度卡时直接展示其余可见卡片。「查看明细」沿用保存的顺序、显隐和折叠状态。没有已保存的布局时，月相初始收起周期回顾、工具明细和缓存命中，经典版只收起后两项。切换样式不写入布局。
 - **月相读数**　5 小时余额决定亮面比例，读数缺失、数据过期、读取失败或等待重置确认时不画月球。7 天在左，月度在右。长刻度按窗口分组，倒三角标出匀速参考。悬停或 Tab 聚焦只更新独立说明和差值线，重置时间保持可见。点击、空格或回车可固定或取消选择。
-- **面板设置入口与背景样式**　右上角齿轮菜单提供卡片设置、面板样式、背景样式、悬停自动展开、悬停隐私、开机自启和退出。`panelBackgroundStyle` 缺省或非法时使用纯色。打开、选择、系统无障碍通知均通过 `applyBackgroundStyle()` 就地更新，不重建卡片。卡片使用 12pt 连续圆角；纯色使用冷灰底板和实色卡片，玻璃样式通过渐变边缘和头尾遮罩保持对比，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
+- **月相明细**　额度之外的五个分区使用 `MoonDetailSection`，共用面板底色，细分隔线与上方刻度对齐。收起后标题旁保留摘要，有数据和空间时附趋势、周期、工具或缓存缩略图。本机用量按周期展开模型。每日趋势标题默认标出范围，悬停或用左右键查看单日用量，移出回到范围或固定基准。比较两日时差值行临时替换日环比和 7 日环比。工具行并列显示份额条、总量和占比。缓存整体和来源按未舍入的命中率绘制进度条，无有效比例时省略，来源仍可逐个或批量展开查看模型。
+- **面板设置入口与背景样式**　右上角齿轮菜单提供卡片设置、面板样式、背景样式、悬停自动展开、悬停隐私、开机自启和退出。`panelBackgroundStyle` 缺省或非法时使用纯色。打开、选择、系统无障碍通知均通过 `applyBackgroundStyle()` 就地更新，不重建卡片。独立卡片使用 12pt 连续圆角；纯色使用冷灰底板和实色卡片，玻璃样式通过渐变边缘和头尾遮罩保持对比，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
 - **底栏**　经典版版本按钮保留完整构建标识的提示和更新圆点。月相版通过 ⚙ 检查更新，底栏可切换概览和明细。两种样式的时间都来自 7 天额度的最后一次成功读取，失败时显示「7 天未更新」。⌘R 与点击刷新走同一路径。
 - **手动刷新**：手动点击或 ⌘R 立即防重入，`refreshInFlight` 控制禁用，`refreshBusyVisible` 延迟约 0.2 秒显示「刷新中…」。若有自动轮在途，手动请求仅排队一次；无手动接续时清位，20 秒超时兜底。完成后回执保留 1.9 秒。每个发生变化的窗口高亮 0.8 秒，减少动态效果时跳过高亮。无效读数不比较。多项错误汇总到「查看详情」，能确定上次成功时间时在对应行显示。明确退出与配置不可读分开处理。首次本机扫描只共用一条提示。
 - **悬停显示状态面板**（`Sources/PanelHover.swift`，自 GlmUsage 定稿版移植）：图标与面板内容视图各挂 `NSTrackingArea`（`NSResponder` 转发，`activeAlways + inVisibleRect`），边界进出驱动驻留 0.2s 开 / 离组 0.30s 收；图标-面板间 8pt 桥区计入保持区（只放宽 keep-open，不放宽打开）。边界判定用 inclusive 含右/上边缘（`NSRect.contains` 为半开）。点击语义：面板关闭点击=打开；hover 打开中首次点击=pin（转常开，面板内点击同样 pin）；pin 后再点=关闭。hover 打开与点击打开共用 `openPanel(byHover:)` 全路径（打开即最新、门控去重的刷新与更新检查）。偏好 key `panel.hoverOpen.enabled` 缺省（无存储值）= 开启；翻转以控制器运行时状态为准，生产落盘，所有 `--visual-preview*` 进程不写真实 UserDefaults。预览/GUI 回归进程仅在 `--visual-preview-hover-test` 启用 hover（其余 GUI 回归不受真实鼠标驻留干扰），该旗标下 Popover 行为改 `applicationDefined` 防真实点击误关。v1 不支持多显示器镜像图标悬停（镜像无真实 view）。
@@ -72,9 +73,12 @@
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview-states --visual-preview-test
 
-# 固定假数据下的月相概览、原布局明细与原生交互回归
+# 固定演示数据下的月相概览、连续分区、窄面板底部截图和原生交互回归
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon
-./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon --visual-preview-details
+./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details
+mkdir -p .tmp
+./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details \
+  --visual-preview-narrow --visual-preview-tools --visual-preview-cache --visual-preview-scroll-end --visual-preview-output="$PWD/.tmp/moon-detail-bottom.png"
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon-test
 
 # 悬停显示状态面板：驻留打开/桥区保持/延迟收起/点击 pin/菜单开关时序回归。
@@ -93,7 +97,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 以下预览只使用演示数据，既可直接查看也可以加 `--visual-preview-output=<路径>` 保存原生窗口截图。
 
-- 预览默认使用经典版。组合 `--visual-preview-moon --visual-preview-moon-sample` 查看 5 小时、7 天、月度各剩 64%、79%、58% 的月相概览，附加 `--visual-preview-details` 查看明细。
+- 预览默认使用经典版。组合 `--visual-preview-moon --visual-preview-moon-sample` 查看 5 小时、7 天、月度各剩 64%、79%、58% 的月相概览，附加 `--visual-preview-details` 查看明细。加 `--visual-preview-models` 查看模型展开状态，或加 `--visual-preview-quota-history` 查看展开的周期回顾。`--visual-preview-scroll-end` 只在配合 `--visual-preview-output` 截图时生效。
 - `--visual-preview-tight` 让 7 天余额为 10%、匀速参考为 38%。`--visual-preview-folded` 收起全部可折叠卡片，`--visual-preview-cache` 展开缓存卡片。
 - `--visual-preview-empty` 模拟首读，`--visual-preview-login` 模拟明确退出，`--visual-preview-unavailable` 模拟额度读取失败、本机用量仍可用。
 - `--visual-preview-key-test --visual-preview-refresh-change` 模拟两个窗口同时变化并验证高亮。追加 `--visual-preview-reduce-motion` 应保留回执并跳过动画。
@@ -101,12 +105,13 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 视觉预览可附加 `--visual-preview-partial`（单个文件读取失败）、`--visual-preview-low`（不足 1% 与已用尽）、`--visual-preview-models`（展开模型明细）、`--visual-preview-tools`（展开工具明细）、`--visual-preview-dark`、`--visual-preview-narrow`、`--visual-preview-empty`、`--visual-preview-states` 或 `--visual-preview-long`。`--once` 会读取真实登录态并联网，不属于离线测试；等待超时（45s）以非零退出码报告。
 
-额度周期回顾预览使用固定内存快照，不创建真实历史仓库：`--visual-preview-quota-history` 为 13 轮交互夹具，另有 `--visual-preview-quota-one`、`--visual-preview-quota-six`、`--visual-preview-quota-long`、`--visual-preview-quota-short`、`--visual-preview-quota-empty`、`--visual-preview-quota-pending`（换窗待确认）、`--visual-preview-quota-correction`（同窗口用量下调待确认）、`--visual-preview-quota-save-failed`、`--visual-preview-quota-load-failed`、`--visual-preview-quota-cross-year`。交互守门覆盖画布 tooltip 的完整文案与随悬停/固定联动、无图内浮层子视图、无整幅焦点外框、移出恢复固定选择；几何守门覆盖 12pt 槽宽、66pt 上限、96pt 图布、逐轮日期/百分比标签、底部栏移除及 1/4/6 轮右对齐。交互与几何回归：
+额度周期回顾预览使用固定内存快照，不创建真实历史仓库：`--visual-preview-quota-history` 为 13 轮交互夹具，另有 `--visual-preview-quota-one`、`--visual-preview-quota-six`、`--visual-preview-quota-long`、`--visual-preview-quota-short`、`--visual-preview-quota-empty`、`--visual-preview-quota-pending`（换窗待确认）、`--visual-preview-quota-correction`（同窗口用量下调待确认）、`--visual-preview-quota-save-failed`、`--visual-preview-quota-load-failed`、`--visual-preview-quota-cross-year`。交互守门覆盖画布 tooltip 的完整文案与随悬停/固定联动、无图内浮层子视图、无整幅焦点外框、移出恢复固定选择；几何守门覆盖 经典 12pt 连续槽、月相 17pt 分段槽、96pt 图布、逐轮日期/百分比标签、底部栏移除及 1/4/6 轮右对齐。交互与几何回归：
 
 ```bash
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-quota-history --visual-preview-test
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-quota-geometry
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview-narrow --visual-preview-quota-geometry
+./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon --visual-preview-details --visual-preview-narrow --visual-preview-quota-geometry
 ```
 
 三窗口匀速参考预览均使用固定内存假数据：`--visual-preview-quota-pace` 展示 5 小时高于、7 天持平、月度低于参考，并实际经 `MonthFallbackPolicy` 合并月度备援；`--visual-preview-quota-pace-endpoints` 覆盖 0%/100% 参考端点和原始 `<1%`；`--visual-preview-quota-pace-degraded` 分别注入缺 reset、过期和错误，三行均应无线且隐藏图例。叠加 `--visual-preview-quota-pace-geometry` 后自动检查真实 Popover 的两行结构、进度条与卡片内容区左右对齐、轨道/竖线几何、端点、全部标题/余量/长 reset/图例文本截断、reset 与图例 tooltip、VoiceOver 和鼠标命中；可叠加 `--visual-preview-narrow`（300pt）与 `--visual-preview-dark`。独立纯计算与原生回归：
@@ -148,10 +153,11 @@ python3 -m unittest tests.quota_pace_test -v
 | `Sources/QuotaCycleHistory.swift` | 7 天额度周期模型、状态机、快照与浏览模型 |
 | `Sources/QuotaCycleStore.swift` | 凭据作用域、权限、版本化持久化与保存节奏 |
 | `Sources/QuotaCycleCoordinator.swift` | 串行读写、代际隔离与快照交付 |
-| `Sources/QuotaCycleHistoryView.swift` | 原生单槽额度周期卡片、tooltip 联动和交互 |
+| `Sources/QuotaCycleHistoryView.swift` | 经典连续槽和月相分段槽、tooltip 联动和交互 |
 | `Sources/QuotaPace.swift` | 三窗口匀速参考纯计算、0.001 量化、异常降级与比较说明 |
 | `Sources/QuotaOverview.swift` | 窗口结构等分、完整窗口 allowance、Double 差值与 reset 展示纯计算 |
 | `Sources/MoonPanel.swift` | 面板样式偏好、月相额度布局、悬停与固定比较 |
+| `Sources/MoonDetailSection.swift` | 月相明细的分隔线、对齐与折叠摘要缩略图 |
 | `Sources/MoonPhaseView.swift` / `Sources/MoonQuotaMeter.swift` | 月相绘制、刻度、匀速参考和差值线 |
 | `Sources/MoonPanelPreview.swift` | 月相原生预览回归 |
 | `Sources/PanelCustomization.swift` | 布局持久化与拖动编辑器 |

@@ -4,10 +4,10 @@
 
 ## 用户可见行为
 
-「额度周期回顾」位于「每日趋势 · 本机」之后、「工具明细」之前，默认排在第四位，默认展开，可独立折叠，折叠状态随卡片布局持久化。
+「额度周期回顾」默认排在第四位，位于每日趋势之后、工具明细之前。未保存过布局时，经典版默认展开，月相明细默认收起。手动开合后，折叠状态随卡片布局保存。
 
 - 只记录 Kimi **7 天额度窗口**，不混入 5 小时、月度额度或本地 Token 统计。
-- 每轮灰柱表示 100% 上限，Kimi 动态蓝柱表示已用比例；零用量只显示灰槽，缺失不是零。
+- 每轮的浅色槽表示 100% 上限，蓝色填充表示已用比例。零用量只显示空槽，缺失不补零。
 - 每屏最多 6 轮，默认最新页，当前轮在最右。首批可浏览最近 12 轮；到已加载最旧页后可用「更早记录」每次再扩展 12 轮，存储不设 12 轮上限。
 - 悬停临时查看，点击固定选择，左右键逐组并跨页；刷新和本进程关闭重开保留选择/页位置。若新轮次将固定选择挤出已加载范围，自动扩展浏览窗口以保留选中轮次，重启恢复最新页，凭据作用域变化立即重置。
 - 到达重置时间后，即使历史快照未变也要移除当前标记，显示「等待重置确认」，只把旧数值称为上次观测。
@@ -17,11 +17,12 @@
 
 ## 视觉结构
 
-- 卡片收起时显示最新轮次摘要。展开后依次显示已用、距上限和当前轮图例、翻页栏、柱图与选中轮次状态。悬停临时覆盖固定选择，移出时恢复最新一次点击选中的轮次，提示、状态行和高亮同步。
-- 图布固定 96pt，柱区 66pt；每轮一根居中 12pt 灰色上限槽（圆角 2pt，alpha 0.25），Kimi 动态蓝填充从槽底按该轮自身上限归一化生长，与槽同宽同基线，0% 不画填充、100% 填满，不用最小高度伪造已用面积；填充 alpha 0.72，选中/悬停 1.0——对齐 GLMUsage v1.5.3，仅色系不同。
-- 悬停、固定选择和当前轮采用不同深度的列背景。当前轮日期带圆点，选中列的已用比例以蓝色强调，键盘焦点保持在画布内。
+- 收起时显示最新轮次摘要，月相明细在数据和空间允许时附最近最多 6 轮的缩略图。展开后依次显示已用、距上限和当前轮图例、翻页栏、柱图与选中轮次状态。悬停临时覆盖固定选择，移出时恢复最新一次点击选中的轮次，提示、状态行和高亮同步。
+- 画布固定 96pt。两种样式均按该轮自身上限归一化，从槽底向上填充，0% 不画填充，100% 填满。经典版用 12×66pt 连续灰槽，圆角 2pt，槽底不透明度 0.25，蓝色填充不透明度 0.72，选中或悬停时为 1.0。
+- 月相明细用 17×54pt 的 12 段刻度，按实际已用比例裁切填充。图下状态行在当前轮读数有效时补充剩余比例，正常到期的历史轮显示「已用满」或「到期未用约…」。待确认、观测缺口或窗口变化原因未知时不补充余额。
+- 当前轮日期带圆点，悬停或固定的轮次高亮，键盘焦点保持在画布内。
 - 不足 6 轮时仍按六列计算固定槽宽，实际分组整体靠右，当前轮始终位于最右；不绘制假柱、占位日期或额外空组。只有一页时隐藏无效翻页按钮和页码。
-- 完整双行详情在画布原生延迟 tooltip 展示（tooltip 设在画布自身，真实命中区域有效），不再有图内即时浮层、不增加卡片高度。结束状态、当前剩余或到期未用只保留在 tooltip 与 VoiceOver，不占用图下常驻区域。
+- 两种样式均通过画布原生延迟 tooltip 和 VoiceOver 提供完整详情，悬停时不在图内增加浮层。经典版的图下状态行仅显示轮次窗口与状态。
 
 ## 观测与结束语义
 
@@ -66,7 +67,7 @@
 | `Sources/QuotaCycleHistory.swift` | 观测模型、状态机、快照、浏览器与固定预览数据 |
 | `Sources/QuotaCycleStore.swift` | 加盐作用域、权限、版本校验、原子保存与保存节奏 |
 | `Sources/QuotaCycleCoordinator.swift` | 串行读写、作用域代际、失败回退与快照交付 |
-| `Sources/QuotaCycleHistoryView.swift` | AppKit 单槽柱图（GLM v1.5.3 同构）、图例行/状态行、画布 tooltip、分页、选择、键盘和 VoiceOver |
+| `Sources/QuotaCycleHistoryView.swift` | 经典连续槽与月相分段槽、图例行/状态行、画布 tooltip、分页、选择、键盘和 VoiceOver |
 | `KimiUsage.swift` / `AppDelegate` | 现有刷新样本 gate、生产协调器和面板状态接入 |
 | `main.swift` | 唯一 Swift 顶层可执行入口 |
 
@@ -87,6 +88,8 @@ python3 -m unittest discover -s tests -p '*_test.py' -v
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-quota-history --visual-preview-test
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-quota-geometry
 ./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview-narrow --visual-preview-quota-geometry
+./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon --visual-preview-details --visual-preview-quota-history
+./KimiUsage.app/Contents/MacOS/KimiUsage --visual-preview --visual-preview-moon --visual-preview-details --visual-preview-narrow --visual-preview-quota-geometry
 ```
 
 固定形态旗标：`--visual-preview-quota-one`、`--visual-preview-quota-six`、`--visual-preview-quota-long`、`--visual-preview-quota-short`、`--visual-preview-quota-empty`、`--visual-preview-quota-pending`、`--visual-preview-quota-save-failed`、`--visual-preview-quota-load-failed`、`--visual-preview-quota-cross-year`。均可与 `--visual-preview-dark`、`--visual-preview-narrow` 或现有输出/背景旗标组合。所有预览只用内存假数据，不创建真实历史目录。

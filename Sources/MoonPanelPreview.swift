@@ -86,7 +86,7 @@ extension UsagePanelController {
 
         guard let daily = chart(), daily.compact, daily.dayList.count == 30, daily.selectedIndex == 29,
               daily.dayList[29].isToday, daily.bounds.width > 0 else { return fail("compact daily chart") }
-        func pointAtDay(_ index: Int, click: Bool = false) -> Bool {
+        func pointAtDay(_ index: Int, click: Bool = false, in daily: DailyBarChartCanvas) -> Bool {
             let point = NSPoint(x: (CGFloat(index) + 0.5) * daily.bounds.width / 30, y: daily.bounds.midY)
             guard let event = NSEvent.mouseEvent(with: click ? .leftMouseDown : .mouseMoved,
                 location: daily.convert(point, to: nil), modifierFlags: [], timestamp: 0,
@@ -95,9 +95,9 @@ extension UsagePanelController {
             if click { daily.mouseDown(with: event) } else { daily.mouseMoved(with: event) }
             return daily.selectedIndex == index
         }
-        guard pointAtDay(1), crossing(daily, enter: false), daily.selectedIndex == 29,
-              pointAtDay(0, click: true), daily.baselineLabel == daily.dayList[0].label,
-              pointAtDay(1), daily.comparisonText?.contains("Token") == true,
+        guard pointAtDay(1, in: daily), crossing(daily, enter: false), daily.selectedIndex == 29,
+              pointAtDay(0, click: true, in: daily), daily.baselineLabel == daily.dayList[0].label,
+              pointAtDay(1, in: daily), daily.comparisonText?.contains("Token") == true,
               crossing(daily, enter: false), daily.selectedIndex == 0,
               key(53, "\u{1b}"), daily.selectedIndex == 29, daily.baselineLabel == nil
               else { return fail("temporary daily reading and pinned return") }
@@ -108,7 +108,17 @@ extension UsagePanelController {
             return zip(layout.visibleOrder, rows).allSatisfy { id, view in
                 guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
                 if id == .quota { return design == .moon ? view is MoonQuotaSection : view is QuotaSectionView }
-                return descendants(view).contains { ($0 as? NSTextField)?.stringValue == id.title }
+                let title = design == .moon && id == .brief ? "每日趋势" : id.title
+                let children = descendants(view)
+                if design == .moon {
+                    guard let section = view as? MoonDetailSection,
+                          !children.contains(where: { $0 is KimiCardSurface }),
+                          let header = children.compactMap({ $0 as? KimiSectionHeading }).first,
+                          header.disclosure.identifier?.rawValue == "kimi-heading-\(id.title)",
+                          abs(section.rule.frame.width - section.bounds.width + 10) < 1,
+                          abs(section.rule.frame.minX - 5) < 1 else { return false }
+                } else if !(view is PanelCardView) { return false }
+                return children.contains { ($0 as? NSTextField)?.stringValue == title }
             }
         }
         func choose(_ next: KimiPanelDesign) -> Bool {
@@ -120,10 +130,15 @@ extension UsagePanelController {
             window.contentView?.layoutSubtreeIfNeeded()
             return design == next && isOpen && preferencesIntact()
         }
-        guard let more = footer("details"), more.title == "查看明细" else { return fail("details action") }
+        guard let more = footer("details"), more.title == "查看明细",
+              pointAtDay(0, click: true, in: daily) else { return fail("details action") }
         more.performClick(nil)
-        guard matchesCards(.default), chart()?.compact == false, let back = footer("details"),
-              back.title == "返回概览" else { return fail("six original cards") }
+        guard matchesCards(.default), let detail = chart(), !detail.compact, detail.moonDetails,
+              let back = footer("details"), back.title == "返回概览" else { return fail("detail sections") }
+        guard detail.selectedIndex == 0, detail.baselineLabel == daily.dayList[0].label,
+              pointAtDay(1, in: detail), detail.comparisonText?.contains("Token") == true,
+              crossing(detail, enter: false), detail.selectedIndex == 0, key(53, "\u{1b}"),
+              detail.selectedIndex == 29, detail.baselineLabel == nil else { return fail("detail pin or Esc") }
         back.performClick(nil)
         guard arrangedContentViewsForTest.count == 2, chart()?.compact == true, preferencesIntact(),
               choose(.classic), matchesCards(.default), chart()?.compact == false,

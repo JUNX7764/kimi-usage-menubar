@@ -444,11 +444,11 @@ struct QuotaCycleSnapshot: Equatable {
         closed: [(81, .natural), (72, .windowChanged), (40, .gap)],
         currentUsed: 36, pending: false)
 
-    /// 低余量截图中，当前轮与面板的 7 天余量和重置时刻使用同一组演示值。
-    static func previewTightFixture(reset: Date) -> Self {
+    /// 截图中当前轮与面板的 7 天余量和重置时刻使用同一组演示值。
+    static func previewTightFixture(reset: Date, currentUsed: Double = 90) -> Self {
         makePreviewFixture(closed: [(48, .natural), (72, .windowChanged), (100, .natural),
                                     (61, .natural), (85, .natural)],
-                           currentUsed: 90, pending: false, base: reset.addingTimeInterval(-7 * 86_400))
+                           currentUsed: currentUsed, pending: false, base: reset.addingTimeInterval(-7 * 86_400))
     }
     static let previewCrossYearFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged)], currentUsed: 36, pending: false,

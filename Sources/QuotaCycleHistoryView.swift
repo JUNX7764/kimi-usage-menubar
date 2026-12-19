@@ -8,6 +8,8 @@ import Foundation
 enum QuotaCycleVisualMetrics {
     static let canvasHeight: CGFloat = 96
     static let barAreaHeight: CGFloat = 66
+    static let moonTrackWidth: CGFloat = 17
+    static let moonTrackHeight: CGFloat = 54
     /// 单根额度槽（对齐 GLMUsage v1.5.3，仅色系不同）：灰槽 + 底部已用填充。
     static let trackFillAlpha: CGFloat = 0.25
     static let fillAlpha: CGFloat = 0.72
@@ -31,6 +33,8 @@ struct QuotaCycleItem: Equatable {
     /// VoiceOver 完整选中详情：开始精度、结束状态、已用、剩余与最后观测时间。
     let accessibilityText: String
     let currentSummary: String?
+    /// 月相状态行只补充可说明语义的余量。观测缺口、未确认的变化不能当成可用余额。
+    let remainderSummary: String?
 }
 
 enum QuotaCyclePresentation {
@@ -95,13 +99,14 @@ enum QuotaCyclePresentation {
         let title: String
         let value: String
         let spokenEnd: String
+        var remainderSummary: String?
         switch record.end {
         case .natural:
             // 正常到期：到期时刻 = 接口 reset，非约值。
             title = "\(start)–\(dayLabel(record.expectedResetAt)) · 正常到期"
-            value = record.wasObservedFull
-                ? "最后观测已用 100% · 已用满"
-                : "最后观测已用 \(percent(used)) · 到期未用约 \(percent(remaining))"
+            let remainder = record.wasObservedFull ? "已用满" : "到期未用约 \(percent(remaining))"
+            remainderSummary = remainder
+            value = "最后观测已用 \(percent(used)) · \(remainder)"
             spokenEnd = "正常到期"
         case .windowChanged:
             // 异常窗口变化：边界只有观测区间，标（约）；原因未知，不归因。
@@ -125,7 +130,8 @@ enum QuotaCyclePresentation {
             id: record.id, startLabel: start, usedPercent: used,
             usedText: percent(used),
             isCurrent: false, detailTitle: title, detailValue: value,
-            lastObservedAt: record.lastObservedAt, accessibilityText: accessibility, currentSummary: nil)
+            lastObservedAt: record.lastObservedAt, accessibilityText: accessibility, currentSummary: nil,
+            remainderSummary: remainderSummary)
     }
 
     private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?,
@@ -149,7 +155,8 @@ enum QuotaCyclePresentation {
             usedText: percent(used),
             isCurrent: pendingText == nil, detailTitle: title, detailValue: value,
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility,
-            currentSummary: pendingText ?? "本轮已用 \(percent(used))")
+            currentSummary: pendingText ?? "本轮已用 \(percent(used))",
+            remainderSummary: pendingText == nil ? "剩余 \(percent(remaining))" : nil)
     }
 }
 
@@ -159,7 +166,7 @@ enum QuotaCyclePresentation {
 final class QuotaCycleChartCanvas: NSView {
     struct GroupFrame: Equatable {
         var slot: CGRect    // 整列命中区（翻页对齐、日期/百分比都按列）
-        var track: CGRect   // 灰色上限槽（恒为 100% 高度，居中 12pt）
+        var track: CGRect   // 上限槽（恒为 100% 高度，经典 12pt，月相 17pt）
         var fill: CGRect?   // 蓝色已用填充（0–100%，从槽底生长）；0% 不画（不伪造面积）
     }
     struct LabelFrame: Equatable {
@@ -167,8 +174,14 @@ final class QuotaCycleChartCanvas: NSView {
         var percent: CGRect
     }
 
-    private static let dateFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
-    private static let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+    fileprivate var moonDetails = false
+    private static let classicFonts = (
+        date: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular),
+        percent: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold))
+    private static let moonFonts = (
+        date: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
+        percent: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold))
+    private var fonts: (date: NSFont, percent: NSFont) { moonDetails ? Self.moonFonts : Self.classicFonts }
 
     var items: [QuotaCycleItem] = []
     /// 固定选择（控制器持久状态）；高亮与详情按「悬停 ?? 固定 ?? 本屏最新」显示。
@@ -228,9 +241,9 @@ final class QuotaCycleChartCanvas: NSView {
                 let x = min(max(rect.minX, slotX), max(rect.minX, rect.maxX - size.width))
                 return CGRect(x: x, y: y, width: size.width, height: size.height)
             }
-            let date = textFrame(item.startLabel, font: Self.dateFont,
-                                 y: QuotaCycleVisualMetrics.barAreaHeight + 3)
-            let percent = textFrame(item.usedText, font: Self.percentFont, y: date.maxY + 2)
+            let date = textFrame(item.startLabel, font: fonts.date,
+                                 y: moonDetails ? group.track.maxY + 5 : QuotaCycleVisualMetrics.barAreaHeight + 3)
+            let percent = textFrame(item.usedText, font: fonts.percent, y: date.maxY + 2)
             return LabelFrame(date: date, percent: percent)
         }
     }
@@ -243,12 +256,49 @@ final class QuotaCycleChartCanvas: NSView {
         return items.enumerated().map { index, item in
             let slot = CGRect(x: originX + CGFloat(index) * slotWidth, y: 0,
                               width: slotWidth, height: QuotaCycleVisualMetrics.canvasHeight)
+            if moonDetails {
+                let width = min(QuotaCycleVisualMetrics.moonTrackWidth, max(0, slot.width - 4))
+                let track = CGRect(x: slot.midX - width / 2, y: 5, width: width,
+                                   height: QuotaCycleVisualMetrics.moonTrackHeight)
+                let filled = track.height * CGFloat(min(100, max(0, item.usedPercent))) / 100
+                let fill = filled > 0 ? CGRect(x: track.minX, y: track.maxY - filled,
+                                              width: width, height: filled) : nil
+                return GroupFrame(slot: slot, track: track, fill: fill)
+            }
             // 单根额度槽：绘图区 = 列内 barArea 高度；填充按该轮自身上限归一化，从槽底（视觉底边）生长
             let plotArea = NSRect(x: slot.minX, y: 0, width: slot.width,
                                   height: QuotaCycleVisualMetrics.barAreaHeight)
             let geometry = KimiPanelVisuals.slotBar(in: plotArea, usedPercent: item.usedPercent)
             return GroupFrame(slot: slot, track: geometry.track, fill: geometry.fill)
         }
+    }
+
+    /// 仅用刻度切分轨道，填充始终按观测比例裁切，不把余量四舍五入到整格。
+    private func drawMoonTrack(_ frame: GroupFrame, selected: Bool, hovered: Bool) {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let ink = PanelAccent.codex.color
+        if selected {
+            ink.withAlphaComponent(hovered ? 0.12 : 0.085).setFill()
+            NSBezierPath(roundedRect: frame.slot.insetBy(dx: 1, dy: 0), xRadius: 7, yRadius: 7).fill()
+        }
+        let ruler = NSBezierPath()
+        let pitch = frame.track.height / 12
+        for i in 0..<12 {
+            let segment = NSRect(x: frame.track.minX, y: frame.track.maxY - CGFloat(i) * pitch - (pitch - 1),
+                                 width: frame.track.width, height: pitch - 1)
+            ruler.appendRoundedRect(segment, xRadius: 0.5, yRadius: 0.5)
+        }
+        let rail = contrast ? NSColor.labelColor.withAlphaComponent(0.19)
+            : (dark ? NSColor.white : ink).withAlphaComponent(0.14)
+        rail.setFill()
+        ruler.fill()
+        guard let fill = frame.fill else { return }
+        NSGraphicsContext.saveGraphicsState()
+        fill.clip()
+        ink.withAlphaComponent(selected || contrast ? 1 : (dark ? 0.68 : 0.50)).setFill()
+        ruler.fill()
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -259,54 +309,62 @@ final class QuotaCycleChartCanvas: NSView {
         for (index, (frame, item)) in zip(frames, items).enumerated() {
             let hovered = item.id == hoveredID
             let pinned = item.id == fallbackID && hoveredID == nil
-            // 柔和列底层级（GLM v1.5.3 同款）：悬停 0.11 / 固定选中 0.08 / 当前轮 0.05；
-            // 圆角底只铺柱区（含 2pt 下探），日期/百分比行不铺。
-            if hovered || pinned || item.isCurrent {
-                let tint: CGFloat = hovered ? QuotaCycleVisualMetrics.hoverTintAlpha
-                    : pinned ? QuotaCycleVisualMetrics.selectedTintAlpha
-                    : QuotaCycleVisualMetrics.currentTintAlpha
-                PanelAccent.codex.color.withAlphaComponent(tint).setFill()
-                NSBezierPath(roundedRect: NSRect(x: frame.slot.minX + 1, y: 0,
-                    width: max(0, frame.slot.width - 2),
-                    height: QuotaCycleVisualMetrics.barAreaHeight + 2),
-                    xRadius: 4, yRadius: 4).fill()
+            if moonDetails {
+                drawMoonTrack(frame, selected: item.id == effective, hovered: hovered)
+            } else {
+                drawClassicTrack(frame, hovered: hovered, pinned: pinned, current: item.isCurrent)
             }
-            let trackPath = NSBezierPath(roundedRect: frame.track,
-                xRadius: KimiPanelVisuals.slotCornerRadius,
-                yRadius: KimiPanelVisuals.slotCornerRadius)
-            NSColor.secondaryLabelColor.withAlphaComponent(QuotaCycleVisualMetrics.trackFillAlpha).setFill()
-            trackPath.fill()
-            if let fill = frame.fill {
-                // 填充与灰槽同位同宽，被槽路径裁剪成同一轮廓；视觉顶边微圆（isFlipped：顶边 = minY）。
-                // 填充透明度对齐 GLM：选中/悬停 1.0，其余 0.72。
-                NSGraphicsContext.saveGraphicsState()
-                trackPath.addClip()
-                PanelAccent.codex.color.withAlphaComponent(
-                    hovered || pinned ? QuotaCycleVisualMetrics.fillAlphaHighlighted
-                    : QuotaCycleVisualMetrics.fillAlpha).setFill()
-                // isFlipped 画布：底边圆角路径渲染为视觉顶边圆角（GLM v1.5.3 同款顶边微圆）
-                KimiPanelVisuals.bottomRoundedPath(
-                    in: fill, radius: KimiPanelVisuals.slotCornerRadius).fill()
-                NSGraphicsContext.restoreGraphicsState()
-            }
-            // 选中强化日期和百分比字色（GLM 同款：品牌蓝仅用于选中/悬停）。
             let labels = allLabels[index]
-            // 选中/悬停其他轮次时，当前轮的独立标识仍然可见。
+            // 即使选中了历史记录，当前轮的圆点仍保留。
             if item.isCurrent {
-                let dot = NSRect(x: labels.date.maxX + 1.5, y: labels.date.midY - 1.5,
-                                 width: 3, height: 3)
+                let x = moonDetails ? min(labels.date.maxX + 1.5, frame.slot.maxX - 3) : labels.date.maxX + 1.5
+                let dot = NSRect(x: x, y: labels.date.midY - 1.5, width: 3, height: 3)
                 PanelAccent.codex.color.setFill()
                 NSBezierPath(ovalIn: dot).fill()
             }
+            let activeDate: NSColor = moonDetails ? MoonDetailSection.ink : .labelColor
             (item.startLabel as NSString).draw(at: labels.date.origin, withAttributes: [
-                .font: Self.dateFont,
-                .foregroundColor: item.id == effective ? NSColor.labelColor : KimiPanelMaterial.secondary
+                .font: fonts.date,
+                .foregroundColor: item.id == effective ? activeDate : KimiPanelMaterial.secondary
             ])
             (item.usedText as NSString).draw(at: labels.percent.origin, withAttributes: [
-                .font: Self.percentFont,
+                .font: fonts.percent,
                 .foregroundColor: item.id == effective
-                    ? PanelAccent.codex.color : NSColor.labelColor
+                    ? (moonDetails ? MoonDetailSection.ink : PanelAccent.codex.color) : NSColor.labelColor
             ])
+        }
+    }
+
+    private func drawClassicTrack(_ frame: GroupFrame, hovered: Bool, pinned: Bool, current: Bool) {
+        // 柔和列底层级（GLM v1.5.3 同款）：悬停 0.11 / 固定选中 0.08 / 当前轮 0.05；
+        // 圆角底只铺柱区（含 2pt 下探），日期/百分比行不铺。
+        if hovered || pinned || current {
+            let tint: CGFloat = hovered ? QuotaCycleVisualMetrics.hoverTintAlpha
+                : pinned ? QuotaCycleVisualMetrics.selectedTintAlpha
+                : QuotaCycleVisualMetrics.currentTintAlpha
+            PanelAccent.codex.color.withAlphaComponent(tint).setFill()
+            NSBezierPath(roundedRect: NSRect(x: frame.slot.minX + 1, y: 0,
+                width: max(0, frame.slot.width - 2),
+                height: QuotaCycleVisualMetrics.barAreaHeight + 2),
+                xRadius: 4, yRadius: 4).fill()
+        }
+        let trackPath = NSBezierPath(roundedRect: frame.track,
+            xRadius: KimiPanelVisuals.slotCornerRadius,
+            yRadius: KimiPanelVisuals.slotCornerRadius)
+        NSColor.secondaryLabelColor.withAlphaComponent(QuotaCycleVisualMetrics.trackFillAlpha).setFill()
+        trackPath.fill()
+        if let fill = frame.fill {
+            // 填充与灰槽同位同宽，被槽路径裁剪成同一轮廓；视觉顶边微圆（isFlipped：顶边 = minY）。
+            // 填充透明度对齐 GLM：选中/悬停 1.0，其余 0.72。
+            NSGraphicsContext.saveGraphicsState()
+            trackPath.addClip()
+            PanelAccent.codex.color.withAlphaComponent(
+                hovered || pinned ? QuotaCycleVisualMetrics.fillAlphaHighlighted
+                : QuotaCycleVisualMetrics.fillAlpha).setFill()
+            // isFlipped 画布：底边圆角路径渲染为视觉顶边圆角（GLM v1.5.3 同款顶边微圆）
+            KimiPanelVisuals.bottomRoundedPath(
+                in: fill, radius: KimiPanelVisuals.slotCornerRadius).fill()
+            NSGraphicsContext.restoreGraphicsState()
         }
     }
 
@@ -418,12 +476,12 @@ struct QuotaCycleViewState: Equatable {
 }
 
 /// 额度周期回顾：标题行 + 图例行（图例/更早/翻页）+ 额度槽 + 选中状态行。
-/// 结构对齐 CodexUsage/GLMUsage（除色系）：无大主数值，图例与翻页在图上方一行，
-/// 图下仅一行选中轮次窗口/状态；完整已用/剩余只在 tooltip 与 VoiceOver。
+/// 图例与分页在图上方。经典版图下只保留轮次状态，月相明细在同一行补充可确认的余量。
 /// 交互整列命中：悬停临时详情、点击固定、方向键逐组跨页。
 final class QuotaCycleHistorySectionView: NSView {
     private let canvas = QuotaCycleChartCanvas()
     private let statusLabel = PanelUI.label("", size: 11, wrapping: false)
+    private var remainderLabel: NSTextField?
     private let pagerStack = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
     private let pageLabel = PanelUI.label("", size: 10, color: .secondaryLabelColor,
                                           wrapping: false, monospacedDigits: true)
@@ -445,7 +503,8 @@ final class QuotaCycleHistorySectionView: NSView {
          onPin: @escaping (UUID) -> Void,
          onPage: @escaping (Int) -> Void,
          onExtendWindow: @escaping () -> Void,
-         onStep: @escaping (Int) -> Void) {
+         onStep: @escaping (Int) -> Void,
+         moonDetails: Bool = false) {
         viewState = state
         onPageCallback = onPage
         onExtendCallback = onExtendWindow
@@ -456,13 +515,22 @@ final class QuotaCycleHistorySectionView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let root = PanelUI.stack(spacing: 6)
+        canvas.moonDetails = moonDetails
+        let root = PanelUI.stack(spacing: moonDetails ? 4 : 6)
         let summary = model.persistenceFailed
             ? (model.loaded ? "历史未保存" : "历史读取失败")
             : state.currentSummary
+        // 与标题摘要一致，折叠预览固定展示最新记录，不随历史翻页或悬停改变。
+        var preview: MoonSectionPreview?
+        if moonDetails, !expanded, model.loaded, !model.persistenceFailed {
+            let latest = (model.closed.suffix(QuotaCyclePresentation.pageSize) + [model.current].compactMap { $0 })
+                .suffix(QuotaCyclePresentation.pageSize)
+            if !latest.isEmpty { preview = .cycles(latest.map { $0.lastObservedUsedPercent }) }
+        }
         PanelUI.addFullWidth(
             KimiSectionHeading.make(title: "额度周期回顾", icon: "clock.arrow.circlepath",
-                                    expanded: expanded, target: target, action: action, summary: summary), to: root)
+                                    expanded: expanded, target: target, action: action, summary: summary,
+                                    moonDetails: moonDetails, preview: preview), to: root)
 
         if expanded {
             if !model.loaded {
@@ -478,13 +546,14 @@ final class QuotaCycleHistorySectionView: NSView {
                 PanelUI.addFullWidth(placeholder, to: root)
             } else {
                 // 上限放在图例行，避免满页时第一根柱遮住 100% 刻度。
-                let legendRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-                legendRow.addArrangedSubview(PanelUI.label("■ 已用", size: 10,
+                let legendRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: moonDetails ? 4 : 6)
+                let size: CGFloat = moonDetails ? 10.5 : 10
+                legendRow.addArrangedSubview(PanelUI.label("■ 已用", size: size,
                     color: PanelAccent.codex.color, wrapping: false))
-                legendRow.addArrangedSubview(PanelUI.label("■ 距上限", size: 10,
+                legendRow.addArrangedSubview(PanelUI.label("■ 距上限", size: size,
                     color: .secondaryLabelColor, wrapping: false))
                 if state.visibleItems.contains(where: \.isCurrent) {
-                    legendRow.addArrangedSubview(PanelUI.label("● 当前", size: 10,
+                    legendRow.addArrangedSubview(PanelUI.label("● 当前", size: size,
                         color: PanelAccent.codex.color, wrapping: false))
                 }
                 legendRow.addArrangedSubview(PanelUI.spacer())
@@ -496,6 +565,13 @@ final class QuotaCycleHistorySectionView: NSView {
                 earlierButton.isHidden = true
                 earlierButton.heightAnchor.constraint(equalToConstant: 18).isActive = true
                 if state.pageCount > 1 {
+                    if moonDetails {
+                        pageLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+                        pagerStack.spacing = 1
+                        for button in [back, forward] {
+                            button.image = button.image?.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+                        }
+                    }
                     pagerStack.addArrangedSubview(back)
                     pagerStack.addArrangedSubview(pageLabel)
                     pagerStack.addArrangedSubview(forward)
@@ -509,8 +585,19 @@ final class QuotaCycleHistorySectionView: NSView {
                     equalToConstant: QuotaCycleVisualMetrics.canvasHeight).isActive = true
                 canvas.setAccessibilityLabel("额度周期回顾柱状图，每根灰色额度槽为上限 100%，槽内蓝色填充为已用比例")
                 PanelUI.addFullWidth(canvas, to: root)
-                // 图下状态行（对齐兄弟 App）：显示「悬停 ?? 固定 ?? 本屏最新」轮次的窗口/状态一句话
-                PanelUI.addFullWidth(statusLabel, to: root)
+                if moonDetails {
+                    let status = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 0)
+                    let leading = PanelUI.spacer()
+                    let trailing = PanelUI.spacer()
+                    let remainder = PanelUI.label("", size: 11, color: MoonDetailSection.ink, wrapping: false)
+                    remainderLabel = remainder
+                    statusLabel.textColor = MoonDetailSection.ink
+                    [leading, statusLabel, remainder, trailing].forEach(status.addArrangedSubview)
+                    leading.widthAnchor.constraint(equalTo: trailing.widthAnchor).isActive = true
+                    PanelUI.addFullWidth(status, to: root)
+                } else {
+                    PanelUI.addFullWidth(statusLabel, to: root)
+                }
 
                 canvas.items = state.visibleItems
                 canvas.onHover = { [weak self] id in self?.updateSelectionDisplay(hovering: id) }
@@ -582,6 +669,8 @@ final class QuotaCycleHistorySectionView: NSView {
         if let item = displayedItem {
             statusLabel.stringValue = item.detailTitle
             statusLabel.toolTip = item.detailValue
+            remainderLabel?.stringValue = item.remainderSummary.map { " · " + $0 } ?? ""
+            remainderLabel?.toolTip = item.detailValue
             canvas.setAccessibilityValue(item.accessibilityText)
         }
         canvas.needsDisplay = true

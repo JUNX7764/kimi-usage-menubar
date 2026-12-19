@@ -28,6 +28,7 @@ KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 S
 | `UpdateProgressController` | 后台更新、进度恢复和错误展示 |
 | `UsagePanelController` | 原生 Popover、额度与模型明细交互、周期浏览状态、卡片布局（`KimiPanelLayout` 显隐/排序/折叠）、⚙ 面板设置菜单与面板背景样式（纯色/液态玻璃/经典毛玻璃）；`PanelRootView` 承接面板窗口内 ⌘Q 兜底 |
 | `MoonPanel` / `MoonPhaseView` / `MoonQuotaMeter` | 样式偏好、三窗口读数、按 5 小时余额绘制月球、分组刻度和匀速比较。原生预览回归见 `MoonPanelPreview`。 |
+| `MoonDetailSection` | 月相明细中五个可折叠分区共用面板背景，各自保留滚动定位和键盘焦点。`MoonSectionPreview` 传递趋势、周期、工具和缓存数据，`MoonSummaryGraphic` 绘制缩略图。 |
 | `PanelHeading` | 五张可折叠卡片通过 `KimiSectionHeading` 提供整行点击和独立周期控件，收起时放摘要。卡头只有一个键盘焦点。切换时复用其他卡片，按控件标识恢复焦点。主动开合使用 160ms 箭头旋转、展开时 120ms 渐显。系统减少动态效果时禁用。 |
 | `PanelHover` | 悬停显示状态面板：`PanelHoverGeometry`（inclusive 边缘与 8pt 桥区）、`PanelHoverIntent`（延迟转换 token 簿记）、`panelHoverClickOutcome`（点击决策矩阵）、`PanelHoverPreference`（`panel.hoverOpen.enabled`，缺省开）与 `PanelHoverController`（NSTrackingArea 边界事件驱动，闭包注入可测） |
 | `QuotaCycleHistory` | 7 天额度观测模型、候选/确认状态机、UI 快照与稳定分页 |
@@ -81,10 +82,12 @@ GitHub Release → 按 `update.sh` 接受的目标格式筛选版本，读取对
 
 月相概览只显示可见的额度卡和已展开且可见的每日趋势。「查看明细」按 `KimiPanelLayout.visibleOrder` 展示完整布局。隐藏额度卡时直接使用该布局。顶部月亮的亮面跟随有效的 5 小时剩余比例，异常或到期时不画月球。7 天和月度分别在左下和右下。分组刻度按原始比例填充，倒三角和差值线复用同一份有效比较数据。悬停或 Tab 临时查看，点击固定，独立说明行不占用重置时间位置。
 
-`panelBackgroundStyle` 经 `applyBackgroundStyle()` 就地应用。`panelCardLayout.v1` 保存 order、hidden、collapsed。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开；额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。
+`UsagePanelController.makeCard` 在月相明细里用 `MoonDetailSection` 包裹本机用量、每日趋势、额度周期回顾、工具明细和缓存命中。分隔线和正文对齐上方的 5 小时刻度，距面板边缘 21pt。分区共用原有数据模型和展开操作，缩略图让位于标题和数值，不参与点击或键盘导航。经典版沿用独立卡片，月相概览沿用紧凑日图。
+
+`panelBackgroundStyle` 经 `applyBackgroundStyle()` 就地应用。`panelCardLayout.v1` 保存 order、hidden、collapsed 和可选的 useMoonHistoryDefault。只有新布局且用户尚未手动开合过周期回顾时，才保存该标记。调整其他分区或排序后，月相的周期回顾仍默认收起。已有旧布局、或用户明确开合过周期时，两种样式都使用原有折叠偏好。切换样式本身不写布局。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开。额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。
 
 - 背景偏好缺省或非法时回退 solid。打开面板、切换背景、系统无障碍通知（经 `NSWorkspace.shared.notificationCenter` 注册）共用同一应用入口，切换不重建面板内容。
-- 卡片使用 12pt 连续圆角；纯色使用冷灰底板和实色卡片，玻璃样式通过渐变边缘和头尾遮罩保持对比，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
+- 独立卡片使用 12pt 连续圆角；纯色使用冷灰底板和实色卡片，玻璃样式通过渐变边缘和头尾遮罩保持对比，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
 - 旧系统禁用液态菜单项并渲染降级 classicMaterial；「降低透明度」临时强制 solid 且不改写持久化偏好。
 - NSMenu 弹出期间挂起面板 local/global 事件 monitor（避免面板被自己的 monitor 关闭），结束后恢复；主 Popover 保持 transient。
 - 预览回归经 `--visual-preview-background=` / `--visual-preview-backdrop` / `--visual-preview-background-test=` / `--visual-preview-background-menu-test` 走覆盖模式，所有预览路径不写真实 UserDefaults；矩阵/单拍不弹真实 NSMenu，背板只存在于预览进程，合成截图带面板墨水有效性守门。

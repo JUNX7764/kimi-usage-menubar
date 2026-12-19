@@ -37,6 +37,8 @@ struct KimiPanelLayout: Equatable {
         let hidden: [String]
         // Optional 同时区分旧版缺字段（nil）与显式空数组（全部展开）。
         let collapsed: [String]?
+        // 旧布局没有此字段，继续尊重其周期展开状态。
+        let useMoonHistoryDefault: Bool?
     }
 
     static let defaultsKey = "panelCardLayout.v1"
@@ -47,12 +49,14 @@ struct KimiPanelLayout: Equatable {
     private(set) var order: [KimiPanelCardID]
     private(set) var hidden: Set<KimiPanelCardID>
     private(set) var collapsed: Set<KimiPanelCardID>
+    private(set) var useMoonHistoryDefault = true
 
     init(order: [KimiPanelCardID], hidden: Set<KimiPanelCardID> = [],
          collapsed: Set<KimiPanelCardID> = KimiPanelLayout.defaultCollapsed) {
         self.order = order
         self.hidden = hidden
         self.collapsed = collapsed.intersection(Self.collapsible)
+        useMoonHistoryDefault = !collapsed.contains(.history)
     }
 
     var visibleOrder: [KimiPanelCardID] { order.filter { !hidden.contains($0) } }
@@ -69,6 +73,7 @@ struct KimiPanelLayout: Equatable {
 
     mutating func setExpanded(_ expanded: Bool, for id: KimiPanelCardID) {
         guard Self.collapsible.contains(id) else { return }
+        if id == .history { useMoonHistoryDefault = false }
         if expanded { collapsed.remove(id) } else { collapsed.insert(id) }
     }
 
@@ -128,15 +133,18 @@ struct KimiPanelLayout: Equatable {
         let collapsed = stored.collapsed.map {
             Set($0.compactMap(KimiPanelCardID.init))
         } ?? defaultCollapsed
-        return normalized(order: stored.order.compactMap(KimiPanelCardID.init),
-                          hidden: Set(stored.hidden.compactMap(KimiPanelCardID.init)),
-                          collapsed: collapsed)
+        var layout = normalized(order: stored.order.compactMap(KimiPanelCardID.init),
+                                hidden: Set(stored.hidden.compactMap(KimiPanelCardID.init)),
+                                collapsed: collapsed)
+        layout.useMoonHistoryDefault = stored.useMoonHistoryDefault == true && !collapsed.contains(.history)
+        return layout
     }
 
     func encoded() throws -> Data {
         let stored = Stored(order: order.map(\.rawValue),
                             hidden: KimiPanelCardID.allCases.filter { hidden.contains($0) }.map(\.rawValue),
-                            collapsed: KimiPanelCardID.allCases.filter { collapsed.contains($0) }.map(\.rawValue))
+                            collapsed: KimiPanelCardID.allCases.filter { collapsed.contains($0) }.map(\.rawValue),
+                            useMoonHistoryDefault: useMoonHistoryDefault ? true : nil)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(stored)

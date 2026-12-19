@@ -161,7 +161,7 @@ enum QuotaCyclePresentation {
 }
 
 // MARK: - 图表画布（灰色槽为上限，蓝色填充为已用比例）
-// 完整详情只经画布原生延迟 tooltip 呈现（真实命中区域有效），不再有图内即时浮层。
+// 经典版保留原生延迟提示，月相版通过图下状态行和辅助功能呈现详情。
 
 final class QuotaCycleChartCanvas: NSView {
     struct GroupFrame: Equatable {
@@ -196,7 +196,7 @@ final class QuotaCycleChartCanvas: NSView {
     var onStep: ((Int) -> Void)?
     private var trackingArea: NSTrackingArea?
 
-    /// 预览断言：完整详情经画布原生延迟 tooltip 承载（真实命中区域有效），无图内浮层子视图。
+    /// 预览断言：检查画布原生提示和图内浮层子视图。
     var toolTipForPreview: String? { toolTip }
     var canvasSubviewCountForPreview: Int { subviews.count }
     /// 预览断言：点击固定后画布可键盘逐组，但不绘制整幅系统焦点外框。
@@ -221,9 +221,9 @@ final class QuotaCycleChartCanvas: NSView {
         items.first { $0.id == effectiveID } ?? items.last
     }
 
-    /// 完整详情只经画布原生延迟 tooltip 呈现；tooltip 设在画布自身，命中区域真实有效，
-    /// 并随「悬停 ?? 固定 ?? 本屏最新」联动。
+    /// 经典版提示随「悬停 ?? 固定 ?? 本屏最新」联动。月相版不在画布注册提示。
     private func syncTooltip(to item: QuotaCycleItem?) {
+        guard !moonDetails else { return }
         toolTip = item.map { "\($0.detailTitle)\n\($0.detailValue)" }
     }
 
@@ -412,7 +412,6 @@ final class QuotaCycleChartCanvas: NSView {
         hoveredID = id
         onHover?(id)
         let item = items[index]
-        // 完整详情经画布原生延迟 tooltip 呈现（真实命中区域有效），不再弹图内大浮层
         syncTooltip(to: item)
         setAccessibilityValue(item.accessibilityText)
         needsDisplay = true
@@ -496,6 +495,15 @@ final class QuotaCycleHistorySectionView: NSView {
     /// 预览断言用：图下状态行文本（与选中联动）。
     var statusTextForPreview: String? {
         statusLabel.stringValue.isEmpty ? nil : statusLabel.stringValue
+    }
+
+    func showsInlineDetailsForPreview(_ item: QuotaCycleItem) -> Bool {
+        guard let remainderLabel else { return false }
+        return canvas.toolTip == nil && statusLabel.toolTip == nil && remainderLabel.toolTip == nil
+            && statusLabel.stringValue == item.detailTitle
+            && remainderLabel.stringValue == (item.remainderSummary.map { " · " + $0 } ?? "")
+            && statusLabel.accessibilityHelp() == item.detailValue
+            && canvas.accessibilityValue() as? String == item.accessibilityText
     }
 
     init(model: QuotaCycleSnapshot, state: QuotaCycleViewState, expanded: Bool,
@@ -591,6 +599,8 @@ final class QuotaCycleHistorySectionView: NSView {
                     let trailing = PanelUI.spacer()
                     let remainder = PanelUI.label("", size: 11, color: MoonDetailSection.ink, wrapping: false)
                     remainderLabel = remainder
+                    remainder.allowsExpansionToolTips = false
+                    statusLabel.allowsExpansionToolTips = false
                     statusLabel.textColor = MoonDetailSection.ink
                     [leading, statusLabel, remainder, trailing].forEach(status.addArrangedSubview)
                     leading.widthAnchor.constraint(equalTo: trailing.widthAnchor).isActive = true
@@ -668,9 +678,12 @@ final class QuotaCycleHistorySectionView: NSView {
             ?? viewState.visibleItems.last
         if let item = displayedItem {
             statusLabel.stringValue = item.detailTitle
-            statusLabel.toolTip = item.detailValue
-            remainderLabel?.stringValue = item.remainderSummary.map { " · " + $0 } ?? ""
-            remainderLabel?.toolTip = item.detailValue
+            if let remainderLabel {
+                remainderLabel.stringValue = item.remainderSummary.map { " · " + $0 } ?? ""
+                statusLabel.setAccessibilityHelp(item.detailValue)
+            } else {
+                statusLabel.toolTip = item.detailValue
+            }
             canvas.setAccessibilityValue(item.accessibilityText)
         }
         canvas.needsDisplay = true

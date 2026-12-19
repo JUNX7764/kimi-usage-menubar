@@ -263,14 +263,14 @@ final class KimiCardSettingsRowView: NSView {
         checkbox.state = visible ? .on : .off
         checkbox.font = .systemFont(ofSize: 12)
         checkbox.setAccessibilityLabel("显示\(cardID.title)")
-        checkbox.toolTip = "显示\(cardID.title)"
+        if !editor.moon { checkbox.toolTip = "显示\(cardID.title)" }
         titleLabel = KimiSettingsWidget.label(cardID.title, size: 12, wrapping: false)
         titleLabel.setAccessibilityElement(false)
         handle = NSImageView(image: NSImage(systemSymbolName: "line.3.horizontal",
                                             accessibilityDescription: nil) ?? NSImage())
         handle.contentTintColor = editor.secondaryText
         handle.symbolConfiguration = .init(pointSize: 11, weight: .medium)
-        handle.toolTip = "拖动排序"
+        if !editor.moon { handle.toolTip = "拖动排序" }
         handle.setAccessibilityElement(false)
 
         func moveButton(_ symbol: String, _ identifier: String, _ accessibility: String) -> NSButton {
@@ -281,7 +281,7 @@ final class KimiCardSettingsRowView: NSView {
             button.contentTintColor = .labelColor
             button.identifier = NSUserInterfaceItemIdentifier(identifier)
             button.setAccessibilityLabel("\(accessibility)\(cardID.title)")
-            button.toolTip = "\(accessibility)\(cardID.title)"
+            button.toolTip = editor.moon ? accessibility : "\(accessibility)\(cardID.title)"
             button.widthAnchor.constraint(equalToConstant: 24).isActive = true
             button.heightAnchor.constraint(equalToConstant: 24).isActive = true
             return button
@@ -368,6 +368,7 @@ final class KimiCardSettingsView: NSView {
 
     private(set) var layout: KimiPanelLayout
     fileprivate let secondaryText: NSColor
+    fileprivate let moon: Bool
     var onLayoutChange: ((KimiPanelLayout) -> Void)?
     private let rowsStack = KimiSettingsWidget.stack(spacing: 2)
     private var rows: [KimiCardSettingsRowView] = []
@@ -376,9 +377,10 @@ final class KimiCardSettingsView: NSView {
     private var restoreButton: NSButton!
     private var doneButton: NSButton!
 
-    init(layout: KimiPanelLayout, secondaryText: NSColor, doneTarget: AnyObject?, doneAction: Selector?) {
+    init(layout: KimiPanelLayout, secondaryText: NSColor, doneTarget: AnyObject?, doneAction: Selector?, moon: Bool = false) {
         self.layout = layout
         self.secondaryText = secondaryText
+        self.moon = moon
         super.init(frame: .zero)
         restoreButton = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(restoreDefault))
         doneButton = NSButton(title: "完成", target: doneTarget, action: doneAction)

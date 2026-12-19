@@ -1,5 +1,13 @@
 import AppKit
 
+extension NSTextField {
+    /// 月相只在文字被截断时由 AppKit 展示全文，宽度或内容变化后也无需重算。
+    func setPanelTextHelp(_ fullText: String, moon: Bool) {
+        if moon { allowsExpansionToolTips = true }
+        else { toolTip = fullText }
+    }
+}
+
 /// 卡头只有一个键盘和辅助功能入口。鼠标可点整行，内嵌周期选择器独立响应。
 final class KimiSectionHeading: NSStackView {
     let disclosure = KimiDisclosureButton()
@@ -44,7 +52,7 @@ final class KimiSectionHeading: NSStackView {
                                      wrapping: false, monospacedDigits: true)
             if moonDetails { text.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal) }
             text.alignment = .right
-            text.toolTip = summary
+            text.setPanelTextHelp(summary, moon: moonDetails)
             text.setAccessibilityElement(false)
             button.setAccessibilityValue(summary)
             row.addArrangedSubview(text)

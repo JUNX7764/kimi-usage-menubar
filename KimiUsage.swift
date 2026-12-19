@@ -2844,7 +2844,10 @@ struct UsagePanelModel: Equatable {
         var share: Double        // 0...1
         var shareText: String
         var status: String
-        var detail: String       // 悬停 / VoiceOver：状态 · 输入 · 输出 · 占比
+        var exactTotal: String
+        var breakdown: String
+        var detail: String { "\(status) · \(exactTotal) Token · 占比 \(shareText)\n\(breakdown)" }
+        var supplementalDetail: String { "\(status) · \(exactTotal) Token\n\(breakdown)" }
     }
     struct ToolsSection: Equatable {
         var scanComplete = true
@@ -3468,18 +3471,23 @@ final class PanelHeaderView: NSView {
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
         titleRow.addArrangedSubview(title)
         if let plan = model.planName, !plan.isEmpty {
-            let tag: NSView = moon
-                ? PanelUI.label("  ·  " + plan, size: 12, color: MoonPalette.mist, wrapping: false)
-                : PlanTagView(text: plan)
-            tag.toolTip = plan
+            let tag: NSView
+            if moon {
+                let field = PanelUI.label("  ·  " + plan, size: 12, color: MoonPalette.mist, wrapping: false)
+                field.allowsExpansionToolTips = true
+                tag = field
+            } else {
+                tag = PlanTagView(text: plan)
+                tag.toolTip = plan
+            }
             tag.setAccessibilityLabel("套餐 \(plan)")
             titleRow.addArrangedSubview(tag)
         }
         PanelUI.addFullWidth(titleRow, to: titles)
         if let accountLine = model.accountLine, !accountLine.isEmpty {
-            // 单行截断（同 PlanTag 惯例）：超长昵称不得换行撑高固定头部；全名进 toolTip
+            // 长昵称不换行，截断展开也只使用当前面板已处理过的账号文字。
             let accountLabel = PanelUI.label(accountLine, size: 11, color: moon ? MoonPalette.mist : KimiPanelMaterial.secondary, wrapping: false)
-            accountLabel.toolTip = accountLine
+            accountLabel.setPanelTextHelp(accountLine, moon: moon)
             PanelUI.addFullWidth(accountLabel, to: titles)
         }
         row.addArrangedSubview(titles)
@@ -4024,6 +4032,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var moonPinned: String?
     private var classicPosition: KimiPanelReadingPosition?
     fileprivate var usesMoon: Bool { design == .moon }
+    /// 额度不可见且无错误详情入口时，底栏仍是查看 7 天失败原因的入口。
+    fileprivate var showsMoonFailureDetails: Bool {
+        guard usesMoon, !showingCardSettings, updateConfirmation == nil else { return false }
+        return displayedFailures.count > 1 || (panelLayout.isVisible(.quota) && model?.quotaPlaceholder == nil)
+    }
     fileprivate var canShowMoonSummary: Bool {
         usesMoon && panelLayout.isVisible(.quota) && !showingCardSettings && updateConfirmation == nil
             && panelLayout.visibleOrder.contains(where: { $0 != .quota })
@@ -4598,7 +4611,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             && model?.quotas.allSatisfy({ !$0.notices.isEmpty }) == true ? "额度未更新" : "部分数据未更新"
         let item = NSMenuItem(title: "\(heading) · \(title)", action: #selector(toggleFailureDetails), keyEquivalent: "")
         item.target = self
-        item.toolTip = displayedFailures.joined(separator: "\n")
+        if !usesMoon { item.toolTip = displayedFailures.joined(separator: "\n") }
         let button = makeActionButton(item, .accentSubtle)
         button.identifier = NSUserInterfaceItemIdentifier("failureDetails")
         button.setAccessibilityExpanded(showingFailures)
@@ -4635,7 +4648,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// 原位卡片设置页：显隐 + 排序 + 恢复默认 + 完成；修改即时写内存并按 persistenceEnabled 落盘。
     private func makeCardSettingsEditor() -> NSView {
         let editor = KimiCardSettingsView(layout: panelLayout, secondaryText: KimiPanelMaterial.secondary,
-                                          doneTarget: self, doneAction: #selector(finishCardSettings))
+                                          doneTarget: self, doneAction: #selector(finishCardSettings), moon: usesMoon)
         editor.onLayoutChange = { [weak self] layout in
             guard let self else { return }
             self.panelLayout = layout
@@ -5071,7 +5084,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             for name in ["Power Tools", "Godwit", "Nowledge Mem"] {
                 guard let field = toolLabels.first(where: { $0.stringValue == name }),
                       field.frame.width + 1 >= field.intrinsicContentSize.width,
-                      field.toolTip?.contains("Token") == true else {
+                      let tip = field.toolTip, tip.contains("Token"), tip.contains("输入"), tip.contains("输出"),
+                      tip.contains("占比") == !usesMoon, tip.hasPrefix(name + "\n") == !usesMoon else {
                     fputs("KimiUsage visual test: missing or truncated \(name) details\n", stderr)
                     return false
                 }
@@ -5112,6 +5126,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         if requiresErrors {
             guard let summary = allDescendants(stack).first(where: { $0.identifier?.rawValue == "failureDetails" }),
                   summary.accessibilityLabel() == "部分数据未更新 · 查看详情",
+                  (summary.toolTip == nil) == usesMoon,
                   !labels(stack).contains(where: { $0.contains("统计失败") }) else { return false }
             toggleFailureDetails()
         }
@@ -5301,6 +5316,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         // 点击展开 Hermes → 嵌套模型行出现，再点击收起 → 消失，展开切换不改整体行数字；
         // 「整体」行不可展开（无播报「整体」的可点击行）。
         let sourceRows = cacheSourceRows()
+        let cacheRows = [cacheOverallRow, workGroupTailRow] + sourceRows
+        guard cacheRows.allSatisfy({ row in
+            guard let name = allViews(row).compactMap({ $0 as? NSTextField }).first else { return false }
+            return usesMoon ? name.toolTip == nil && name.allowsExpansionToolTips && row.toolTip == nil
+                : name.toolTip != nil
+        }) else {
+            fputs("KimiUsage visual test: cache name help mismatch\n", stderr); return false
+        }
         guard sourceRows.count == 3, sourceRows.allSatisfy({ $0.verifyHoverForPreview() }) else {
             fputs("KimiUsage visual test: cache source rows missing or hover broken\n", stderr); return false
         }
@@ -5572,7 +5595,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard editor.verifyDragForPreview() else { return fail("drag threshold, drop, cancellation or undo") }
         // 真实复选框：隐藏工具明细
-        guard let toolsToggle = editorButton(in: editor, "CardToggle.tools") else {
+        guard let toolsToggle = editorButton(in: editor, "CardToggle.tools"),
+              toolsToggle.toolTip == (usesMoon ? nil : "显示工具明细"),
+              descendants(editor).contains(where: { $0.toolTip == "拖动排序" }) == !usesMoon else {
             return fail("tools toggle missing")
         }
         toolsToggle.performClick(nil)
@@ -5728,14 +5753,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("bottom status/remaining strip must be removed")
         }
         if let latest = expectedItems.last {
-            // 状态行呈现 detailTitle（对齐兄弟 App）；detailValue（剩余）仍只在 tooltip/VoiceOver
+            // 两种样式都不把整段详情重复铺在图下。
             guard !visibleTexts.contains(latest.detailValue) else {
                 return fail("remaining detail text must stay in tooltip/VoiceOver only")
             }
-            // 完整详情经画布原生延迟 tooltip（真实命中区域），内容随默认选中项
-            guard canvas.toolTipForPreview?.contains(latest.detailTitle) == true,
-                  canvas.toolTipForPreview?.contains(latest.detailValue) == true else {
-                return fail("canvas tooltip must carry the selected cycle details")
+            if continuousDetails {
+                guard let section = descendants(card).compactMap({ $0 as? QuotaCycleHistorySectionView }).first,
+                      section.showsInlineDetailsForPreview(latest) else {
+                    return fail("moon cycle details must stay inline and accessible without tooltips")
+                }
+            } else {
+                guard canvas.toolTipForPreview?.contains(latest.detailTitle) == true,
+                      canvas.toolTipForPreview?.contains(latest.detailValue) == true else {
+                    return fail("canvas tooltip must carry the selected cycle details")
+                }
             }
         }
         guard canvas.canvasSubviewCountForPreview == 0 else {
@@ -6000,11 +6031,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               canvasValue.contains("最后观测时间"), canvasValue.contains("已用") else {
             return fail("canvas VoiceOver value incomplete: \(String(describing: initialCanvas.accessibilityValue()))")
         }
-        guard initial.statusTextForPreview == items[12].detailTitle else {
+        func showsCycleDetails(_ item: QuotaCycleItem) -> Bool {
+            if continuousDetails { return initial.showsInlineDetailsForPreview(item) }
+            return initial.statusTextForPreview == item.detailTitle
+                && initialCanvas.toolTipForPreview?.contains(item.detailTitle) == true
+                && initialCanvas.toolTipForPreview?.contains(item.detailValue) == true
+        }
+        guard showsCycleDetails(items[12]) else {
             return fail("status line does not match the default current cycle")
         }
 
-        // B. 整列悬停临时联动：固定选择不动，tooltip/主数值跟随悬停项，移出后恢复。
+        // B. 整列悬停临时联动：固定选择不动，详情跟随悬停项，移出后恢复。
         // 新视觉约束：无图内浮层子视图、无整幅焦点外框。
         guard initialCanvas.canvasSubviewCountForPreview == 0 else {
             return fail("chart must not render any in-canvas overlay view")
@@ -6023,10 +6060,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("hover column 0 must temporarily show item 7, got \(String(describing: initial.displayedItem?.id))")
         }
         guard quotaBrowser.selectedCycleID == nil else { return fail("hover must not pin a selection") }
-        guard initialCanvas.toolTipForPreview?.contains(items[7].detailTitle) == true,
-              initialCanvas.toolTipForPreview?.contains(items[7].detailValue) == true,
-              initial.statusTextForPreview == items[7].detailTitle else {
-            return fail("hover must link the canvas tooltip and status line to the hovered cycle")
+        guard showsCycleDetails(items[7]) else {
+            return fail("hover must link the details and status line to the hovered cycle")
         }
         // 移出点放在画布正下方（状态行区域），确保离开画布跟踪区触发 mouseExited
         let exitPoint = initialCanvas.convert(
@@ -6036,9 +6071,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard initial.displayedItem?.id == newestID,
               initialCanvas.hoveredID == nil,
-              initialCanvas.toolTipForPreview?.contains(items[12].detailTitle) == true,
-              initial.statusTextForPreview == items[12].detailTitle else {
-            return fail("mouse exit must restore the default display and tooltip")
+              showsCycleDetails(items[12]) else {
+            return fail("mouse exit must restore the default display and details")
         }
 
         // C. 点击固定：真实 mouseDown 落在第 4 列（本屏第 4 个 = 全量下标 10）。
@@ -6051,11 +6085,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard quotaBrowser.selectedCycleID == chronologicalIDs[10] else {
             return fail("click must pin item 10, got \(String(describing: quotaBrowser.selectedCycleID))")
         }
-        guard initialCanvas.hoveredID == nil,
-              initialCanvas.toolTipForPreview?.contains(items[10].detailTitle) == true,
-              initialCanvas.toolTipForPreview?.contains(items[10].detailValue) == true,
-              initial.statusTextForPreview == items[10].detailTitle else {
-            return fail("click must pin status line and tooltip to the clicked cycle without leaving a hover")
+        guard initialCanvas.hoveredID == nil, showsCycleDetails(items[10]) else {
+            return fail("click must pin details to the clicked cycle without leaving a hover")
         }
         guard window.firstResponder === initialCanvas else { return fail("click must focus canvas for arrow keys") }
         // 焦点进出回归：画布可成为第一响应者，主动退出后焦点真正离开
@@ -6081,8 +6112,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               postEnterExit(.mouseExited, at: exitPoint, in: initialCanvas),
               quotaBrowser.selectedCycleID == chronologicalIDs[10],
               initialCanvas.effectiveID == chronologicalIDs[10],
-              initial.statusTextForPreview == items[10].detailTitle,
-              initialCanvas.toolTipForPreview?.contains(items[10].detailValue) == true,
+              showsCycleDetails(items[10]),
               initialCanvas.accessibilityValue() as? String == items[10].accessibilityText else {
             return fail("hovering another column must not reset the pinned cycle")
         }
@@ -6099,6 +6129,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard let paged = section(), hasLabel("第 2/2 页", in: paged) else { return fail("page 2 label") }
         guard paged.displayedItem?.id == chronologicalIDs[6],
+              !continuousDetails || paged.showsInlineDetailsForPreview(items[6]),
               paged.statusTextForPreview == items[6].detailTitle else {
             return fail("page 2 selection display")
         }
@@ -6233,10 +6264,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         expired.historyResetElapsed = true
         update(model: expired)
         guard runLoopUntil("history reset pending", {
-            guard let view = section(), let chart = canvas(view) else { return false }
-            return view.displayedItem?.id == newestID && view.displayedItem?.isCurrent == false
+            guard let view = section(), let chart = canvas(view), let item = view.displayedItem else { return false }
+            return item.id == newestID && !item.isCurrent
                 && view.statusTextForPreview?.contains(QuotaOverview.awaitingReset) == true
-                && chart.toolTipForPreview?.contains("当时剩余") == true
+                && (continuousDetails
+                    ? item.detailValue.contains("当时剩余") && view.showsInlineDetailsForPreview(item)
+                    : chart.toolTipForPreview?.contains("当时剩余") == true)
                 && !hasLabel("● 当前", in: view)
         }) else { return false }
         update(model: model)
@@ -6265,6 +6298,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             stack.layoutSubtreeIfNeeded()
             let summary = rows(#selector(toggleUsageBucket(_:)))[0].cells
             guard let detail = details().first else { return false }
+            let modelName = detail.columnLabels[0]
+            guard usesMoon ? (modelName.toolTip == nil && modelName.allowsExpansionToolTips)
+                : modelName.toolTip == modelName.stringValue else { return false }
             for index in 1..<4 {
                 let summaryLabel = summary.columnLabels[index]
                 let detailLabel = detail.columnLabels[index]
@@ -6603,7 +6639,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             item.state = style == active ? .on : .off
             if legacy {
                 item.isEnabled = false
-                item.toolTip = "需 macOS 26+"
+                if !usesMoon { item.toolTip = "需 macOS 26+" }
             }
             menu.addItem(item)
         }
@@ -6690,7 +6726,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         if usesMoon {
             let item = NSMenuItem(title: "检查更新…   \(model?.version ?? "")", action: #selector(requestUpdateCheck), keyEquivalent: "")
             item.target = self
-            item.toolTip = BuildInfo.version
+            if !item.title.hasSuffix(BuildInfo.version) { item.toolTip = BuildInfo.version }
             menu.addItem(item)
         }
         menu.addItem(NSMenuItem.separator())
@@ -6817,7 +6853,7 @@ private final class TokenDetailRow: NSView {
             if modelDetail && index == 0 {
                 label.maximumNumberOfLines = 1
                 label.lineBreakMode = .byTruncatingMiddle
-                label.toolTip = value
+                label.setPanelTextHelp(value, moon: moonDetails)
             }
             row.addArrangedSubview(label)
             columnLabels.append(label)
@@ -6871,7 +6907,9 @@ private final class TokenBucketRow: NSButton {
             cells.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
         let summary = "\(bucket.detailLabel)，总量 \(bucket.total)，输入 \(bucket.input)，输出 \(bucket.output)"
-        toolTip = bucket.models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细")
+        if !moonDetails {
+            toolTip = bucket.models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细")
+        }
         if !bucket.models.isEmpty { setAccessibilityExpanded(expanded) }
         setAccessibilityLabel(summary + (bucket.models.isEmpty ? "，无模型明细" : "，\(expanded ? "收起" : "展开")模型明细"))
     }
@@ -7205,6 +7243,7 @@ private final class DailyBriefSectionView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         comparisonMessage.identifier = NSUserInterfaceItemIdentifier("daily-comparison-message")
+        if compact || moonDetails { comparisonMessage.allowsExpansionToolTips = true }
         comparisonMessage.alignment = moonDetails ? .left : .center
         comparisonMessage.heightAnchor.constraint(equalToConstant: compact ? 16 : moonDetails ? 18 : 30).isActive = true
         let root = PanelUI.stack(spacing: 6)
@@ -7331,12 +7370,8 @@ private final class DailyBriefSectionView: NSView {
             let dayText = day.isToday ? "今天" : day.label
             dateLabel.stringValue = idle ? rangeText : dayText + (day.scanComplete ? " ·" : "（不完整）·")
             valueLabel.isHidden = idle
-            let amount = day.displayAmount.map { Fmt.tokens($0) + " Token" } ?? "数据不足"
-            dateLabel.toolTip = canvas.selectionDateText(day) + " · " + amount
-            valueLabel.toolTip = dateLabel.toolTip
         } else if canvas.compact {
             dateLabel.stringValue = day.isToday ? "今日用量" : "\(day.label) 用量"
-            dateLabel.toolTip = canvas.selectionDateText(day)
         } else {
             dateLabel.stringValue = canvas.selectionDateText(day)
         }
@@ -7346,11 +7381,7 @@ private final class DailyBriefSectionView: NSView {
         comparisonMessage.stringValue = comparison ?? ""
         comparisonMessage.setAccessibilityValue(comparison)
         comparisonMessage.isHidden = comparison == nil
-        if canvas.moonDetails { comparisonMessage.toolTip = comparison }
-        if let compactTicks {
-            compactTicks.isHidden = comparison != nil
-            comparisonMessage.toolTip = comparison
-        }
+        compactTicks?.isHidden = comparison != nil
         fixedComparison?.isHidden = comparison != nil
     }
 }
@@ -7382,11 +7413,12 @@ private final class ComparisonRowView: NSView {
         for (index, item) in items.enumerated() {
             let half = NSView()
             half.translatesAutoresizingMaskIntoConstraints = false
-            half.toolTip = "\(item.1) · \(item.0.detail)"
             half.setAccessibilityLabel("\(item.0.label) \(item.0.text)，\(item.0.detail)")
             let content = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 5)
             content.translatesAutoresizingMaskIntoConstraints = false
             let caption = PanelUI.label(item.0.label, size: moonDetails ? 11.5 : 11, color: .secondaryLabelColor, wrapping: false)
+            if moonDetails { caption.toolTip = item.0.detail }
+            else { half.toolTip = "\(item.1) · \(item.0.detail)" }
             let chip: NSView
             let alignment: NSLayoutConstraint
             if moonDetails {
@@ -7741,7 +7773,7 @@ private final class CacheRowView: NSView {
         let name = PanelUI.label(row.name, size: moonDetails ? 12 : 11,
                                  weight: row.isOverall ? .semibold : .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
-        name.toolTip = row.name
+        name.setPanelTextHelp(row.name, moon: moonDetails)
         main.addArrangedSubview(name)
         if let allExpanded, hasSources, let target, let toggleAllAction {
             // 全量折叠按钮紧随「整体」（4pt 贴合，用户指定跟随形态）
@@ -7787,7 +7819,7 @@ private final class CacheSourceRowView: NSButton {
         let name = PanelUI.label((expanded ? "⌄ " : "› ") + row.name, size: moonDetails ? 11.5 : 11,
                                  weight: .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
-        name.toolTip = row.name
+        name.setPanelTextHelp(row.name, moon: moonDetails)
         content.addArrangedSubview(name)
         CacheDetailColumns.addMeterSpace(to: content, moonDetails: moonDetails, ratio: row.hitRatio)
         let (hit, input) = CacheDetailColumns.labels(hit: row.hitText, input: row.inputText, size: 11)
@@ -7810,7 +7842,7 @@ private final class CacheSourceRowView: NSButton {
             content.trailingAnchor.constraint(equalTo: trailingAnchor),
             content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
         ])
-        toolTip = expanded ? "收起模型明细" : "展开模型明细"
+        if !moonDetails { toolTip = expanded ? "收起模型明细" : "展开模型明细" }
         setAccessibilityLabel("\(row.name)，\(row.hitText)，\(row.inputText)，\(expanded ? "收起" : "展开")模型明细")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -7866,7 +7898,7 @@ private final class CacheModelRowView: NSView {
         content.setCustomSpacing(0, after: indent)
         let name = PanelUI.label(row.name, size: moonDetails ? 10.5 : 9, color: .secondaryLabelColor, wrapping: false)
         name.lineBreakMode = .byTruncatingMiddle
-        name.toolTip = row.name
+        name.setPanelTextHelp(row.name, moon: moonDetails)
         content.addArrangedSubview(name)
         content.addArrangedSubview(PanelUI.spacer())
         let (hit, input) = CacheDetailColumns.labels(hit: row.hitText, input: row.inputText, size: 10)
@@ -7941,7 +7973,8 @@ private final class ToolRowView: NSView {
         let name = PanelUI.label(row.name, size: moonDetails ? 11.5 : 11, weight: .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        name.toolTip = row.name + "\n" + row.detail
+        // 月相仅在工具名称上补充精确用量、读写状态和输入输出，不覆盖整行。
+        name.toolTip = moonDetails ? row.supplementalDetail : row.name + "\n" + row.detail
         main.addArrangedSubview(name)
         main.addArrangedSubview(PanelUI.spacer())
         let bar = ShareBarView(ratio: CGFloat(row.share), color: moonDetails ? PanelAccent.codex.color : row.id.shareColor,
@@ -7973,7 +8006,7 @@ private final class ToolRowView: NSView {
         if moonDetails { main.addArrangedSubview(shareLabel) }
         addSubview(main)
         PanelUI.pin(main, to: self)
-        toolTip = row.detail
+        if !moonDetails { toolTip = row.detail }
         setAccessibilityLabel("\(row.name)，\(row.detail)")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -8090,16 +8123,18 @@ private final class PanelFooterView: NSView {
             updatedAt = PanelUI.label("未登录", size: 11, color: .secondaryLabelColor, wrapping: false)
         } else if let errorLine = model.sevenDayErrorLine {
             updatedAt = PanelUI.label("7 天未更新", size: 11, color: RemainingColorTier.orange.color(), wrapping: false)
-            updatedAt.toolTip = errorLine
+            if !target.showsMoonFailureDetails { updatedAt.toolTip = errorLine }
+            else { updatedAt.setAccessibilityHelp(errorLine) }
         } else if let refreshReceipt {
             updatedAt = PanelUI.label(refreshReceipt, size: 11, color: .secondaryLabelColor, wrapping: false)
             updatedAt.setAccessibilityLabel(refreshReceipt)
-            updatedAt.toolTip = refreshReceipt
+            updatedAt.setPanelTextHelp(refreshReceipt, moon: target.usesMoon)
             updatedAt.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         } else if !model.quotaLastOKText.isEmpty {
             updatedAt = PanelUI.label("7 天额度 \(model.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor, wrapping: false)
-            updatedAt.toolTip = "7 天额度最后成功更新于 \(model.quotaLastOKText)"
-            updatedAt.setAccessibilityLabel(updatedAt.toolTip)
+            let lastUpdate = "7 天额度最后成功更新于 \(model.quotaLastOKText)"
+            updatedAt.setPanelTextHelp(lastUpdate, moon: target.usesMoon)
+            updatedAt.setAccessibilityLabel(lastUpdate)
         } else {
             updatedAt = PanelUI.label("—", size: 11, color: .secondaryLabelColor, wrapping: false)
         }
@@ -9019,14 +9054,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         else if tool.modelDays.isEmpty { status = "可读取 · 无记录" }
                         else { status = "可读取" }
                     }
-                    var detail = "\(status) · \(stat.total.formatted(.number.precision(.fractionLength(0)))) Token · 占比 \(shareText)\n"
-                        + "输入 \(stat.input.formatted(.number.precision(.fractionLength(0)))) · 输出 \(stat.output.formatted(.number.precision(.fractionLength(0))))"
+                    let exactTotal = stat.total.formatted(.number.precision(.fractionLength(0)))
+                    var breakdown = "输入 \(stat.input.formatted(.number.precision(.fractionLength(0)))) · 输出 \(stat.output.formatted(.number.precision(.fractionLength(0))))"
                     if tool.id == .nowledge {
                         let missing = tool.unreportedCalls(now: now)[index]
-                        if missing > 0 { detail += "\n内置任务有 \(missing) 次调用缺少模型或用量，未计入 Token。" }
+                        if missing > 0 { breakdown += "\n内置任务有 \(missing) 次调用缺少模型或用量，未计入 Token。" }
                     }
                     return UsagePanelModel.ToolRow(id: tool.id, name: tool.id.displayName, total: Fmt.tokens(stat.total),
-                        share: share.isFinite ? share : 0, shareText: shareText, status: status, detail: detail)
+                        share: share.isFinite ? share : 0, shareText: shareText, status: status,
+                        exactTotal: exactTotal, breakdown: breakdown)
                 }
             }
             var toolNotices: [UsagePanelModel.Notice] = []

@@ -22,6 +22,18 @@ extension UsagePanelController {
         func chart() -> DailyBarChartCanvas? {
             arrangedContentViewsForTest.flatMap(descendants).compactMap { $0 as? DailyBarChartCanvas }.first
         }
+        func checkTextHelp() -> Bool {
+            guard let root = window.contentView else { return false }
+            let fields = descendants(root).compactMap { $0 as? NSTextField }
+            guard let updated = fields.first(where: { $0.identifier?.rawValue == "PanelRole.footer.updatedAt" })
+                else { return false }
+            if design == .classic { return updated.toolTip != nil }
+            return fields.allSatisfy { field in
+                guard let tip = field.toolTip else { return true }
+                // 只有环比标题可补充面板未显示的计算区间或数据不足的原因。
+                return ["日环比", "7日环比"].contains(field.stringValue) && !tip.contains(field.stringValue)
+            }
+        }
         func footer(_ role: String) -> NSButton? {
             descendants(footerContainerForTest).first { $0.identifier?.rawValue == "PanelRole.footer." + role } as? NSButton
         }
@@ -64,7 +76,7 @@ extension UsagePanelController {
                     row.toolTip == nil && row.accessibilityHelp()?.contains(row.quota.allowanceHelp) == true
                 }
         }
-        guard usesInlineHelp(card) else { return fail("quota tooltip or missing accessibility help") }
+        guard usesInlineHelp(card), checkTextHelp() else { return fail("summary tooltip or missing accessibility help") }
         for row in card.readings {
             let meter = row.meter, width = meter.bounds.width
             guard row.window === window, !row.isHiddenOrHasHiddenAncestor, width > 0,
@@ -104,7 +116,7 @@ extension UsagePanelController {
         }
         guard pointAtDay(1, in: daily), crossing(daily, enter: false), daily.selectedIndex == 29,
               pointAtDay(0, click: true, in: daily), daily.baselineLabel == daily.dayList[0].label,
-              pointAtDay(1, in: daily), daily.comparisonText?.contains("Token") == true,
+              pointAtDay(1, in: daily), daily.comparisonText?.contains("Token") == true, checkTextHelp(),
               crossing(daily, enter: false), daily.selectedIndex == 0,
               key(53, "\u{1b}"), daily.selectedIndex == 29, daily.baselineLabel == nil
               else { return fail("temporary daily reading and pinned return") }
@@ -147,12 +159,12 @@ extension UsagePanelController {
         guard matchesCards(.default), let detail = chart(), !detail.compact, detail.moonDetails,
               let back = footer("details"), back.title == "返回概览" else { return fail("detail sections") }
         guard detail.selectedIndex == 0, detail.baselineLabel == daily.dayList[0].label,
-              pointAtDay(1, in: detail), detail.comparisonText?.contains("Token") == true,
+              pointAtDay(1, in: detail), detail.comparisonText?.contains("Token") == true, checkTextHelp(),
               crossing(detail, enter: false), detail.selectedIndex == 0, key(53, "\u{1b}"),
               detail.selectedIndex == 29, detail.baselineLabel == nil else { return fail("detail pin or Esc") }
         back.performClick(nil)
         guard arrangedContentViewsForTest.count == 2, chart()?.compact == true, preferencesIntact(),
-              choose(.classic), matchesCards(.default), chart()?.compact == false,
+              choose(.classic), matchesCards(.default), chart()?.compact == false, checkTextHelp(),
               footer("details") == nil, footer("version") != nil else { return fail("back and classic") }
 
         // 非默认布局能识别误用 restoreDefault 的回归。该覆盖仅存在于预览进程。

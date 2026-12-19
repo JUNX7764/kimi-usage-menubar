@@ -34,8 +34,11 @@ final class MoonQuotaMeter: NSView {
                       y: bounds.midY - height / 2, width: width, height: height)
     }
 
+    var dotDiameter: CGFloat { hero ? 2.5 : 2 }
+
     var dotCenters: [CGFloat] {
-        let exclusion = markerRect?.insetBy(dx: -2, dy: 0)
+        // 按圆点边缘避让参考线，尺寸变化时仍留出 1pt。
+        let exclusion = markerRect?.insetBy(dx: -(dotDiameter / 2 + 1), dy: 0)
         return (1..<divisions).compactMap { index in
             let x = bounds.width * CGFloat(index) / CGFloat(divisions)
             if let exclusion, x >= exclusion.minX && x <= exclusion.maxX { return nil }
@@ -86,11 +89,11 @@ final class MoonQuotaMeter: NSView {
         NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
 
         let dots = NSBezierPath()
-        let size: CGFloat = hero ? 2 : 1.5
+        let size = dotDiameter
         for x in dotCenters {
             dots.appendOval(in: NSRect(x: x - size / 2, y: track.midY - size / 2, width: size, height: size))
         }
-        NSColor.white.withAlphaComponent(increasedContrast ? 0.8 : 0.45).setFill()
+        NSColor.white.withAlphaComponent(increasedContrast ? 0.8 : 0.52).setFill()
         dots.fill()
 
         if fillWidth > 0 {
@@ -101,7 +104,7 @@ final class MoonQuotaMeter: NSView {
             fill.fill()
             NSGraphicsContext.saveGraphicsState()
             fill.addClip()
-            MoonPalette.sky.withAlphaComponent(increasedContrast ? 0.75 : 0.36).setFill()
+            MoonPalette.sky.withAlphaComponent(increasedContrast ? 0.75 : 0.44).setFill()
             dots.fill()
             NSGraphicsContext.restoreGraphicsState()
         }

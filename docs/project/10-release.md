@@ -25,7 +25,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 发布前由 Agent 对比上一正式版与目标版本，核实实际改动并编写、提交 `release-notes/vX.Y.Z.md`。脚本拒绝缺失或空白说明；已有 Release 正文与文件不一致时停止，不自动覆盖。
 
-发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry`、`--visual-preview-quota-history --visual-preview-test` 和 `--visual-preview --visual-preview-moon-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+
+用 `--visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details` 检查月相连续分区，再加 `--visual-preview-narrow --visual-preview-tools --visual-preview-cache`，滚动到末尾核对窄面板底部的文字和比例条。在月相概览和明细中核对三组额度的连续横条、分段圆点和香槟金参考线。悬停额度读数及说明行，确认只在面板内显示差值。核对月海深蓝背景止于额度区，概览和明细中版本号均可见，默认顺序切换时日图不跳动。检查月相周期图、日期对比、缓存名称与底栏时间不会重复弹出同文。预览中切回经典，检查原有提示、独立卡片和本次预览调整的布局。
 
 确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 
@@ -40,7 +42,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 更新器或更新控制器变化后，至少在真实安装副本上验收：
 
 1. 安装上一个正式 Release；
-2. 从面板点击更新，观察下载、安装和重启；
+2. 核对经典版底栏、月相版页眉版本号及齿轮菜单的检查更新入口，从面板确认更新后观察下载、安装和重启。
 3. 核对新版版本、额度加载、Token 明细和自启状态；
 4. 注入启动失败，确认旧包恢复并能重新运行；
 5. 覆盖 LaunchAgent 正常、关闭自启和路径含空格等状态；
@@ -63,7 +65,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 - 当前使用 ad-hoc 签名，不是 Developer ID 公证。
 - ZIP 与 SHA256 来自同一 Release，尚无独立发布者签名验证。
-- 尚无 CI 和 macOS 13 / 14 / 15 的完整兼容性矩阵。
+- CI 在 macOS 26 上运行构建、离线自测、脚本测试与签名检查。尚未覆盖 macOS 13 / 14 / 15 的完整兼容性矩阵。
 - 完整面板点击升级与崩溃回滚应成为更新链路变化的固定验收，而非默认假设已完成。
 
 发布说明必须准确描述验证范围，不宣称“全链路可靠”或“所有系统均已验证”。

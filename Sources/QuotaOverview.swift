@@ -3,6 +3,11 @@ import Foundation
 /// 额度窗口的结构刻度、匀速可用时长和 reset 展示。所有输入均由调用方显式传入；
 /// 不读取时钟、凭据、网络或偏好，也不把剩余比例取整后再参与计算。
 enum QuotaOverview {
+    static let awaitingReset = "等待重置确认"
+
+    // 已用 80% 时 1 - 0.8 略小于 0.2，展示、着色和提醒共用同一边界。
+    static func belowWarningThreshold(_ ratio: Double) -> Bool { ratio < 0.2 - 1e-12 }
+
     struct ResetPresentation: Equatable {
         enum Phase: Equatable {
             case scheduled
@@ -26,7 +31,7 @@ enum QuotaOverview {
 
         var status: String {
             let difference = self.difference
-            guard difference != 0 else { return "进度正常" }
+            guard difference != 0 else { return "与参考持平" }
             let magnitude = abs(difference)
             // 与 QuotaPace.detail 一致：微小但非零的差值不能显示成 0，也不能误报进度正常。
             let text: String
@@ -36,18 +41,25 @@ enum QuotaOverview {
                 let oneDecimal = String(format: "%.1f", magnitude)
                 text = oneDecimal.hasSuffix(".0") ? String(oneDecimal.dropLast(2)) : oneDecimal
             }
-            return difference > 0 ? "节余 \(text)%" : "超前消耗 \(text)%"
+            return "比参考\(difference > 0 ? "多" : "少") \(text) 个百分点"
         }
 
         var detail: String { allowance + " · " + status }
 
-        /// 窄行压缩单位间空格和前缀；完整口径保留在 tooltip 和辅助功能值中。
+        /// 缩写时间，保留差值单位，不把百分点误作相对变化率。
         var compactDetail: String {
-            let time = allowance.replacingOccurrences(of: "还可用 ", with: "余")
+            let time = allowance.replacingOccurrences(of: "匀速折合 ", with: "折合")
+                .replacingOccurrences(of: "小时", with: "h")
+                .replacingOccurrences(of: "分钟", with: "分")
                 .replacingOccurrences(of: " ", with: "")
-            let shortStatus = status.replacingOccurrences(of: "超前消耗", with: "超前")
+            let shortStatus = status.replacingOccurrences(of: "比参考", with: "")
                 .replacingOccurrences(of: " ", with: "")
             return time + " · " + shortStatus
+        }
+
+        /// 有效窗口最后一小时已有倒计时。仅当余额不足两成且用得比匀速快时主动提示。
+        func needsWarning(reset: ResetPresentation?) -> Bool {
+            reset?.phase == .scheduled && belowWarningThreshold(remainingRatio) && difference < -1e-10
         }
     }
 
@@ -66,7 +78,7 @@ enum QuotaOverview {
         guard let remainingRatio, remainingRatio.isFinite, (0...1).contains(remainingRatio),
               duration.isFinite, duration > 0 else { return nil }
         if remainingRatio == 0 { return "本轮额度已用完" }
-        return "还可用 " + timeText(duration * remainingRatio)
+        return "匀速折合 " + timeText(duration * remainingRatio)
     }
 
     static func comparison(remainingRatio: Double?, pace: QuotaPace?, duration: TimeInterval?,
@@ -111,7 +123,7 @@ enum QuotaOverview {
         guard remaining.isFinite else { return nil }
         let originalTime = formatted(reset, "MM-dd EEE HH:mm", calendar: calendar) + " 重置"
         if remaining <= 0 {
-            return .init(phase: .elapsed, text: "已到重置时间", originalTime: originalTime)
+            return .init(phase: .elapsed, text: awaitingReset, originalTime: originalTime)
         }
 
         let displayTime: String

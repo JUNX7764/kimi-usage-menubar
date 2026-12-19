@@ -24,9 +24,13 @@ KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 S
 | `TokenAggregator` | 汇总 Work、CLI、Proma、Claude Code、ZCode、Hermes、Godwit、Power Tools、Nowledge Mem |
 | `NowledgeUsageReader` | 内置任务白名单、缺报计数、按日模型快照与失败回退 |
 | `PanelPresentation` / `PanelMaterial` | 阅读锚点、每日比较、刷新反馈与逐卡材质 |
+| `AnonymousStats` | 正常启动按 UTC 日期每天最多尝试一次，确认更新时另记一次。只发送随机安装 ID、应用名、事件和版本号。设置 `anonStatsEnabled` 为 false 可关闭，命令行测试和预览均跳过。 |
 | `UpdateChecker` | 检查 GitHub Release 和更新资产 |
 | `UpdateProgressController` | 后台更新、进度恢复和错误展示 |
 | `UsagePanelController` | 原生 Popover、额度与模型明细交互、周期浏览状态、卡片布局（`KimiPanelLayout` 显隐/排序/折叠）、⚙ 面板设置菜单与面板背景样式（纯色/液态玻璃/经典毛玻璃）；`PanelRootView` 承接面板窗口内 ⌘Q 兜底 |
+| `MoonPanel` / `MoonPhaseView` / `MoonQuotaMeter` | 样式偏好、三窗口读数、按 5 小时余额绘制月球、连续额度条和匀速比较。原生预览回归见 `MoonPanelPreview`。 |
+| `MoonDetailSection` | 月相明细中五个可折叠分区共用面板背景，各自保留滚动定位和键盘焦点。`MoonSectionPreview` 传递趋势、周期、工具和缓存数据，`MoonSummaryGraphic` 绘制缩略图。 |
+| `PanelHeading` | 五张可折叠卡片通过 `KimiSectionHeading` 提供整行点击和独立周期控件，收起时放摘要。卡头只有一个键盘焦点。切换时复用其他卡片，按控件标识恢复焦点。主动开合使用 160ms 箭头旋转、展开时 120ms 渐显。系统减少动态效果时禁用。 |
 | `PanelHover` | 悬停显示状态面板：`PanelHoverGeometry`（inclusive 边缘与 8pt 桥区）、`PanelHoverIntent`（延迟转换 token 簿记）、`panelHoverClickOutcome`（点击决策矩阵）、`PanelHoverPreference`（`panel.hoverOpen.enabled`，缺省开）与 `PanelHoverController`（NSTrackingArea 边界事件驱动，闭包注入可测） |
 | `QuotaCycleHistory` | 7 天额度观测模型、候选/确认状态机、UI 快照与稳定分页 |
 | `QuotaCycleStore` | 加盐凭据作用域、0700/0600 权限、版本化 JSON 与保存节奏 |
@@ -47,7 +51,7 @@ Kimi 桌面端配置 → 内存认证状态 → Kimi 远程接口 → 新鲜度�
 
 401 续期是当前配置写回路径。写回必须保留客户端并发轮换结果、原子替换和仅所有者权限；认证字段不得写入日志、缓存、测试或提交。应用与 `--once` 共用分窗口响应合并，月度备援在汇合后统一处理。月度正源失败而 Kimi Code 新格式响应带有效备援值（`monthUsedFallback`）时，同步推进 `lastMonthSuccessAt`。ISO 时间解析（`ISO.parse`）加锁互斥，按日分桶键基于线程安全的公历 `Calendar`。快轮刷新缓存面板模型以跳过无变化重建，`status.json` 通过单趟指纹剔除 `lastAttemptAt` 控制写盘节奏。
 
-匀速参考不新增数据流或调度：`rebuildMenu` 的统一 `now` + 已合并的三窗口 `used/reset/error/stale` → `QuotaPace.make` / `QuotaOverview` → typed `UsagePanelModel.Quota` → 原生两行额度卡。参考 `T=(reset-now)/duration`，5h/7d/月度固定 18000/604800/2592000 秒，量化到 0.001 后才进入面板等值比较；月度备援只经合并后的 `monthReset` 进入。缺值、非法值、到期、超窗、错误或过期一律无 pace。每窗 24pt 上行放标题、剩余百分比和 reset，下行是独立占满卡片内容宽度的进度条，卡头无「重置时间」列头。视图以原始剩余 R 填充，8pt 轨道居中于 18pt 画布，4×14pt 参考线以 `labelColor` 实芯加 1pt `windowBackgroundColor` 边框在端点完整显示。结构圆点按 5/7/4 等分绘制 4/6/3 个，与 pace 有效性解耦；每点以轨道侧底层 + 填充侧裁切 overlay 保持跨界、明暗和灰态对比，与参考线碰撞时隐藏圆点。有效 pace 的悬停/Tab 聚焦在原 reset 位置展示完整窗口匀速 allowance 和 Double 差值；同时在轨道下方用与差值文字同色的 2pt 下划线连接实际填充末端与参考线中心，持平不绘制，移开且失焦恢复；无效数据不伪造比较。reset 支持今天/明天、最后一小时倒计时和到期状态，完整时间留在 tooltip/VoiceOver。菜单栏沿用实际内容宽度，5H/7D 到期后显示「⚠」和「--」，不沿用旧百分比。
+匀速参考不新增数据流或调度：`rebuildMenu` 的统一 `now` + 已合并的三窗口 `used/reset/error/stale` → `QuotaPace.make` / `QuotaOverview` → typed `UsagePanelModel.Quota` → 经典或月相额度视图。参考 `T=(reset-now)/duration`，5h/7d/月度固定 18000/604800/2592000 秒，量化到 0.001 后才进入面板等值比较；月度备援只经合并后的 `monthReset` 进入。缺值、非法值、到期、超窗、错误或过期一律无 pace。经典版每窗 24pt 上行放标题、剩余百分比和 reset，下行是独立占满卡片内容宽度的进度条，卡头无「重置时间」列头。视图以原始剩余 R 填充，8pt 轨道居中于 18pt 画布，4×14pt 参考线以 `labelColor` 实芯加 1pt `windowBackgroundColor` 边框在端点完整显示。结构圆点按 5/7/4 等分绘制 4/6/3 个，与 pace 有效性解耦；每点以轨道侧底层 + 填充侧裁切 overlay 保持跨界、明暗和灰态对比，与参考线碰撞时隐藏圆点。额度标题与余额按 38pt、42pt 对齐。低于 20% 且比参考少、距重置超过一小时时，保留重置时间并在下方常显匀速折算和百分点差。其他有效窗口悬停或 Tab 聚焦时在原 reset 位置临时显示估算值；同时在轨道下方用与差值文字同色的 2pt 下划线连接实际填充末端与参考线中心，持平不绘制，移开且失焦恢复；无效数据不伪造比较。reset 支持今天/明天、最后一小时倒计时和到期状态，经典版保留完整时间提示，两版均提供 VoiceOver 说明。菜单栏沿用实际内容宽度，5H/7D 到期后显示「⚠」和「--」，不沿用旧百分比。
 
 ### 额度周期历史
 
@@ -73,22 +77,28 @@ GitHub Release → 按 `update.sh` 接受的目标格式筛选版本，读取对
 
 更新器只处理当前应用路径和 `com.local.kimi-usage`，不得按名称模糊终止其他进程。
 
-### 面板设置入口与背景样式
+### 面板样式与卡片布局
 
-齿轮菜单：卡片显示与排序、背景样式、悬停自动展开、悬停时隐藏账号信息、开机自启、退出。`panelBackgroundStyle` 经 `applyBackgroundStyle()` 就地应用。`panelCardLayout.v1` 保存 order、hidden、collapsed。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开；额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。
+⚙ → 面板样式在同一个 `UsagePanelController` 内切换「经典」与「月相 · 探索版」。`panel.design.v1` 独立保存 `classic` 或 `moon`，缺失或未知时使用经典。两者共用额度、用量、背景与卡片布局，切换不触发额外取数。
 
-- 缺省与非法值回退 solid；打开、切换、系统无障碍通知（经 `NSWorkspace.shared.notificationCenter` 注册）共用同一应用入口，切换不重建面板内容。
-- 卡片使用 12pt 连续圆角；纯色为不透明中性底，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
+月相概览只显示可见的额度卡和已展开且可见的每日趋势。「查看明细」按 `KimiPanelLayout.visibleOrder(moon:)` 展示完整布局，排序编辑器同样按当前样式展示。月海的三组额度共用 `MoonQuotaSection` 内的深蓝背景，绘制限制在额度区内。隐藏额度卡时直接使用该布局。顶部月亮的亮面跟随有效的 5 小时剩余比例，异常或到期时不画月球。7 天和月度分别在左下和右下。`MoonQuotaMeter` 按原始剩余比例填充连续圆角横条，圆点位置由 `Quota.divisions` 决定。香槟金竖线和差值线复用同一份有效比较数据。悬停或 Tab 临时查看，点击固定。差值显示在独立说明行，重置时间保持可见。月相额度读数与说明行将完整折算说明交给辅助功能，不注册鼠标悬浮提示。月相模式下重复的文字说明由控件在构造时省略，截断文字使用 AppKit 的 allowsExpansionToolTips。工具精确读数和环比口径只挂在对应的名称上。切换回经典版重新构造控件，不改系统提示偏好。
+
+`UsagePanelController.makeCard` 在月相明细里用 `MoonDetailSection` 包裹本机用量、每日趋势、额度周期回顾、工具明细和缓存命中。分隔线和正文对齐上方的 5 小时额度条，距面板边缘 21pt。分区共用原有数据模型和展开操作，缩略图让位于标题和数值，不参与点击或键盘导航。经典版沿用独立卡片。月相概览与紧随额度的每日趋势共用读数和日图位置，进入明细时在原位增加折叠入口与环比。
+
+`panelBackgroundStyle` 经 `applyBackgroundStyle()` 就地应用。`panelCardLayout.v1` 保存 order、hidden、collapsed 和可选的 explicitMoonOrder、useMoonHistoryDefault。经典版默认先本机用量后每日趋势，月相版默认先每日趋势后本机用量。两种样式共享用户自定义顺序。在月相版手动排成经典默认序时，explicitMoonOrder 为 true，避免下次打开时丢失该选择。恢复默认会清除此标记。只有新布局且用户尚未手动开合过周期回顾时，才保存该标记。调整其他分区或排序后，月相的周期回顾仍默认收起。已有旧布局、或用户明确开合过周期时，两种样式都使用原有折叠偏好。切换样式本身不写布局。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开。额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。
+
+- 背景偏好缺省或非法时回退 solid。打开面板、切换背景、系统无障碍通知（经 `NSWorkspace.shared.notificationCenter` 注册）共用同一应用入口，切换不重建面板内容。
+- 独立卡片使用 12pt 连续圆角；纯色使用冷灰底板和实色卡片，玻璃样式通过渐变边缘和头尾遮罩保持对比，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
 - 旧系统禁用液态菜单项并渲染降级 classicMaterial；「降低透明度」临时强制 solid 且不改写持久化偏好。
 - NSMenu 弹出期间挂起面板 local/global 事件 monitor（避免面板被自己的 monitor 关闭），结束后恢复；主 Popover 保持 transient。
 - 预览回归经 `--visual-preview-background=` / `--visual-preview-backdrop` / `--visual-preview-background-test=` / `--visual-preview-background-menu-test` 走覆盖模式，所有预览路径不写真实 UserDefaults；矩阵/单拍不弹真实 NSMenu，背板只存在于预览进程，合成截图带面板墨水有效性守门。
-- 底栏单行：`[版本胶囊][更新圆点] ←spacer→ [更新时间][数据刷新]`。版本胶囊 `.pillNeutral`、刷新胶囊 `.accentSubtle`（均 `PanelActionButton`，attributedTitle 显式居中段落——富文本不吃 button.alignment；icon+文字 NSTextAttachment 合成单行，icon-文字间距 ≤6pt、内容垂直居中、左右 padding 对称）；更新时间 7 天失败显示红字「刷新失败」并以 tooltip 保留完整错误行（含最后成功时间）；退出按钮已从底栏移除，⌘Q 由面板根容器 `PanelRootView.performKeyEquivalent` 兜底（先收面板再退出，其余按键放行子视图）。
-- 手动点击或 ⌘R 立即防重入，`refreshInFlight` 控制禁用，`refreshBusyVisible` 延迟约 0.2 秒显示「刷新中…」。若有自动轮在途，手动请求仅排队一次；无手动接续时清位，20 秒超时兜底。完成后短暂显示窗口变化或「额度无变化」，不比较失效读数；多处错误汇总为「部分数据未更新 · 查看详情」。
+- 底栏时间只对应 7 天额度。版本按钮绑定同一检查更新动作，经典版保留原底栏按钮，月相版常驻页眉并保留 ⚙ 菜单入口。两者都支持 ⌘R 刷新，⌘Q 由面板根视图接管。
+- 手动点击或 ⌘R 立即防重入，`refreshInFlight` 控制禁用，`refreshBusyVisible` 延迟约 0.2 秒显示「刷新中…」。若有自动轮在途，手动请求仅排队一次；无手动接续时清位，20 秒超时兜底。完成后回执保留 1.9 秒。每个发生变化的窗口高亮 0.8 秒，减少动态效果时跳过高亮。无效读数不比较。多项错误汇总到「查看详情」，能确定上次成功时间时在对应行显示。明确退出与配置不可读分开处理。首次本机扫描只共用一条提示。
 - 每日比较按日期恢复基准和当前日，仅比较覆盖有效且非今日的有限非负读数，允许真实零；日环比与 7 日环比保持原口径，数字用中性正文色。只有主动点击或方向键切换日读数才做过渡，减少动态效果时立即到位。
 
 ### 悬停显示状态面板
 
-悬停定位剩余额度，不覆盖点击打开的卡片锚点和相对偏移。`panel.hoverOpen.hideAccount` 缺省开启，悬停仅将展示副本的账号行替换为「当前账号」，点击固定恢复。后台轮询复用未变卡片，设置编辑器和长更新说明保留原视图及滚动位置。Esc 依次取消拖动、取消每日比较、退出设置或更新说明、关闭面板。
+悬停定位剩余额度，不覆盖点击打开的卡片锚点和相对偏移。`panel.hoverOpen.hideAccount` 缺省开启，悬停仅将展示副本的账号行替换为「当前账号」，点击固定恢复。后台轮询复用未变卡片，设置编辑器和长更新说明保留原视图及滚动位置。Esc 先取消拖动，再退出眼前的设置或更新说明。主面板上的每日比较基准保留到用户回到主面板后取消。
 
 菜单栏图标与面板内容视图各挂 `NSTrackingArea`（`PanelHoverTracking` 经 NSResponder 转发边界事件，零轮询）→ `PanelHoverController` 驻留 0.2s 开 / 离组 0.30s 收（`PanelHoverIntent` token 簿记丢弃陈旧触发）→ `openPanel(byHover:)` 共用点击打开全路径。图标-面板间 8pt 桥区计入保持区；边界判定 inclusive。点击语义由 `panelHoverClickOutcome` 决策矩阵定义：未开=打开、hover 打开中首次点击=pin（面板内点击同样 pin）、pin 后再点=关闭。偏好 `panel.hoverOpen.enabled` 缺省开；翻转以控制器为准、生产落盘、预览不落盘。预览/GUI 回归仅在 `--visual-preview-hover-test` 启用（该旗标下 Popover 改 `applicationDefined`，时序回归 `testHoverPresentation` 全程注入固定矩形与指针位置）。
 

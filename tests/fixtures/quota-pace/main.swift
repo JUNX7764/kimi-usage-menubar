@@ -71,15 +71,15 @@ expect(QuotaOverview.divisions(for: nil) == 1 && QuotaOverview.divisions(for: 12
 
 // 可用时长使用完整窗口和原始 Double 余量，reset 不截断 allowance。
 expect(QuotaOverview.allowance(remainingRatio: 0.94, duration: QuotaPace.fiveHourDuration)
-       == "还可用 4 小时 42 分", "5h allowance mismatch")
+       == "匀速折合 4 小时 42 分", "5h allowance mismatch")
 expect(QuotaOverview.allowance(remainingRatio: 0.96, duration: QuotaPace.sevenDayDuration)
-       == "还可用 6 天 17 小时", "7d allowance mismatch")
+       == "匀速折合 6 天 17 小时", "7d allowance mismatch")
 expect(QuotaOverview.allowance(remainingRatio: 0.5, duration: QuotaPace.monthDuration)
-       == "还可用 15 天", "30d allowance mismatch")
+       == "匀速折合 15 天", "30d allowance mismatch")
 expect(QuotaOverview.allowance(remainingRatio: 1, duration: QuotaPace.monthDuration)
-       == "还可用 30 天", "full 30d allowance mismatch")
+       == "匀速折合 30 天", "full 30d allowance mismatch")
 expect(QuotaOverview.allowance(remainingRatio: 0.0001, duration: QuotaPace.fiveHourDuration)
-       == "还可用 不足 1 分钟", "raw <1% allowance was truncated to zero")
+       == "匀速折合 不足 1 分钟", "raw <1% allowance was truncated to zero")
 expect(QuotaOverview.allowance(remainingRatio: 0, duration: QuotaPace.sevenDayDuration)
        == "本轮额度已用完", "exhausted allowance mismatch")
 for invalid in [Double.nan, .infinity, -.infinity, -0.001, 1.001] {
@@ -96,20 +96,20 @@ func comparisonDetail(_ remaining: Double, _ reference: Double,
     QuotaOverview.comparison(remainingRatio: remaining,
         pace: QuotaPace(referenceRatio: reference), duration: duration)?.detail
 }
-expect(comparisonDetail(0.94, 0.55) == "还可用 4 小时 42 分 · 节余 39%",
+expect(comparisonDetail(0.94, 0.55) == "匀速折合 4 小时 42 分 · 比参考多 39 个百分点",
        "above-reference Double comparison mismatch")
-expect(comparisonDetail(0.5, 0.5) == "还可用 2 小时 30 分 · 进度正常",
+expect(comparisonDetail(0.5, 0.5) == "匀速折合 2 小时 30 分 · 与参考持平",
        "equal comparison mismatch")
-expect(comparisonDetail(0.4, 0.5) == "还可用 2 小时 · 超前消耗 10%",
+expect(comparisonDetail(0.4, 0.5) == "匀速折合 2 小时 · 比参考少 10 个百分点",
        "below-reference comparison mismatch")
-expect(comparisonDetail(0.003, 0) == "还可用 不足 1 分钟 · 节余 0.3%",
+expect(comparisonDetail(0.003, 0) == "匀速折合 不足 1 分钟 · 比参考多 0.3 个百分点",
        "<1% was degraded to an Int comparison")
-expect(comparisonDetail(0.0001, 0) == "还可用 不足 1 分钟 · 节余 <0.1%",
+expect(comparisonDetail(0.0001, 0) == "匀速折合 不足 1 分钟 · 比参考多 <0.1 个百分点",
        "tiny nonzero comparison lost its direction")
 expect(comparisonDetail(0, 0.5, duration: QuotaPace.sevenDayDuration)
-       == "本轮额度已用完 · 超前消耗 50%", "exhausted comparison mismatch")
+       == "本轮额度已用完 · 比参考少 50 个百分点", "exhausted comparison mismatch")
 expect(comparisonDetail(0.5, 0.65, duration: QuotaPace.monthDuration)
-       == "还可用 15 天 · 超前消耗 15%", "30d comparison used another window")
+       == "匀速折合 15 天 · 比参考少 15 个百分点", "30d comparison used another window")
 let rawComparison = QuotaOverview.comparison(remainingRatio: 0.003,
     pace: QuotaPace(referenceRatio: 0), duration: QuotaPace.fiveHourDuration)
 expect(rawComparison.map { abs($0.difference - 0.3) < 0.000_001 } == true,
@@ -139,6 +139,15 @@ let far = QuotaOverview.resetPresentation(resetNow.addingTimeInterval(3_601),
 let tomorrow = QuotaOverview.resetPresentation(resetNow.addingTimeInterval(86_400),
                                                now: resetNow, calendar: calendar)
 let elapsed = QuotaOverview.resetPresentation(resetNow, now: resetNow, calendar: calendar)
+func warns(_ remaining: Double, _ reference: Double, _ reset: QuotaOverview.ResetPresentation?) -> Bool {
+    QuotaOverview.comparison(remainingRatio: remaining, pace: QuotaPace(referenceRatio: reference),
+                             duration: QuotaPace.fiveHourDuration)?.needsWarning(reset: reset) == true
+}
+expect(warns(0.19, 0.23, far) && warns(0, 0.5, far)
+       && !warns(1 - 0.8, 0.23, far) && !warns(0.2, 0.23, far)
+       && !warns(0.1, 0.1, far) && !warns(0.19, 0.15, far)
+       && !warns(0.1, 0.3, oneHour) && !warns(0.1, 0.3, elapsed)
+       && !warns(0.1, 0.3, nil), "tight quota warning boundaries changed")
 expect(nextMinute?.text == "1 分钟后重置 · 今天 10:15"
        && nextMinute?.phase == .approaching
        && nextMinute?.originalTime == "12-15 周二 10:15 重置",
@@ -149,7 +158,7 @@ expect(far?.text == "今天 11:15 重置" && far?.phase == .scheduled,
        "today reset mismatch")
 expect(tomorrow?.text == "明天 10:15 重置" && tomorrow?.phase == .scheduled,
        "tomorrow reset mismatch")
-expect(elapsed?.text == "已到重置时间" && elapsed?.phase == .elapsed
+expect(elapsed?.text == "等待重置确认" && elapsed?.phase == .elapsed
        && elapsed?.originalTime == "12-15 周二 10:15 重置",
        "elapsed reset did not retain its original time")
 expect(QuotaOverview.resetPresentation(resetNow.addingTimeInterval(30), now: resetNow,

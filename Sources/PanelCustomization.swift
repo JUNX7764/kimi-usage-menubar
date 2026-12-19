@@ -39,17 +39,21 @@ struct KimiPanelLayout: Equatable {
         let collapsed: [String]?
         // 旧布局没有此字段，继续尊重其周期展开状态。
         let useMoonHistoryDefault: Bool?
+        // 月相下手动排成经典默认序，需与从未排序的旧布局区分。
+        let explicitMoonOrder: Bool?
     }
 
     static let defaultsKey = "panelCardLayout.v1"
     static let collapsible: Set<KimiPanelCardID> = [.usage, .brief, .history, .tools, .cache]
     static let defaultCollapsed: Set<KimiPanelCardID> = [.tools, .cache]
+    static let moonOrder: [KimiPanelCardID] = [.quota, .brief, .usage, .history, .tools, .cache]
     static let `default` = KimiPanelLayout(order: KimiPanelCardID.allCases, hidden: [])
 
     private(set) var order: [KimiPanelCardID]
     private(set) var hidden: Set<KimiPanelCardID>
     private(set) var collapsed: Set<KimiPanelCardID>
     private(set) var useMoonHistoryDefault = true
+    private(set) var explicitMoonOrder = false
 
     init(order: [KimiPanelCardID], hidden: Set<KimiPanelCardID> = [],
          collapsed: Set<KimiPanelCardID> = KimiPanelLayout.defaultCollapsed) {
@@ -59,9 +63,21 @@ struct KimiPanelLayout: Equatable {
         useMoonHistoryDefault = !collapsed.contains(.history)
     }
 
-    var visibleOrder: [KimiPanelCardID] { order.filter { !hidden.contains($0) } }
+    /// 仅投影尚未自定义的顺序。切换样式、收起或隐藏时，不把月相默认序写入共享布局。
+    func order(moon: Bool) -> [KimiPanelCardID] {
+        moon && !explicitMoonOrder && order == KimiPanelCardID.allCases ? Self.moonOrder : order
+    }
+
+    var visibleOrder: [KimiPanelCardID] { visibleOrder(moon: false) }
+    func visibleOrder(moon: Bool) -> [KimiPanelCardID] {
+        order(moon: moon).filter { !hidden.contains($0) }
+    }
+
     var isDefaultArrangement: Bool {
         order == KimiPanelCardID.allCases && hidden.isEmpty
+    }
+    func isDefaultArrangement(moon: Bool) -> Bool {
+        isDefaultArrangement && !(moon && explicitMoonOrder)
     }
 
     func isVisible(_ id: KimiPanelCardID) -> Bool { !hidden.contains(id) }
@@ -80,30 +96,34 @@ struct KimiPanelLayout: Equatable {
     /// 「恢复默认」只恢复顺序与显隐，不清空用户折叠选择。
     mutating func restoreDefaultArrangement() {
         order = KimiPanelCardID.allCases
+        explicitMoonOrder = false
         hidden = []
     }
 
-    mutating func move(_ id: KimiPanelCardID, direction: KimiPanelMoveDirection) {
-        guard let index = order.firstIndex(of: id) else { return }
-        move(id, to: index + direction.offset)
+    mutating func move(_ id: KimiPanelCardID, direction: KimiPanelMoveDirection, moon: Bool = false) {
+        guard let index = order(moon: moon).firstIndex(of: id) else { return }
+        move(id, to: index + direction.offset, moon: moon)
     }
 
-    mutating func move(_ id: KimiPanelCardID, to destination: Int) {
-        guard let source = order.firstIndex(of: id), !order.isEmpty else { return }
-        let target = max(0, min(destination, order.count - 1))
+    mutating func move(_ id: KimiPanelCardID, to destination: Int, moon: Bool = false) {
+        var updated = order(moon: moon)
+        guard let source = updated.firstIndex(of: id) else { return }
+        let target = max(0, min(destination, updated.count - 1))
         guard source != target else { return }
-        let item = order.remove(at: source)
-        order.insert(item, at: target)
+        updated.remove(at: source)
+        updated.insert(id, at: target)
+        explicitMoonOrder = moon && updated == KimiPanelCardID.allCases
+        order = moon && updated == Self.moonOrder ? KimiPanelCardID.allCases : updated
     }
 
     /// 插入位置按拖动前的行计算，最后一行之后的位置等于行数。
     @discardableResult
-    mutating func move(_ id: KimiPanelCardID, toInsertionIndex insertion: Int) -> Bool {
-        guard (0...order.count).contains(insertion), let index = order.firstIndex(of: id) else { return false }
+    mutating func move(_ id: KimiPanelCardID, toInsertionIndex insertion: Int, moon: Bool = false) -> Bool {
+        guard (0...order.count).contains(insertion),
+              let index = order(moon: moon).firstIndex(of: id) else { return false }
         let destination = insertion > index ? insertion - 1 : insertion
         guard destination != index else { return false }
-        order.remove(at: index)
-        order.insert(id, at: destination)
+        move(id, to: destination, moon: moon)
         return true
     }
 
@@ -137,6 +157,7 @@ struct KimiPanelLayout: Equatable {
                                 hidden: Set(stored.hidden.compactMap(KimiPanelCardID.init)),
                                 collapsed: collapsed)
         layout.useMoonHistoryDefault = stored.useMoonHistoryDefault == true && !collapsed.contains(.history)
+        layout.explicitMoonOrder = stored.explicitMoonOrder == true && layout.order == KimiPanelCardID.allCases
         return layout
     }
 
@@ -144,7 +165,8 @@ struct KimiPanelLayout: Equatable {
         let stored = Stored(order: order.map(\.rawValue),
                             hidden: KimiPanelCardID.allCases.filter { hidden.contains($0) }.map(\.rawValue),
                             collapsed: KimiPanelCardID.allCases.filter { collapsed.contains($0) }.map(\.rawValue),
-                            useMoonHistoryDefault: useMoonHistoryDefault ? true : nil)
+                            useMoonHistoryDefault: useMoonHistoryDefault ? true : nil,
+                            explicitMoonOrder: explicitMoonOrder ? true : nil)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(stored)
@@ -425,7 +447,7 @@ final class KimiCardSettingsView: NSView {
             rowsStack.removeArrangedSubview(row)
             row.removeFromSuperview()
         }
-        rows = layout.order.map { id in
+        rows = layout.order(moon: moon).map { id in
             let row = KimiCardSettingsRowView(cardID: id, visible: layout.isVisible(id), editor: self)
             row.onToggle = { [weak self] visible in
                 guard let self else { return }
@@ -436,7 +458,7 @@ final class KimiCardSettingsView: NSView {
             }
             row.onMove = { [weak self] direction in
                 guard let self else { return }
-                self.layout.move(id, direction: direction)
+                self.layout.move(id, direction: direction, moon: self.moon)
                 self.layoutBeforeReset = nil
                 self.rebuildRows()
                 if let moved = self.row(id) {
@@ -465,7 +487,7 @@ final class KimiCardSettingsView: NSView {
         }
         restoreButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
         restoreButton.setAccessibilityLabel(restoreButton.title)
-        restoreButton.isEnabled = layoutBeforeReset != nil || !layout.isDefaultArrangement
+        restoreButton.isEnabled = layoutBeforeReset != nil || !layout.isDefaultArrangement(moon: moon)
         restoreButton.nextKeyView = doneButton
         doneButton.nextKeyView = rows.first?.checkbox
     }
@@ -475,7 +497,7 @@ final class KimiCardSettingsView: NSView {
             layout = previous
             layoutBeforeReset = nil
         } else {
-            guard !layout.isDefaultArrangement else { return }
+            guard !layout.isDefaultArrangement(moon: moon) else { return }
             layoutBeforeReset = layout
             layout.restoreDefaultArrangement()
         }
@@ -501,12 +523,12 @@ final class KimiCardSettingsView: NSView {
             row(drag.id)?.isDragging = true
         }
         let insertion = insertionIndex(at: point)
-        let source = layout.order.firstIndex(of: drag.id)
+        let source = rows.firstIndex { $0.cardID == drag.id }
         let target: KimiCardSettingsRowView?
         let edge: KimiCardSettingsRowView.DropEdge
         if let insertion, let source, insertion != source, insertion != source + 1 {
-            let last = insertion == layout.order.count
-            target = last ? rows.last : row(layout.order[insertion])
+            let last = insertion == rows.count
+            target = last ? rows.last : rows[insertion]
             edge = last ? .bottom : .top
         } else {
             target = nil
@@ -520,7 +542,7 @@ final class KimiCardSettingsView: NSView {
         guard let drag else { return }
         let insertion = drag.active ? insertionIndex(at: point) : nil
         _ = cancelDragIfNeeded()
-        guard drag.active, let insertion, layout.move(drag.id, toInsertionIndex: insertion) else { return }
+        guard drag.active, let insertion, layout.move(drag.id, toInsertionIndex: insertion, moon: moon) else { return }
         layoutBeforeReset = nil
         rebuildRows()
         if let checkbox = row(drag.id)?.checkbox, checkbox.window?.makeFirstResponder(checkbox) == true {
@@ -545,12 +567,14 @@ final class KimiCardSettingsView: NSView {
         guard rowsStack.visibleRect.contains(location) else { return nil }
         return rowsStack.arrangedSubviews.firstIndex { row in
             rowsStack.isFlipped ? location.y < row.frame.midY : location.y > row.frame.midY
-        } ?? layout.order.count
+        } ?? rows.count
     }
 
     /// 真实窗口拖动守门：阈值、插入线、Esc、拖出取消和恢复默认撤销。
     func verifyDragForPreview() -> Bool {
-        guard layout == .default, let window, let first = row(.quota), let brief = row(.brief) else { return false }
+        let defaults = moon ? KimiPanelLayout.moonOrder : KimiPanelCardID.allCases
+        guard layout == .default, rows.map(\.cardID) == defaults,
+              let window, let first = row(.quota), let third = row(defaults[2]) else { return false }
         let originalOnChange = onLayoutChange
         var commits = 0
         onLayoutChange = { value in commits += 1; originalOnChange?(value) }
@@ -576,18 +600,20 @@ final class KimiCardSettingsView: NSView {
         let belowThreshold = NSPoint(x: start.x + 2, y: start.y)
         guard send(.leftMouseDown, at: start), send(.leftMouseDragged, at: belowThreshold),
               drag?.active != true, send(.leftMouseUp, at: belowThreshold), commits == 0 else { return false }
-        let end = position(brief, fromTop: 0.75)
+        let end = position(third, fromTop: 0.75)
+        let afterDrop: [KimiPanelCardID] = [defaults[1], defaults[2], .quota, .history, .tools, .cache]
         guard send(.leftMouseDown, at: start), send(.leftMouseDragged, at: end),
               drag?.active == true, layout == .default, first.isDragging,
               send(.leftMouseUp, at: end),
-              layout.order == [.usage, .brief, .quota, .history, .tools, .cache], commits == 1,
-              let moved = row(.quota), let usage = row(.usage) else { return false }
+              layout.order == afterDrop, rows.map(\.cardID) == afterDrop, commits == 1,
+              let moved = row(.quota), let newFirst = row(defaults[1]) else { return false }
 
         window.contentView?.layoutSubtreeIfNeeded()
         let handle = position(moved.handle)
-        let top = position(usage, fromTop: 0.25)
+        let top = position(newFirst, fromTop: 0.25)
         guard send(.leftMouseDown, at: handle), send(.leftMouseDragged, at: top),
-              usage.dropEdge == .top, send(.leftMouseUp, at: top),
+              newFirst.dropEdge == .top, send(.leftMouseUp, at: top),
+              rows.map(\.cardID) == defaults,
               layout == .default, commits == 2, let restored = row(.quota) else { return false }
 
         window.contentView?.layoutSubtreeIfNeeded()
@@ -611,19 +637,36 @@ final class KimiCardSettingsView: NSView {
               rows.allSatisfy({ $0.dropEdge == nil }), send(.leftMouseUp, at: outside),
               layout == .default, commits == 2 else { return false }
 
+        // 月相中将本机用量移到每日趋势之前。原始顺序与经典默认序相同，仍需支持恢复与撤销。
+        if moon {
+            guard let usage = row(.usage) else { return false }
+            usage.upButton.performClick(nil)
+            let explicit = layout
+            guard explicit.explicitMoonOrder, rows.map(\.cardID) == KimiPanelCardID.allCases,
+                  restoreButton.isEnabled, commits == 3 else { return false }
+            restoreDefault()
+            guard layout == .default, rows.map(\.cardID) == defaults else { return false }
+            restoreDefault()
+            guard layout == explicit, rows.map(\.cardID) == KimiPanelCardID.allCases else { return false }
+            guard let movedUsage = row(.usage) else { return false }
+            movedUsage.downButton.performClick(nil)
+            guard layout == .default, rows.map(\.cardID) == defaults else { return false }
+        }
+
         // 恢复默认 → 同一会话内撤销；折叠集合在两种操作中均不改变。
         layout.setVisible(false, for: .tools)
         rebuildRows()
         onLayoutChange?(layout)
         let collapsed = layout.collapsed
         restoreDefault()
-        guard layout.isDefaultArrangement, layoutBeforeReset != nil, layout.collapsed == collapsed else { return false }
+        guard layout.isDefaultArrangement(moon: moon), rows.map(\.cardID) == defaults,
+              layoutBeforeReset != nil, layout.collapsed == collapsed else { return false }
         restoreDefault()
         guard !layout.isVisible(.tools), layout.collapsed == collapsed else { return false }
         layout.setVisible(true, for: .tools)
         layoutBeforeReset = nil
         rebuildRows()
         onLayoutChange?(layout)
-        return layout == .default
+        return layout == .default && rows.map(\.cardID) == defaults
     }
 }

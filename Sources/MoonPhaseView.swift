@@ -22,16 +22,15 @@ final class MoonPhaseView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext, !bounds.isEmpty else { return }
         ctx.saveGState()
         defer { ctx.restoreGState() }
-        ctx.translateBy(x: bounds.midX, y: bounds.midY)
-        let scale = min(bounds.width / 156, bounds.height / 118, 1)
+        ctx.clip(to: bounds)
+        // 以月心为原点，向左给读数留白，向下给主刻度留出空间。
+        ctx.translateBy(x: bounds.width * 0.53, y: bounds.height - 56)
+        let scale = min(bounds.width / 170, bounds.height / 130, 1)
         ctx.scaleBy(x: scale, y: scale)
-        if !increasedContrast { Self.drawSky(ctx) }
+        if !increasedContrast { Self.drawSky(ctx, showGlow: remainingRatio != nil) }
         guard let ratio = remainingRatio, let image = Self.moon(for: ratio) else { return }
-        ctx.rotate(by: -17 * .pi / 180)
-        let disc = CGRect(x: -45, y: -45, width: 90, height: 90)
-        if !increasedContrast {
-            ctx.setShadow(offset: .zero, blur: 22, color: Self.silver(0.25))
-        }
+        ctx.rotate(by: -16 * .pi / 180)
+        let disc = CGRect(x: -49, y: -49, width: 98, height: 98)
         ctx.interpolationQuality = .high
         ctx.draw(image, in: disc)
         if increasedContrast {
@@ -45,45 +44,74 @@ final class MoonPhaseView: NSView {
         CGColor(red: 0.77, green: 0.88, blue: 1, alpha: alpha)
     }
 
-    private static func drawSky(_ ctx: CGContext) {
-        // 轨道向四周渐隐，与相邻的时间、刻度和页头留出间隙。
-        for (rx, ry, opacity) in [(103.0, 49.0, 0.30), (128.0, 59.0, 0.16)] {
-            let colors = [silver(opacity), silver(0)]
-            guard let fade = CGGradient(colorsSpace: nil, colors: colors as CFArray,
-                                        locations: [0.75, 1]) else { continue }
-            ctx.saveGState()
-            ctx.rotate(by: 33 * .pi / 180)
-            ctx.addEllipse(in: CGRect(x: -rx, y: -ry, width: 2 * rx, height: 2 * ry))
-            ctx.setLineWidth(0.65)
-            ctx.replacePathWithStrokedPath()
-            ctx.clip()
-            ctx.rotate(by: -33 * .pi / 180)
-            ctx.scaleBy(x: 78, y: 59)
-            ctx.drawRadialGradient(fade, startCenter: .zero, startRadius: 0,
-                                   endCenter: .zero, endRadius: 1, options: [.drawsBeforeStartLocation])
-            ctx.restoreGState()
-        }
-        let stars = [(-72.0, 6.0, 0.65), (-47, 51, 0.55), (-43, -33, 0.75), (-14, -52, 0.55),
-                     (62, -30, 1.0), (72, 5, 0.7), (53, 42, 0.75), (69, -48, 0.6), (49, -25, 1.5)]
-        for (x, y, r) in stars {
-            ctx.setFillColor(silver(min(1, r)))
-            ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+    private static func drawSky(_ ctx: CGContext, showGlow: Bool) {
+        // 顶端不越过固定页眉，左下的金色伴星与匀速标记呼应。
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        // 月晕与轨道共用边缘渐隐，避免在固定页眉下方裁出一条亮边。
+        if showGlow, let glow = CGGradient(colorsSpace: nil,
+            colors: [silver(0.15), silver(0.055), silver(0)] as CFArray, locations: [0, 0.38, 1]) {
+            ctx.drawRadialGradient(glow, startCenter: .zero, startRadius: 48,
+                                   endCenter: .zero, endRadius: 75, options: [.drawsBeforeStartLocation])
         }
         ctx.saveGState()
-        ctx.translateBy(x: -59, y: 28)
-        ctx.setFillColor(silver(0.96))
-        for i in 0..<8 {
-            let a = CGFloat(i) * .pi / 4
-            let r: CGFloat = i.isMultiple(of: 2) ? 4 : 1.25
-            let p = CGPoint(x: cos(a) * r, y: sin(a) * r)
-            if i == 0 { ctx.move(to: p) } else { ctx.addLine(to: p) }
+        ctx.rotate(by: 31 * .pi / 180)
+        for (rx, ry, opacity) in [(101.0, 47.0, 0.26), (119.0, 57.0, 0.18)] {
+            ctx.setStrokeColor(silver(opacity))
+            ctx.setLineWidth(0.7)
+            ctx.strokeEllipse(in: CGRect(x: -rx, y: -ry, width: 2 * rx, height: 2 * ry))
         }
-        ctx.fillPath()
+        ctx.setFillColor(MoonPalette.gold.cgColor)
+        ctx.fillEllipse(in: CGRect(x: -55.7, y: -42.1, width: 4.4, height: 4.4))
+        ctx.setStrokeColor(MoonPalette.gold.withAlphaComponent(0.38).cgColor)
+        ctx.strokeEllipse(in: CGRect(x: -58.2, y: -44.6, width: 9.4, height: 9.4))
+        ctx.setFillColor(silver(0.94))
+        ctx.fillEllipse(in: CGRect(x: 86, y: 22, width: 3, height: 3))
+        ctx.fillEllipse(in: CGRect(x: 40.8, y: -54.6, width: 2.4, height: 2.4))
+        // 上半弧的短刻线。
+        ctx.setStrokeColor(silver(0.52))
+        ctx.setLineWidth(1.2)
+        ctx.setLineDash(phase: 0, lengths: [0.8, 5.2])
+        ctx.move(to: CGPoint(x: -108, y: 32))
+        ctx.addCurve(to: CGPoint(x: 47, y: 58), control1: CGPoint(x: -78, y: 63),
+                     control2: CGPoint(x: -14, y: 68))
+        ctx.strokePath()
         ctx.restoreGState()
+        ctx.setFillColor(silver(0.8))
+        let stars: [(CGFloat, CGFloat, CGFloat)] = [
+            (-63, -11, 0.8), (-69, 22, 0.7), (-85, -27, 0.7), (69, 32, 0.87),
+            (74, 2, 0.58), (44, 52, 0.72), (53, 18, 1.1), (40, -41, 0.9),
+            (54, -48, 0.62), (-82, 42, 0.55), (-31, -63, 0.75), (64, -37, 0.85)
+        ]
+        for (x, y, r) in stars {
+            ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+        }
+        for (x, y, size) in [(-57.0, 46.0, 4.5), (61.0, -21.0, 3.0)] {
+            for i in 0..<8 {
+                let a = CGFloat(i) * .pi / 4
+                let r = i.isMultiple(of: 2) ? size : size * 0.29
+                let p = CGPoint(x: x + cos(a) * r, y: y + sin(a) * r)
+                if i == 0 { ctx.move(to: p) } else { ctx.addLine(to: p) }
+            }
+            ctx.fillPath()
+        }
+        // 轨迹靠近页眉和主标尺时渐隐；只遮罩轨道，不改变月面与背景。
+        if let mask = CGGradient(colorsSpace: nil, colors: [silver(0), silver(1), silver(1), silver(0)] as CFArray,
+                                 locations: [0, 0.09, 0.84, 1]) {
+            ctx.setBlendMode(.destinationIn)
+            ctx.drawLinearGradient(mask, start: CGPoint(x: 0, y: -71), end: CGPoint(x: 0, y: 56),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            // 窄面板显示 100% 或 <20% 时，左侧弧线不能穿过数字。
+            if let leftEdge = CGGradient(colorsSpace: nil, colors: [silver(0), silver(1)] as CFArray,
+                                         locations: [0, 1]) {
+                ctx.drawLinearGradient(leftEdge, start: CGPoint(x: -83, y: 0), end: CGPoint(x: -59, y: 0),
+                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            }
+        }
+        ctx.endTransparencyLayer()
     }
 
     // 固定月面只生成一次。每次换额度只重算光照，仅保留最近一张位图。
-    private static let resolution = 224
+    private static let resolution = 256
     private static let terrain = lunarSurface()
     private static var cached: (ratio: Double, image: CGImage)?
 
@@ -98,9 +126,9 @@ final class MoonPhaseView: NSView {
             let light = pow(max(0, spot.x * right + spot.z * front), 0.31) * spot.shade
             let base = spot.rock * 19
             let i = index * 4
-            pixels[i] = UInt8(min(255, 19 + base + spot.rim * 132 + light * 228) * spot.alpha)
-            pixels[i + 1] = UInt8(min(255, 35 + base + spot.rim * 148 + light * 221) * spot.alpha)
-            pixels[i + 2] = UInt8(min(255, 65 + spot.rock * 25 + spot.rim * 173 + light * 196) * spot.alpha)
+            pixels[i] = UInt8(min(255, 25 + base + spot.rim * 132 + light * 242) * spot.alpha)
+            pixels[i + 1] = UInt8(min(255, 38 + base + spot.rim * 148 + light * 237) * spot.alpha)
+            pixels[i + 2] = UInt8(min(255, 62 + spot.rock * 25 + spot.rim * 173 + light * 217) * spot.alpha)
             pixels[i + 3] = UInt8(255 * spot.alpha)
         }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),

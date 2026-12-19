@@ -5,11 +5,12 @@ import AppKit
 final class MoonDetailSection: NSView {
     let rule = PanelUI.separator()
 
-    init(containing content: NSView, expanded: Bool) {
+    init(containing content: NSView, expanded: Bool, followsQuota: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         addSubview(rule)
+        rule.isHidden = followsQuota
         addSubview(content)
         NSLayoutConstraint.activate([
             rule.topAnchor.constraint(equalTo: topAnchor),
@@ -17,7 +18,7 @@ final class MoonDetailSection: NSView {
             rule.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
             content.leadingAnchor.constraint(equalTo: rule.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: rule.trailingAnchor),
-            content.topAnchor.constraint(equalTo: rule.bottomAnchor),
+            content.topAnchor.constraint(equalTo: followsQuota ? topAnchor : rule.bottomAnchor),
             content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: expanded ? -12 : 0)
         ])
     }

@@ -87,7 +87,7 @@ final class KimiMaterialVeil: NSView {
         if moon {
             // 月相概览没有独立卡片衬底，用一整层浅色雾面保证细刻度和每日柱图清晰。
             let opacity: CGFloat = material.increasedContrast ? 0.97 : (liquid ? 0.62 : 0.78)
-            let paper = rgb(dark ? 0x191C24 : 0xFBFCFE, alpha: opacity).cgColor
+            let paper = rgb(dark ? 0x121D2D : 0xF8FAFC, alpha: opacity).cgColor
             tint.colors = [paper, paper, paper, paper, paper, paper]
         } else {
             tint.colors = [edge, edge, middle, middle, edge, edge]

@@ -22,6 +22,15 @@ extension UsagePanelController {
         func chart() -> DailyBarChartCanvas? {
             arrangedContentViewsForTest.flatMap(descendants).compactMap { $0 as? DailyBarChartCanvas }.first
         }
+        func topReadoutFits() -> Bool {
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let readout = arrangedContentViewsForTest.flatMap(descendants).first(where: {
+                $0.identifier?.rawValue == "kimi-moon-daily-reading"
+            }) else { return false }
+            let visible = descendants(readout).compactMap { $0 as? NSTextField }
+                .filter { !$0.isHiddenOrHasHiddenAncestor }
+            return visible.count >= 3 && visible.allSatisfy { $0.frame.width + 1 >= $0.intrinsicContentSize.width }
+        }
         func checkTextHelp() -> Bool {
             guard let root = window.contentView else { return false }
             let fields = descendants(root).compactMap { $0 as? NSTextField }
@@ -36,6 +45,16 @@ extension UsagePanelController {
         }
         func footer(_ role: String) -> NSButton? {
             descendants(footerContainerForTest).first { $0.identifier?.rawValue == "PanelRole.footer." + role } as? NSButton
+        }
+        func moonVersion() -> NSButton? {
+            guard let root = window.contentView, let gear = headerSettingsButtonForTest,
+                  let button = descendants(root).first(where: { $0.identifier?.rawValue == "PanelRole.header.version" }) as? NSButton,
+                  !button.isHiddenOrHasHiddenAncestor, button.window === window,
+                  button.attributedTitle.string == BuildInfo.version.split(separator: "-").first.map(String.init),
+                  button.bounds.width >= button.attributedTitle.size().width,
+                  button.convert(button.bounds, to: nil).maxX <= gear.convert(gear.bounds, to: nil).minX,
+                  button.toolTip == nil, footer("version") == nil else { return nil }
+            return button
         }
         func key(_ code: UInt16, _ text: String) -> Bool {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
@@ -54,6 +73,13 @@ extension UsagePanelController {
         }
 
         window.contentView?.layoutSubtreeIfNeeded()
+        guard let version = moonVersion() else { return fail("moon header version") }
+        let oldCheck = onCheckUpdate
+        var checks = 0
+        onCheckUpdate = { checks += 1 }
+        version.performClick(nil)
+        onCheckUpdate = oldCheck
+        guard checks == 1, isOpen else { return fail("version update action") }
         guard arrangedContentViewsForTest.count == 2,
               let card = arrangedContentViewsForTest.first as? MoonQuotaSection,
               let hero = card.readings.first(where: { $0.quota.windowDuration == QuotaPace.fiveHourDuration }),
@@ -95,16 +121,16 @@ extension UsagePanelController {
         week.performClick(nil)
         guard crossing(week, enter: false), crossing(month, enter: true), month.meter.comparing,
               !week.meter.comparing, crossing(month, enter: false), week.meter.comparing,
-              card.explanation.stringValue.contains("已固定"), usesInlineHelp(card),
+              card.isComparisonPinned, (week.accessibilityValue() as? String)?.contains("已固定") == true, usesInlineHelp(card),
               card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("pin 7d and inspect month") }
         guard window.makeFirstResponder(hero), hero.meter.comparing, crossing(month, enter: true),
               month.meter.comparing, crossing(month, enter: false), hero.meter.comparing,
               key(49, " "), hero.meter.comparing,
-              card.explanation.stringValue.contains("已固定"), key(53, "\u{1b}"),
-              !card.explanation.stringValue.contains("已固定") else { return fail("keyboard pin or Esc") }
+              card.isComparisonPinned, key(53, "\u{1b}"),
+              !card.isComparisonPinned else { return fail("keyboard pin or Esc") }
 
         guard let daily = chart(), daily.compact, daily.dayList.count == 30, daily.selectedIndex == 29,
-              daily.dayList[29].isToday, daily.bounds.width > 0 else { return fail("compact daily chart") }
+              daily.dayList[29].isToday, daily.bounds.width > 0, topReadoutFits() else { return fail("compact daily chart or truncated readout") }
         func pointAtDay(_ index: Int, click: Bool = false, in daily: DailyBarChartCanvas) -> Bool {
             let point = NSPoint(x: (CGFloat(index) + 0.5) * daily.bounds.width / 30, y: daily.bounds.midY)
             guard let event = NSEvent.mouseEvent(with: click ? .leftMouseDown : .mouseMoved,
@@ -116,15 +142,16 @@ extension UsagePanelController {
         }
         guard pointAtDay(1, in: daily), crossing(daily, enter: false), daily.selectedIndex == 29,
               pointAtDay(0, click: true, in: daily), daily.baselineLabel == daily.dayList[0].label,
-              pointAtDay(1, in: daily), daily.comparisonText?.contains("Token") == true, checkTextHelp(),
+              pointAtDay(1, in: daily), daily.comparisonText?.contains("Token") == true, checkTextHelp(), topReadoutFits(),
               crossing(daily, enter: false), daily.selectedIndex == 0,
               key(53, "\u{1b}"), daily.selectedIndex == 29, daily.baselineLabel == nil
               else { return fail("temporary daily reading and pinned return") }
 
         func matchesCards(_ layout: KimiPanelLayout) -> Bool {
             let rows = arrangedContentViewsForTest
-            guard layout == panelLayout, rows.count == layout.visibleOrder.count else { return false }
-            return zip(layout.visibleOrder, rows).allSatisfy { id, view in
+            let order = layout.visibleOrder(moon: design == .moon)
+            guard layout == panelLayout, rows.count == order.count else { return false }
+            return zip(order, rows).allSatisfy { id, view in
                 guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
                 if id == .quota {
                     if design == .classic { return view is QuotaSectionView }
@@ -140,6 +167,9 @@ extension UsagePanelController {
                           header.disclosure.identifier?.rawValue == "kimi-heading-\(id.title)",
                           abs(section.rule.frame.width - section.bounds.width + 10) < 1,
                           abs(section.rule.frame.minX - 5) < 1 else { return false }
+                    if id == .brief && order.starts(with: [.quota, .brief]) {
+                        return section.rule.isHidden && chart()?.hasTopReadout == true
+                    }
                 } else if !(view is PanelCardView) { return false }
                 return children.contains { ($0 as? NSTextField)?.stringValue == title }
             }
@@ -155,17 +185,35 @@ extension UsagePanelController {
         }
         guard let more = footer("details"), more.title == "查看明细",
               pointAtDay(0, click: true, in: daily) else { return fail("details action") }
+        func topFrame(_ view: NSView) -> NSRect {
+            let r = view.convert(view.bounds, to: nil)
+            return NSRect(x: r.minX, y: window.frame.height - r.maxY, width: r.width, height: r.height)
+        }
+        let originalChart = topFrame(daily)
+        let originalHero = topFrame(hero)
         more.performClick(nil)
-        guard matchesCards(.default), let detail = chart(), !detail.compact, detail.moonDetails,
-              let back = footer("details"), back.title == "返回概览" else { return fail("detail sections") }
-        guard detail.selectedIndex == 0, detail.baselineLabel == daily.dayList[0].label,
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard matchesCards(.default), let detail = chart(), !detail.compact, detail.moonDetails, moonVersion() != nil,
+              let back = footer("details"), back.title == "收起明细" else { return fail("detail sections") }
+        let current = topFrame(detail)
+        guard let nextCard = arrangedContentViewsForTest.first as? MoonQuotaSection,
+              let nextHero = nextCard.readings.first(where: { $0.moon != nil }),
+              abs(topFrame(nextHero).minY - originalHero.minY) < 1,
+              abs(originalChart.minX - current.minX) < 1, abs(originalChart.minY - current.minY) < 1,
+              abs(originalChart.width - current.width) < 1, abs(originalChart.height - current.height) < 1 else {
+            return fail("daily chart moved: \(originalChart) -> \(current)")
+        }
+        guard detail.selectedIndex == 0, detail.baselineLabel == daily.dayList[0].label, topReadoutFits(),
               pointAtDay(1, in: detail), detail.comparisonText?.contains("Token") == true, checkTextHelp(),
               crossing(detail, enter: false), detail.selectedIndex == 0, key(53, "\u{1b}"),
-              detail.selectedIndex == 29, detail.baselineLabel == nil else { return fail("detail pin or Esc") }
+              detail.selectedIndex == 29, detail.baselineLabel == nil, topReadoutFits() else { return fail("detail pin, Esc or truncated readout") }
         back.performClick(nil)
         guard arrangedContentViewsForTest.count == 2, chart()?.compact == true, preferencesIntact(),
               choose(.classic), matchesCards(.default), chart()?.compact == false, checkTextHelp(),
-              footer("details") == nil, footer("version") != nil else { return fail("back and classic") }
+              footer("details") == nil, footer("version") != nil,
+              let root = window.contentView, !descendants(root).contains(where: {
+                  $0.identifier?.rawValue == "PanelRole.header.version"
+              }) else { return fail("back and classic") }
 
         // 非默认布局能识别误用 restoreDefault 的回归。该覆盖仅存在于预览进程。
         var custom = KimiPanelLayout.default

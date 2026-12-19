@@ -17,28 +17,35 @@ final class KimiSectionHeading: NSStackView {
 
     static func make(title: String, icon: String, expanded: Bool, target: AnyObject,
                      action: Selector, accessory: NSView? = nil, summary: String? = nil,
-                     moonDetails: Bool = false, preview: MoonSectionPreview? = nil) -> NSStackView {
+                     moonDetails: Bool = false, preview: MoonSectionPreview? = nil,
+                     leadingContent: NSView? = nil) -> NSStackView {
         let row = KimiSectionHeading()
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 6
+        row.spacing = leadingContent == nil ? 6 : 3
         row.wantsLayer = true
         row.layer?.cornerRadius = 6
-        row.heightAnchor.constraint(equalToConstant: moonDetails ? (expanded ? 34 : 41) : 24).isActive = true
-        if !moonDetails {
-            let symbol = PanelUI.symbol(icon, size: 14, color: KimiPanelMaterial.secondary)
-            symbol.widthAnchor.constraint(equalToConstant: 18).isActive = true
-            symbol.setAccessibilityElement(false)
-            row.addArrangedSubview(symbol)
+        if let leadingContent {
+            // 月海首行和概览共用同一个读数布局，整行仍由 disclosure 控制开合。
+            row.addArrangedSubview(leadingContent)
+            row.heightAnchor.constraint(equalTo: leadingContent.heightAnchor).isActive = true
+        } else {
+            row.heightAnchor.constraint(equalToConstant: moonDetails ? (expanded ? 34 : 41) : 24).isActive = true
+            if !moonDetails {
+                let symbol = PanelUI.symbol(icon, size: 14, color: KimiPanelMaterial.secondary)
+                symbol.widthAnchor.constraint(equalToConstant: 18).isActive = true
+                symbol.setAccessibilityElement(false)
+                row.addArrangedSubview(symbol)
+            }
+            let visibleTitle = moonDetails && title == KimiPanelCardID.brief.title ? "每日趋势" : title
+            let name = PanelUI.label(visibleTitle, size: moonDetails ? 13 : 12, weight: .semibold,
+                color: moonDetails && expanded ? MoonDetailSection.ink : .labelColor, wrapping: false)
+            name.setContentCompressionResistancePriority(.required, for: .horizontal)
+            name.setAccessibilityElement(false)
+            row.addArrangedSubview(name)
+            row.addArrangedSubview(PanelUI.spacer())
         }
-        let visibleTitle = moonDetails && title == KimiPanelCardID.brief.title ? "每日趋势" : title
-        let name = PanelUI.label(visibleTitle, size: moonDetails ? 13 : 12, weight: .semibold,
-            color: moonDetails && expanded ? MoonDetailSection.ink : .labelColor, wrapping: false)
-        name.setContentCompressionResistancePriority(.required, for: .horizontal)
-        name.setAccessibilityElement(false)
-        row.addArrangedSubview(name)
-        row.addArrangedSubview(PanelUI.spacer())
         let button = row.disclosure
         if expanded, let accessory {
             // 只有周期控件有独立动作；日期和数值仍属于整行开合热区。

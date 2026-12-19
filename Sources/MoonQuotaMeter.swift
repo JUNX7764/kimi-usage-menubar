@@ -33,7 +33,7 @@ final class MoonQuotaMeter: NSView {
         tier = RemainingColorTier(remaining: model.remaining)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 18).isActive = true
+        heightAnchor.constraint(equalToConstant: hero ? 22 : 18).isActive = true
         setAccessibilityElement(false)
     }
 
@@ -50,21 +50,10 @@ final class MoonQuotaMeter: NSView {
         needsDisplay = true
     }
 
-    private func ink(onDark dark: Bool) -> NSColor {
-        if muted { return (dark ? NSColor.white : .black).withAlphaComponent(0.45) }
-        switch tier {
-        case .red, .orange:
-            if hero {
-                return tier == .red ? NSColor(srgbRed: 1, green: 0.66, blue: 0.61, alpha: 1)
-                                    : NSColor(srgbRed: 1, green: 0.81, blue: 0.58, alpha: 1)
-            }
-            return tier.color(for: effectiveAppearance)
-        case .normal, .green:
-            if increasedContrast { return dark ? .white : .black }
-            if hero { return NSColor(srgbRed: 0.84, green: 0.90, blue: 1, alpha: 1) }
-            return dark ? NSColor(srgbRed: 0.63, green: 0.75, blue: 1, alpha: 1)
-                        : NSColor(srgbRed: 0.25, green: 0.37, blue: 0.58, alpha: 1)
-        }
+    private var ink: NSColor {
+        if muted { return NSColor.white.withAlphaComponent(increasedContrast ? 0.7 : 0.48) }
+        let normal = hero ? MoonPalette.tick : MoonPalette.quietTick
+        return MoonPalette.valueColor(tier, normal: increasedContrast ? .white : normal)
     }
 
     private func ticks() -> NSBezierPath {
@@ -72,12 +61,12 @@ final class MoonQuotaMeter: NSView {
         let steps = hero ? 10 : max(1, 28 / divisions)
         let count = steps * divisions
         let scale = window?.backingScaleFactor ?? 2
-        let width = min((CGFloat(hero ? 2.5 : 2) * scale).rounded() / scale, bounds.width / CGFloat(count + 1))
+        let width = min(2, bounds.width / CGFloat(count + 1))
         let pitch = (bounds.width - width) / CGFloat(count)
         let path = NSBezierPath()
         for index in 0...count {
             let major = index.isMultiple(of: steps)
-            let height: CGFloat = (hero ? 7 : 5) + (major ? 3 : 0)
+            let height: CGFloat = hero ? (major ? 12 : 7) : (major ? 8 : 5)
             let x = (CGFloat(index) * pitch * scale).rounded() / scale
             let rect = NSRect(x: x, y: bounds.midY - height / 2, width: width, height: height)
             path.appendRoundedRect(rect, xRadius: 0.75, yRadius: 0.75)
@@ -87,15 +76,13 @@ final class MoonQuotaMeter: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !bounds.isEmpty else { return }
-        let dark = hero || effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let foreground: NSColor = dark ? .white : .black
         let scale = ticks()
-        foreground.withAlphaComponent(increasedContrast ? 0.32 : dark ? 0.22 : 0.13).setFill()
+        MoonPalette.mist.withAlphaComponent(increasedContrast ? 0.42 : 0.28).setFill()
         scale.fill()
         if fillWidth > 0 {
             NSGraphicsContext.saveGraphicsState()
             NSRect(x: 0, y: 0, width: fillWidth, height: bounds.height).clip()
-            ink(onDark: dark).setFill()
+            ink.setFill()
             scale.fill()
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -109,16 +96,10 @@ final class MoonQuotaMeter: NSView {
         marker.line(to: NSPoint(x: center + half, y: bounds.maxY))
         marker.line(to: NSPoint(x: x, y: bounds.maxY - 3.5))
         marker.close()
-        foreground.setFill()
+        MoonPalette.gold.setFill()
         marker.fill()
         guard comparing, comparison.difference != 0 else { return }
         let gap = NSRect(x: min(fillWidth, x), y: 0, width: abs(fillWidth - x), height: 1.5)
-        let ahead = comparison.difference > 0
-        let tint: NSColor = dark
-            ? (ahead ? NSColor(srgbRed: 0.55, green: 0.88, blue: 0.75, alpha: 1)
-                     : NSColor(srgbRed: 1, green: 0.76, blue: 0.53, alpha: 1))
-            : (ahead ? RemainingColorTier.green : .orange).color(for: effectiveAppearance)
-        tint.setFill()
         NSBezierPath(roundedRect: gap, xRadius: 0.75, yRadius: 0.75).fill()
     }
 }

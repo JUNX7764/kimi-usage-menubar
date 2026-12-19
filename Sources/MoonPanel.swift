@@ -107,14 +107,13 @@ final class MoonReading: NSButton {
             meter.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
             meter.bottomAnchor.constraint(equalTo: bottomAnchor, constant: hero ? -10 : -21)
         ])
-        toolTip = ([quota.allowanceHelp] + quota.notices.map(\.text)).joined(separator: "\n")
         setAccessibilityLabel(quota.title + "剩余额度")
         setAccessibilityValue([value, quota.resetDisplayText, quota.paceDetail, quota.comparison?.detail]
             .compactMap { $0 }.joined(separator: "，"))
-        setAccessibilityHelp(toolTip)
+        setAccessibilityHelp(([quota.allowanceHelp] + quota.notices.map(\.text)).joined(separator: "\n"))
     }
 
-    /// 在半宽列省略星期，临近重置时保留分钟数。完整日期始终留在提示和辅助功能中。
+    /// 在半宽列省略星期，临近重置时保留分钟数。辅助功能仍提供完整日期。
     private static func shortReset(_ q: UsagePanelModel.Quota) -> String {
         if q.resetPresentation?.phase == .approaching {
             let parts = q.resetDisplayText.components(separatedBy: " · ")
@@ -235,6 +234,7 @@ final class MoonQuotaSection: NSView {
             }
         }
         if quotas.contains(where: { $0.comparison != nil }) {
+            explanation.allowsExpansionToolTips = false
             body.addArrangedSubview(explanation)
             explanation.widthAnchor.constraint(equalTo: pair.widthAnchor).isActive = true
         }
@@ -287,7 +287,7 @@ final class MoonQuotaSection: NSView {
         }
         explanation.textColor = comparison.needsWarning(reset: row.quota.resetPresentation)
             ? RemainingColorTier.red.color() : KimiPanelMaterial.secondary
-        explanation.toolTip = row.quota.allowanceHelp
+        explanation.setAccessibilityHelp(row.quota.allowanceHelp)
         for r in readings { r.meter.comparing = selected === r }
     }
     required init?(coder: NSCoder) { nil }

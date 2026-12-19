@@ -58,6 +58,13 @@ extension UsagePanelController {
               top.minX <= left.minX, top.maxX >= right.maxX else {
             return fail("placement 5h=\(top) 7d=\(left) month=\(right)")
         }
+        func usesInlineHelp(_ section: MoonQuotaSection) -> Bool {
+            section.explanation.toolTip == nil && !section.explanation.allowsExpansionToolTips
+                && section.readings.allSatisfy { row in
+                    row.toolTip == nil && row.accessibilityHelp()?.contains(row.quota.allowanceHelp) == true
+                }
+        }
+        guard usesInlineHelp(card) else { return fail("quota tooltip or missing accessibility help") }
         for row in card.readings {
             let meter = row.meter, width = meter.bounds.width
             guard row.window === window, !row.isHiddenOrHasHiddenAncestor, width > 0,
@@ -70,13 +77,13 @@ extension UsagePanelController {
                   !row.resetLabel.stringValue.isEmpty else { return fail("\(row.quota.title) meter or text") }
         }
         let resets = card.readings.map { $0.resetLabel.stringValue }
-        guard crossing(week, enter: true), week.meter.comparing,
+        guard crossing(week, enter: true), week.meter.comparing, usesInlineHelp(card),
               card.explanation.stringValue.contains(week.quota.title),
               card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("7d hover") }
         week.performClick(nil)
         guard crossing(week, enter: false), crossing(month, enter: true), month.meter.comparing,
               !week.meter.comparing, crossing(month, enter: false), week.meter.comparing,
-              card.explanation.stringValue.contains("已固定"),
+              card.explanation.stringValue.contains("已固定"), usesInlineHelp(card),
               card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("pin 7d and inspect month") }
         guard window.makeFirstResponder(hero), hero.meter.comparing, crossing(month, enter: true),
               month.meter.comparing, crossing(month, enter: false), hero.meter.comparing,
@@ -107,7 +114,11 @@ extension UsagePanelController {
             guard layout == panelLayout, rows.count == layout.visibleOrder.count else { return false }
             return zip(layout.visibleOrder, rows).allSatisfy { id, view in
                 guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
-                if id == .quota { return design == .moon ? view is MoonQuotaSection : view is QuotaSectionView }
+                if id == .quota {
+                    if design == .classic { return view is QuotaSectionView }
+                    guard let section = view as? MoonQuotaSection else { return false }
+                    return usesInlineHelp(section)
+                }
                 let title = design == .moon && id == .brief ? "每日趋势" : id.title
                 let children = descendants(view)
                 if design == .moon {

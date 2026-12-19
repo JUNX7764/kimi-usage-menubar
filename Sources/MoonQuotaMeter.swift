@@ -1,6 +1,6 @@
 import AppKit
 
-/// 月相面板的额度标尺。长刻度分隔窗口，倒三角标出匀速参考。
+/// 月相面板的连续额度条。圆点等分周期，金色竖线标出匀速参考。
 /// 由整块读数接管鼠标和键盘，标尺不增加 Tab 停靠点。
 final class MoonQuotaMeter: NSView {
     private let hero: Bool
@@ -17,9 +17,31 @@ final class MoonQuotaMeter: NSView {
         didSet { if comparing != oldValue { needsDisplay = true } }
     }
 
-    /// 始终使用原始比例，不将小于 1% 的余额舍入成空条或一整格。
+    /// 绘制高度独立于读数区域的交互范围。填充和差值都按原始比例计算。
+    var trackRect: NSRect {
+        let height: CGFloat = hero ? 4 : 3
+        return NSRect(x: 0, y: bounds.midY - height / 2, width: bounds.width, height: height)
+    }
     var fillWidth: CGFloat { bounds.width * (remaining ?? 0) }
     var markerX: CGFloat? { comparison.map { bounds.width * CGFloat($0.referenceRatio) } }
+
+    var markerRect: NSRect? {
+        guard let x = markerX, bounds.width > 0 else { return nil }
+        let width = min(1.5, bounds.width)
+        let height: CGFloat = hero ? 11 : 9
+        // 端点处把线身收进轨道，0% 和 100% 都能看见完整竖线。
+        return NSRect(x: min(max(0, x - width / 2), bounds.width - width),
+                      y: bounds.midY - height / 2, width: width, height: height)
+    }
+
+    var dotCenters: [CGFloat] {
+        let exclusion = markerRect?.insetBy(dx: -2, dy: 0)
+        return (1..<divisions).compactMap { index in
+            let x = bounds.width * CGFloat(index) / CGFloat(divisions)
+            if let exclusion, x >= exclusion.minX && x <= exclusion.maxX { return nil }
+            return x
+        }
+    }
 
     init(model: UsagePanelModel.Quota, hero: Bool) {
         self.hero = hero
@@ -56,49 +78,42 @@ final class MoonQuotaMeter: NSView {
         return MoonPalette.valueColor(tier, normal: increasedContrast ? .white : normal)
     }
 
-    private func ticks() -> NSBezierPath {
-        // 主表盘每小时十小格。半宽标尺按窗口等分，保持每格约 4–5pt。
-        let steps = hero ? 10 : max(1, 28 / divisions)
-        let count = steps * divisions
-        let scale = window?.backingScaleFactor ?? 2
-        let width = min(2, bounds.width / CGFloat(count + 1))
-        let pitch = (bounds.width - width) / CGFloat(count)
-        let path = NSBezierPath()
-        for index in 0...count {
-            let major = index.isMultiple(of: steps)
-            let height: CGFloat = hero ? (major ? 12 : 7) : (major ? 8 : 5)
-            let x = (CGFloat(index) * pitch * scale).rounded() / scale
-            let rect = NSRect(x: x, y: bounds.midY - height / 2, width: width, height: height)
-            path.appendRoundedRect(rect, xRadius: 0.75, yRadius: 0.75)
-        }
-        return path
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         guard !bounds.isEmpty else { return }
-        let scale = ticks()
-        MoonPalette.mist.withAlphaComponent(increasedContrast ? 0.42 : 0.28).setFill()
-        scale.fill()
+        let track = trackRect
+        let radius = track.height / 2
+        NSColor.white.withAlphaComponent(increasedContrast ? 0.36 : 0.18).setFill()
+        NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
+
+        let dots = NSBezierPath()
+        let size: CGFloat = hero ? 2 : 1.5
+        for x in dotCenters {
+            dots.appendOval(in: NSRect(x: x - size / 2, y: track.midY - size / 2, width: size, height: size))
+        }
+        NSColor.white.withAlphaComponent(increasedContrast ? 0.8 : 0.45).setFill()
+        dots.fill()
+
         if fillWidth > 0 {
-            NSGraphicsContext.saveGraphicsState()
-            NSRect(x: 0, y: 0, width: fillWidth, height: bounds.height).clip()
+            // 低于 1% 时仍按真实宽度画。跨过填充边界的圆点分两色显示。
+            let rect = NSRect(x: 0, y: track.minY, width: fillWidth, height: track.height)
+            let fill = NSBezierPath(roundedRect: rect, xRadius: min(radius, fillWidth / 2), yRadius: radius)
             ink.setFill()
-            scale.fill()
+            fill.fill()
+            NSGraphicsContext.saveGraphicsState()
+            fill.addClip()
+            MoonPalette.sky.withAlphaComponent(increasedContrast ? 0.75 : 0.36).setFill()
+            dots.fill()
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        guard let x = markerX, let comparison else { return }
-        // 只平移三角形底边，尖端和差值线在 0% 与 100% 仍对准真实端点。
-        let half = min(3, bounds.width / 2)
-        let center = min(max(x, half), bounds.width - half)
-        let marker = NSBezierPath()
-        marker.move(to: NSPoint(x: center - half, y: bounds.maxY))
-        marker.line(to: NSPoint(x: center + half, y: bounds.maxY))
-        marker.line(to: NSPoint(x: x, y: bounds.maxY - 3.5))
-        marker.close()
+        guard let marker = markerRect else { return }
+        // 深色细边让金线在浅色填充、低余额警示色和空轨上都可辨。
+        let outline = marker.insetBy(dx: -0.75, dy: -0.75).intersection(bounds)
+        MoonPalette.sky.withAlphaComponent(increasedContrast ? 1 : 0.8).setFill()
+        NSBezierPath(roundedRect: outline, xRadius: 1.5, yRadius: 1.5).fill()
         MoonPalette.gold.setFill()
-        marker.fill()
-        guard comparing, comparison.difference != 0 else { return }
+        NSBezierPath(roundedRect: marker, xRadius: 0.75, yRadius: 0.75).fill()
+        guard comparing, let x = markerX, x != fillWidth else { return }
         let gap = NSRect(x: min(fillWidth, x), y: 0, width: abs(fillWidth - x), height: 1.5)
         NSBezierPath(roundedRect: gap, xRadius: 0.75, yRadius: 0.75).fill()
     }

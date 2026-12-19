@@ -107,12 +107,34 @@ extension UsagePanelController {
             let meter = row.meter, width = meter.bounds.width
             guard row.window === window, !row.isHiddenOrHasHiddenAncestor, width > 0,
                   let remaining = row.quota.remainingRatio, let pace = row.quota.pace,
-                  let marker = meter.markerX,
+                  let marker = meter.markerX, let line = meter.markerRect,
+                  meter.trackRect.width == width, meter.trackRect.height == (row === hero ? 4 : 3),
+                  meter.bounds.contains(line), line.height > meter.trackRect.height,
+                  line.midY == meter.trackRect.midY, marker >= line.minX, marker <= line.maxX,
+                  meter.dotCenters.allSatisfy({ abs($0 - line.midX) > line.width / 2 + 2 }),
                   abs(meter.fillWidth - width * CGFloat(remaining)) < 0.01,
                   abs(marker - width * CGFloat(pace.referenceRatio)) < 0.01,
                   row.valueLabel.stringValue == Fmt.quotaPct(remaining),
                   row.resetLabel.bounds.width + 1 >= row.resetLabel.intrinsicContentSize.width,
                   !row.resetLabel.stringValue.isEmpty else { return fail("\(row.quota.title) meter or text") }
+        }
+        // 固定几何夹具，避免取决于预览启动时距离重置还有多久。
+        for (row, divisions) in [(hero, 5), (week, 7), (month, 4)] {
+            func sample(_ reference: Double?) -> MoonQuotaMeter {
+                var quota = row.quota
+                quota.pace = reference.map { QuotaPace(referenceRatio: $0) }
+                quota.remainingRatio = 0.003
+                let bar = MoonQuotaMeter(model: quota, hero: row === hero)
+                bar.setFrameSize(row.meter.bounds.size)
+                return bar
+            }
+            let plain = sample(nil), width = plain.bounds.width
+            let marks = (1..<divisions).map { width * CGFloat($0) / CGFloat(divisions) }
+            guard plain.markerRect == nil, plain.dotCenters == marks,
+                  abs(plain.fillWidth - width * 0.003) < 0.001,
+                  sample(0).markerRect?.minX == 0, sample(1).markerRect?.maxX == width,
+                  sample(1 / Double(divisions)).dotCenters == Array(marks.dropFirst())
+            else { return fail("\(row.quota.title) dots, endpoints or fractional fill") }
         }
         let resets = card.readings.map { $0.resetLabel.stringValue }
         guard crossing(week, enter: true), week.meter.comparing, usesInlineHelp(card),

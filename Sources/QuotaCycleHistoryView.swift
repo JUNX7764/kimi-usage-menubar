@@ -1,9 +1,7 @@
 import AppKit
 import Foundation
 
-// 额度周期回顾卡片（Task 6：静态翻页 + 选中详情；完整鼠标/键盘/状态保持归 Task 7）。
-// PanelUI 是 KimiUsage.swift 的 private，本文件用自有的少量 AppKit 布局工厂，
-// 不扩大主文件访问权限；模块不读磁盘、网络或凭据，只吃 typed QuotaCycleSnapshot。
+// 额度周期回顾的展示与交互。只读取面板注入的快照和重置状态。
 
 // MARK: - 展示模型（纯函数，可离线断言）
 
@@ -20,7 +18,7 @@ enum QuotaCycleVisualMetrics {
     static let currentTintAlpha: CGFloat = 0.05
 }
 
-/// 一根双柱组对应的一个可展示轮次。
+/// 每个可展示轮次对应一个额度槽。
 struct QuotaCycleItem: Equatable {
     let id: UUID
     let startLabel: String     // 精简开始日期 MM/DD
@@ -32,6 +30,7 @@ struct QuotaCycleItem: Equatable {
     let lastObservedAt: Date?  // 最后观测时间（VoiceOver 与 tooltip 完整读值）
     /// VoiceOver 完整选中详情：开始精度、结束状态、已用、剩余与最后观测时间。
     let accessibilityText: String
+    let currentSummary: String?
 }
 
 enum QuotaCyclePresentation {
@@ -67,13 +66,14 @@ enum QuotaCyclePresentation {
 
     /// 全部轮次（已结束 + 当前），按时间旧→新排列；当前轮永远在最后（最新一屏最右）。
     /// 待确认候选不产生新的已确认历史柱，只体现在当前轮详情文案里。
-    static func items(from snapshot: QuotaCycleSnapshot) -> [QuotaCycleItem] {
+    static func items(from snapshot: QuotaCycleSnapshot, resetElapsed: Bool = false) -> [QuotaCycleItem] {
         var items: [QuotaCycleItem] = []
         for record in snapshot.closed {
             items.append(makeClosedItem(record))
         }
         if let current = snapshot.current {
-            items.append(makeCurrentItem(current, pending: snapshot.pendingTransition))
+            items.append(makeCurrentItem(current, pending: snapshot.pendingTransition,
+                                         resetElapsed: resetElapsed))
         }
         return items
     }
@@ -125,32 +125,35 @@ enum QuotaCyclePresentation {
             id: record.id, startLabel: start, usedPercent: used,
             usedText: percent(used),
             isCurrent: false, detailTitle: title, detailValue: value,
-            lastObservedAt: record.lastObservedAt, accessibilityText: accessibility)
+            lastObservedAt: record.lastObservedAt, accessibilityText: accessibility, currentSummary: nil)
     }
 
-    private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?) -> QuotaCycleItem {
+    private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?,
+                                        resetElapsed: Bool) -> QuotaCycleItem {
         let start = dayLabel(record.inferredStartAt ?? record.firstObservedAt)
         let used = record.lastObservedUsedPercent
         let remaining = record.remainingAtLastObservation
-        // 首轮开始时间为 reset 反推，标（约）；待确认候选只改文案，不加历史柱。
-        let pendingText = pending.map { $0.isProportionFix ? "用量下调待确认" : "窗口变化待确认" }
-        let title = "\(start)–至今（约） · \(pendingText ?? "当前轮次")"
-        let value = pending != nil
+        // 重置尚未确认时保留最后观测，不能把旧余额当作当前可用额度。
+        let pendingText = resetElapsed ? QuotaOverview.awaitingReset
+            : pending.map { $0.isProportionFix ? "用量下调待确认" : "窗口变化待确认" }
+        let end = resetElapsed ? dayLabel(record.expectedResetAt) : "至今"
+        let title = "\(start)–\(end)（约） · \(pendingText ?? "当前轮次")"
+        let value = pendingText != nil
             ? "上次确认已用 \(percent(used)) · 当时剩余 \(percent(remaining))"
             : "已用 \(percent(used)) · 当前剩余 \(percent(remaining))"
         let spokenState = pendingText ?? "当前轮次进行中"
-        let accessibility = "\(startPrecision(record))，\(spokenState)，已用 \(percent(used))"
-            + (pending != nil ? "，当时剩余 " : "，当前剩余 ") + percent(remaining)
+        let accessibility = "\(startPrecision(record))，\(spokenState)，\(value)"
             + "，最后观测时间 \(fullLabel(record.lastObservedAt))"
         return QuotaCycleItem(
             id: record.id, startLabel: start, usedPercent: used,
             usedText: percent(used),
-            isCurrent: true, detailTitle: title, detailValue: value,
-            lastObservedAt: record.lastObservedAt, accessibilityText: accessibility)
+            isCurrent: pendingText == nil, detailTitle: title, detailValue: value,
+            lastObservedAt: record.lastObservedAt, accessibilityText: accessibility,
+            currentSummary: pendingText ?? "本轮已用 \(percent(used))")
     }
 }
 
-// MARK: - 图表画布（双柱：灰 = 上限 100%，Kimi 动态蓝 = 已用比例）
+// MARK: - 图表画布（灰色槽为上限，蓝色填充为已用比例）
 // 完整详情只经画布原生延迟 tooltip 呈现（真实命中区域有效），不再有图内即时浮层。
 
 final class QuotaCycleChartCanvas: NSView {
@@ -288,9 +291,16 @@ final class QuotaCycleChartCanvas: NSView {
             }
             // 选中强化日期和百分比字色（GLM 同款：品牌蓝仅用于选中/悬停）。
             let labels = allLabels[index]
+            // 选中/悬停其他轮次时，当前轮的独立标识仍然可见。
+            if item.isCurrent {
+                let dot = NSRect(x: labels.date.maxX + 1.5, y: labels.date.midY - 1.5,
+                                 width: 3, height: 3)
+                PanelAccent.codex.color.setFill()
+                NSBezierPath(ovalIn: dot).fill()
+            }
             (item.startLabel as NSString).draw(at: labels.date.origin, withAttributes: [
                 .font: Self.dateFont,
-                .foregroundColor: item.id == effective ? NSColor.labelColor : NSColor.secondaryLabelColor
+                .foregroundColor: item.id == effective ? NSColor.labelColor : KimiPanelMaterial.secondary
             ])
             (item.usedText as NSString).draw(at: labels.percent.origin, withAttributes: [
                 .font: Self.percentFont,
@@ -403,25 +413,26 @@ struct QuotaCycleViewState: Equatable {
     var hasMoreBeyondWindow: Bool
     /// 固定选择（nil = 默认本屏最新一轮）。
     var pinnedID: UUID?
+    /// 折叠时始终显示最近一轮，与当前翻页位置无关。
+    let currentSummary: String?
 }
 
-/// 额度周期回顾：标题行 + 图例行（图例/更早/翻页）+ 双柱图 + 选中状态行。
+/// 额度周期回顾：标题行 + 图例行（图例/更早/翻页）+ 额度槽 + 选中状态行。
 /// 结构对齐 CodexUsage/GLMUsage（除色系）：无大主数值，图例与翻页在图上方一行，
 /// 图下仅一行选中轮次窗口/状态；完整已用/剩余只在 tooltip 与 VoiceOver。
 /// 交互整列命中：悬停临时详情、点击固定、方向键逐组跨页。
 final class QuotaCycleHistorySectionView: NSView {
     private let canvas = QuotaCycleChartCanvas()
-    private let statusLabel = QuotaCycleWidget.label("", size: 11, color: .secondaryLabelColor,
-                                                    wrapping: false)
-    private let pagerStack = QuotaCycleWidget.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
-    private let pageLabel = QuotaCycleWidget.label("", size: 10, color: .secondaryLabelColor,
-                                                   wrapping: false, monospacedDigits: true)
+    private let statusLabel = PanelUI.label("", size: 11, wrapping: false)
+    private let pagerStack = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
+    private let pageLabel = PanelUI.label("", size: 10, color: .secondaryLabelColor,
+                                          wrapping: false, monospacedDigits: true)
     private let backButton: NSButton
     private let forwardButton: NSButton
     /// 「更早记录」：只在已载入的最旧页且窗口外还有记录时出现，每次扩展 12 条。
     private let earlierButton = QuotaCycleWidget.textLinkButton("更早记录")
 
-    let viewState: QuotaCycleViewState
+    private(set) var viewState: QuotaCycleViewState
     /// 测试断言用：当前展示详情对应的轮次（悬停 ?? 固定 ?? 本屏最新）。
     private(set) var displayedItem: QuotaCycleItem?
     /// 预览断言用：图下状态行文本（与选中联动）。
@@ -445,32 +456,38 @@ final class QuotaCycleHistorySectionView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let root = QuotaCycleWidget.stack(spacing: 6)
-        let toggle = QuotaCycleWidget.disclosureToggle(expanded: expanded, section: "额度周期回顾",
-                                                       target: target, action: action)
-        // 标题行只留折叠箭头；翻页/更早下沉到图例行（对齐 CodexUsage/GLMUsage）
-        QuotaCycleWidget.addFullWidth(
-            QuotaCycleWidget.cardHeader(icon: "clock.arrow.circlepath", title: "额度周期回顾",
-                                        trailing: [toggle]), to: root)
+        let root = PanelUI.stack(spacing: 6)
+        let summary = model.persistenceFailed
+            ? (model.loaded ? "历史未保存" : "历史读取失败")
+            : state.currentSummary
+        PanelUI.addFullWidth(
+            KimiSectionHeading.make(title: "额度周期回顾", icon: "clock.arrow.circlepath",
+                                    expanded: expanded, target: target, action: action, summary: summary), to: root)
 
         if expanded {
             if !model.loaded {
                 // 作用域切换/读取中：中性占位，绝不显示上一账号数据
-                let placeholder = QuotaCycleWidget.label(
+                let placeholder = PanelUI.label(
                     model.persistenceFailed ? "历史记录读取失败" : "读取历史…", size: 11,
                     color: model.persistenceFailed ? RemainingColorTier.orange.color() : .secondaryLabelColor)
-                QuotaCycleWidget.addFullWidth(placeholder, to: root)
+                PanelUI.addFullWidth(placeholder, to: root)
             } else if state.visibleItems.isEmpty {
                 // 空态：从首次成功读取后开始记录；不伪造历史柱
-                let placeholder = QuotaCycleWidget.label(
+                let placeholder = PanelUI.label(
                     "从首次成功读取 7 天额度后开始记录", size: 11, color: .secondaryLabelColor)
-                QuotaCycleWidget.addFullWidth(placeholder, to: root)
+                PanelUI.addFullWidth(placeholder, to: root)
             } else {
                 // 上限放在图例行，避免满页时第一根柱遮住 100% 刻度。
-                let legendRow = QuotaCycleWidget.stack(orientation: .horizontal, alignment: .centerY, spacing: 10)
-                legendRow.addArrangedSubview(QuotaCycleWidget.label("已用 / 上限 100%", size: 10,
+                let legendRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+                legendRow.addArrangedSubview(PanelUI.label("■ 已用", size: 10,
+                    color: PanelAccent.codex.color, wrapping: false))
+                legendRow.addArrangedSubview(PanelUI.label("■ 距上限", size: 10,
                     color: .secondaryLabelColor, wrapping: false))
-                legendRow.addArrangedSubview(QuotaCycleWidget.spacer())
+                if state.visibleItems.contains(where: \.isCurrent) {
+                    legendRow.addArrangedSubview(PanelUI.label("● 当前", size: 10,
+                        color: PanelAccent.codex.color, wrapping: false))
+                }
+                legendRow.addArrangedSubview(PanelUI.spacer())
                 // 行高固定：翻页/更早的单页隐藏不得改变卡片高度（短历史等高约束依赖）
                 legendRow.heightAnchor.constraint(equalToConstant: 20).isActive = true
 
@@ -486,21 +503,22 @@ final class QuotaCycleHistorySectionView: NSView {
                     legendRow.addArrangedSubview(pagerStack)
                 }
                 legendRow.addArrangedSubview(earlierButton)
-                QuotaCycleWidget.addFullWidth(legendRow, to: root)
+                PanelUI.addFullWidth(legendRow, to: root)
 
                 canvas.heightAnchor.constraint(
                     equalToConstant: QuotaCycleVisualMetrics.canvasHeight).isActive = true
                 canvas.setAccessibilityLabel("额度周期回顾柱状图，每根灰色额度槽为上限 100%，槽内蓝色填充为已用比例")
-                QuotaCycleWidget.addFullWidth(canvas, to: root)
+                PanelUI.addFullWidth(canvas, to: root)
                 // 图下状态行（对齐兄弟 App）：显示「悬停 ?? 固定 ?? 本屏最新」轮次的窗口/状态一句话
-                QuotaCycleWidget.addFullWidth(statusLabel, to: root)
+                PanelUI.addFullWidth(statusLabel, to: root)
 
                 canvas.items = state.visibleItems
                 canvas.onHover = { [weak self] id in self?.updateSelectionDisplay(hovering: id) }
                 canvas.onPin = { [weak self] id in
                     guard let self else { return }
                     onPin(id)   // 控制器记录稳定 ID（不重建，视图就地更新）
-                    self.updateSelectionDisplay(hovering: nil, pinnedOverride: id)
+                    self.viewState.pinnedID = id
+                    self.updateSelectionDisplay(hovering: nil)
                 }
                 canvas.onStep = onStep
                 back.target = self
@@ -523,13 +541,13 @@ final class QuotaCycleHistorySectionView: NSView {
             }
             if model.loaded && model.persistenceFailed {
                 // 写盘失败：保留内存观测，明确提示未落盘（warning 语义色与日图同款橙）
-                let notice = QuotaCycleWidget.label("历史未保存，当前记录仅在本次运行中可见",
+                let notice = PanelUI.label("历史未保存，当前记录仅在本次运行中可见",
                                                     size: 11, color: RemainingColorTier.orange.color())
-                QuotaCycleWidget.addFullWidth(notice, to: root)
+                PanelUI.addFullWidth(notice, to: root)
             }
         }
         addSubview(root)
-        QuotaCycleWidget.pin(root, to: self)
+        PanelUI.pin(root, to: self)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented")
@@ -553,9 +571,8 @@ final class QuotaCycleHistorySectionView: NSView {
     @objc private func extendWindow() { onExtendCallback?() }
 
     /// 主数值、状态条与高亮统一跟随「悬停 ?? 固定 ?? 本屏最新」。
-    private func updateSelectionDisplay(hovering hoveredID: UUID?,
-                                        pinnedOverride: UUID? = nil) {
-        let pinned = pinnedOverride ?? viewState.pinnedID
+    private func updateSelectionDisplay(hovering hoveredID: UUID?) {
+        let pinned = viewState.pinnedID
         let effectiveID = hoveredID
             ?? pinned
             ?? viewState.visibleItems.last?.id
@@ -571,97 +588,15 @@ final class QuotaCycleHistorySectionView: NSView {
     }
 }
 
-// MARK: - 本文件自有的小型布局工厂（PanelUI 为 private，不扩大其访问权限）
+// MARK: - 周期分页控件
 
 private enum QuotaCycleWidget {
-    static func stack(orientation: NSUserInterfaceLayoutOrientation = .vertical,
-                      alignment: NSLayoutConstraint.Attribute = .width,
-                      spacing: CGFloat = 8) -> NSStackView {
-        let stack = NSStackView()
-        stack.orientation = orientation
-        stack.alignment = alignment
-        stack.spacing = spacing
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        return stack
-    }
-
-    static func addFullWidth(_ view: NSView, to stack: NSStackView) {
-        stack.addArrangedSubview(view)
-        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-    }
-
-    static func pin(_ view: NSView, to container: NSView) {
-        NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: container.topAnchor),
-            view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            view.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-    }
-
-    static func label(_ text: String, size: CGFloat = 12,
-                      weight: NSFont.Weight = .regular,
-                      color: NSColor = .labelColor,
-                      wrapping: Bool = true,
-                      monospacedDigits: Bool = false) -> NSTextField {
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.font = monospacedDigits
-            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
-            : NSFont.systemFont(ofSize: size, weight: weight)
-        label.textColor = color
-        label.maximumNumberOfLines = wrapping ? 0 : 1
-        label.cell?.lineBreakMode = wrapping ? .byWordWrapping : .byTruncatingTail
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return label
-    }
-
-    static func spacer() -> NSView {
-        let view = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.setContentHuggingPriority(.init(1), for: .horizontal)
-        view.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        return view
-    }
-
-    /// 与主文件 PanelUI.cardHeader 同款：14pt 图标 + 13pt semibold 标题 + trailing。
-    static func cardHeader(icon: String, title: String, trailing: [NSView] = []) -> NSStackView {
-        let header = stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let imageView = NSImageView(image: NSImage(systemSymbolName: icon, accessibilityDescription: nil) ?? NSImage())
-        imageView.contentTintColor = PanelAccent.codex.color
-        imageView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        imageView.setContentHuggingPriority(.required, for: .horizontal)
-        header.addArrangedSubview(imageView)
-        header.addArrangedSubview(label(title, size: 13, weight: .semibold, wrapping: false))
-        header.addArrangedSubview(spacer())
-        for view in trailing { header.addArrangedSubview(view) }
-        return header
-    }
-
-    /// 与主文件 PanelUI.disclosureToggle 同款折叠箭头（chevron.up/down，secondary 色）。
-    static func disclosureToggle(expanded: Bool, section: String,
-                                 target: AnyObject?, action: Selector?) -> NSButton {
-        let name = expanded ? "chevron.up" : "chevron.down"
-        let image = NSImage(systemSymbolName: name,
-                            accessibilityDescription: expanded ? "折叠\(section)" : "展开\(section)")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
-        let toggle = NSButton(image: image ?? NSImage(), target: target, action: action)
-        toggle.isBordered = false
-        toggle.contentTintColor = .secondaryLabelColor
-        toggle.toolTip = expanded ? "折叠" : "展开"
-        toggle.setAccessibilityLabel(expanded ? "折叠\(section)" : "展开\(section)")
-        toggle.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        toggle.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        return toggle
-    }
-
-    /// 文字按钮（「更早记录」，对齐 GLM v1.5.3 同位置文字样式）。
+    /// 翻到已加载窗口最早一页时提供更多记录。
     static func textLinkButton(_ title: String) -> NSButton {
         let button = NSButton(title: title, target: nil, action: nil)
         button.isBordered = false
         button.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        button.contentTintColor = .secondaryLabelColor
+        button.contentTintColor = KimiPanelMaterial.secondary
         return button
     }
 
@@ -670,9 +605,9 @@ private enum QuotaCycleWidget {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
         let button = NSButton(image: image ?? NSImage(), target: nil, action: nil)
         button.isBordered = false
-        button.contentTintColor = .secondaryLabelColor
-        button.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        button.contentTintColor = KimiPanelMaterial.secondary
+        button.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
         return button
     }
 }

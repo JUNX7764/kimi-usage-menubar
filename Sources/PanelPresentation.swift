@@ -99,21 +99,22 @@ struct KimiPanelRefreshResult: Equatable {
     }
 
     let text: String
-    let changedWindow: String?
+    let changedWindows: [String]
 
     static func comparing(_ before: [Window], _ after: [Window]) -> Self? {
         guard !before.isEmpty, before.map(\.title) == after.map(\.title),
               before.allSatisfy({ $0.valid && $0.remaining != nil }),
               after.allSatisfy({ $0.valid && $0.remaining != nil }) else { return nil }
-        let changes = zip(before, after).compactMap { old, new -> Self? in
+        let changes = zip(before, after).compactMap { old, new -> (title: String, detail: String)? in
             guard let a = old.remaining, let b = new.remaining, a != b else { return nil }
-            return Self(text: "\(new.title) \(a) → \(b)", changedWindow: new.title)
+            return (new.title, "\(new.title) \(a) → \(b)")
         }
-        guard let first = changes.first else { return Self(text: "额度无变化", changedWindow: nil) }
-        if changes.count == 1 { return first }
-        let names = changes.compactMap(\.changedWindow).map {
+        guard let first = changes.first else { return Self(text: "额度无变化", changedWindows: []) }
+        let titles = changes.map(\.title)
+        if changes.count == 1 { return Self(text: first.detail, changedWindows: titles) }
+        let names = titles.map {
             $0.replacingOccurrences(of: " 小时", with: "h").replacingOccurrences(of: " 天", with: "d")
         }
-        return Self(text: names.joined(separator: "/") + " 已变", changedWindow: nil)
+        return Self(text: names.joined(separator: "/") + " 已变", changedWindows: titles)
     }
 }

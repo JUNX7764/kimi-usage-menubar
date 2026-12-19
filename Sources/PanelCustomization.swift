@@ -10,8 +10,8 @@ enum KimiPanelCardID: String, CaseIterable, Codable {
     var title: String {
         switch self {
         case .quota: return "剩余额度"
-        case .usage: return "用量情况"
-        case .brief: return "用量简析"
+        case .usage: return "本机用量"
+        case .brief: return "每日趋势 · 本机"
         case .history: return "额度周期回顾"
         case .tools: return "工具明细"
         case .cache: return "缓存命中"
@@ -250,16 +250,17 @@ final class KimiCardSettingsRowView: NSView {
     init(cardID: KimiPanelCardID, visible: Bool, editor: KimiCardSettingsView) {
         self.cardID = cardID
         self.editor = editor
-        checkbox = NSButton(checkboxWithTitle: "显示", target: nil, action: nil)
+        checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
         checkbox.identifier = NSUserInterfaceItemIdentifier("CardToggle.\(cardID.rawValue)")
         checkbox.state = visible ? .on : .off
         checkbox.font = .systemFont(ofSize: 12)
-        checkbox.setAccessibilityLabel("\(cardID.title) 显示")
+        checkbox.setAccessibilityLabel("显示\(cardID.title)")
+        checkbox.toolTip = "显示\(cardID.title)"
         titleLabel = KimiSettingsWidget.label(cardID.title, size: 12, wrapping: false)
         titleLabel.setAccessibilityElement(false)
         handle = NSImageView(image: NSImage(systemSymbolName: "line.3.horizontal",
                                             accessibilityDescription: nil) ?? NSImage())
-        handle.contentTintColor = .secondaryLabelColor
+        handle.contentTintColor = editor.secondaryText
         handle.symbolConfiguration = .init(pointSize: 11, weight: .medium)
         handle.toolTip = "拖动排序"
         handle.setAccessibilityElement(false)
@@ -269,15 +270,16 @@ final class KimiCardSettingsRowView: NSView {
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
             let button = NSButton(image: image ?? NSImage(), target: nil, action: nil)
             button.isBordered = false
-            button.contentTintColor = .secondaryLabelColor
+            button.contentTintColor = .labelColor
             button.identifier = NSUserInterfaceItemIdentifier(identifier)
-            button.setAccessibilityLabel("\(cardID.title)\(accessibility)")
-            button.widthAnchor.constraint(equalToConstant: 22).isActive = true
-            button.heightAnchor.constraint(equalToConstant: 20).isActive = true
+            button.setAccessibilityLabel("\(accessibility)\(cardID.title)")
+            button.toolTip = "\(accessibility)\(cardID.title)"
+            button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 24).isActive = true
             return button
         }
-        upButton = moveButton("chevron.up", "CardMoveUp.\(cardID.rawValue)", "上移")
-        downButton = moveButton("chevron.down", "CardMoveDown.\(cardID.rawValue)", "下移")
+        upButton = moveButton("arrow.up", "CardMoveUp.\(cardID.rawValue)", "上移")
+        downButton = moveButton("arrow.down", "CardMoveDown.\(cardID.rawValue)", "下移")
 
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -357,47 +359,41 @@ final class KimiCardSettingsView: NSView {
     }
 
     private(set) var layout: KimiPanelLayout
+    fileprivate let secondaryText: NSColor
     var onLayoutChange: ((KimiPanelLayout) -> Void)?
-    private let rowsStack = KimiSettingsWidget.stack(spacing: 4)
+    private let rowsStack = KimiSettingsWidget.stack(spacing: 2)
     private var rows: [KimiCardSettingsRowView] = []
     private var drag: Drag?
     private var layoutBeforeReset: KimiPanelLayout?
     private var restoreButton: NSButton!
-    private var backButton: NSButton!
     private var doneButton: NSButton!
 
-    init(layout: KimiPanelLayout, doneTarget: AnyObject?, doneAction: Selector?) {
+    init(layout: KimiPanelLayout, secondaryText: NSColor, doneTarget: AnyObject?, doneAction: Selector?) {
         self.layout = layout
+        self.secondaryText = secondaryText
         super.init(frame: .zero)
         restoreButton = NSButton(title: "恢复默认卡片布局", target: self, action: #selector(restoreDefault))
-        backButton = NSButton(title: "返回", target: doneTarget, action: doneAction)
-        backButton.bezelStyle = .rounded
-        backButton.controlSize = .regular
         doneButton = NSButton(title: "完成", target: doneTarget, action: doneAction)
         doneButton.keyEquivalent = "\r"
+        doneButton.keyEquivalentModifierMask = []
+        doneButton.toolTip = "完成（Esc）"
+        doneButton.setAccessibilityLabel("完成卡片设置")
+        doneButton.setAccessibilityHelp("也可按 Escape 键完成")
         doneButton.bezelStyle = .rounded
         doneButton.controlSize = .regular
         translatesAutoresizingMaskIntoConstraints = false
 
         let root = KimiSettingsWidget.stack(spacing: 8)
-        let header = KimiSettingsWidget.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let icon = NSImageView(image: NSImage(systemSymbolName: "ellipsis",
-                                              accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
-        icon.setContentHuggingPriority(.required, for: .horizontal)
-        header.addArrangedSubview(icon)
-        header.addArrangedSubview(KimiSettingsWidget.label("卡片显示与排序", size: 13, weight: .semibold, wrapping: false))
-        KimiSettingsWidget.addFullWidth(header, to: root)
         KimiSettingsWidget.addFullWidth(
-            KimiSettingsWidget.label("拖动手柄、标题或空白调整顺序；隐藏后仍会更新。改动即时保存，Esc 完成或取消当前拖动。",
-                                     size: 11, color: .secondaryLabelColor), to: root)
+            KimiSettingsWidget.label("卡片显示与排序", size: 13, weight: .semibold, wrapping: false), to: root)
+        KimiSettingsWidget.addFullWidth(
+            KimiSettingsWidget.label("拖动排序。改动自动保存，隐藏后仍会更新。",
+                                     size: 11, color: secondaryText), to: root)
         KimiSettingsWidget.addFullWidth(rowsStack, to: root)
 
         let buttons = KimiSettingsWidget.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
         buttons.addArrangedSubview(restoreButton)
         buttons.addArrangedSubview(KimiSettingsWidget.spacer())
-        buttons.addArrangedSubview(backButton)
         buttons.addArrangedSubview(doneButton)
         KimiSettingsWidget.addFullWidth(buttons, to: root)
 
@@ -455,13 +451,12 @@ final class KimiCardSettingsView: NSView {
             row.checkbox.nextKeyView = row.upButton
             row.upButton.nextKeyView = row.downButton
             row.downButton.nextKeyView = index + 1 < rows.count ? rows[index + 1].checkbox : restoreButton
-            row.titleLabel.textColor = layout.isVisible(row.cardID) ? .labelColor : .secondaryLabelColor
+            row.titleLabel.textColor = layout.isVisible(row.cardID) ? .labelColor : secondaryText
         }
         restoreButton.title = layoutBeforeReset == nil ? "恢复默认卡片布局" : "撤销恢复"
         restoreButton.setAccessibilityLabel(restoreButton.title)
         restoreButton.isEnabled = layoutBeforeReset != nil || !layout.isDefaultArrangement
-        restoreButton.nextKeyView = backButton
-        backButton.nextKeyView = doneButton
+        restoreButton.nextKeyView = doneButton
         doneButton.nextKeyView = rows.first?.checkbox
     }
 

@@ -25,7 +25,7 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 发布前由 Agent 对比上一正式版与目标版本，核实实际改动并编写、提交 `release-notes/vX.Y.Z.md`。脚本拒绝缺失或空白说明；已有 Release 正文与文件不一致时停止，不自动覆盖。
 
-发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry` 及 `--visual-preview-quota-history --visual-preview-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
 
 确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 

@@ -84,7 +84,8 @@ case "presentation":
     check(Result.comparing(before, after)?.text == "5 小时 <1% → 0%" && Result.comparing(after, after)?.text == "额度无变化", "receipt")
     check(Result.comparing(before, [.init(title: "5 小时", remaining: "0%", valid: false)]) == nil, "no receipt on stale")
     let week = Result.Window(title: "7 天", remaining: "45%")
-    check(Result.comparing(before + [week], after + [.init(title: "7 天", remaining: "44%")])?.text == "5h/7d 已变",
+    let multiple = Result.comparing(before + [week], after + [.init(title: "7 天", remaining: "44%")])
+    check(multiple?.text == "5h/7d 已变" && multiple?.changedWindows == ["5 小时", "7 天"],
           "multiple changed windows must be named")
     print("PASS: presentation")
 

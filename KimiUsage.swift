@@ -6653,16 +6653,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     // MARK: 背景样式菜单与应用
 
+    private var selectedBackgroundStyle: PanelBackgroundStyle {
+        previewBackgroundOverride ?? storedBackgroundStyle
+    }
+
+    // 旧系统的父菜单和面板使用兼容样式，子菜单仍勾选用户原来的选择。
+    private var supportedBackgroundStyle: PanelBackgroundStyle {
+        let style = selectedBackgroundStyle
+        return style == .liquidGlass && !Self.isLiquidGlassSupported ? .classicMaterial : style
+    }
+
     /// 统一背景应用入口：面板打开、样式切换、系统「降低透明度」通知都走这里；
     /// 只更新面板和卡片的材质层，不重建内容、不改写已保存偏好。
     func applyBackgroundStyle() {
-        var style = previewBackgroundOverride ?? storedBackgroundStyle
-        // 旧系统没有原生液态玻璃 chrome：存储值不变，渲染降级为经典毛玻璃。
-        if style == .liquidGlass && !Self.isLiquidGlassSupported { style = .classicMaterial }
         let reduceTransparency = previewReduceTransparencyOverride
             ?? NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        // 降低透明度临时强制 solid，退出无障碍设置后自动回到用户偏好。
-        if reduceTransparency { style = .solid }
+        // 降低透明度只影响渲染，不改变菜单和偏好。
+        let style: PanelBackgroundStyle = reduceTransparency ? .solid : supportedBackgroundStyle
         let contrast = previewIncreaseContrastOverride ?? NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         material = KimiPanelMaterial(style: style, increasedContrast: contrast)
         veil.apply(material, moon: usesMoon)
@@ -6687,7 +6694,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     func makeBackgroundStyleMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let active = previewBackgroundOverride ?? storedBackgroundStyle
+        let active = selectedBackgroundStyle
         for style in PanelBackgroundStyle.allCases {
             let legacy = style == .liquidGlass && !Self.isLiquidGlassSupported
             let item = NSMenuItem(title: legacy ? "液态玻璃（需 macOS 26+）" : style.menuTitle,
@@ -6716,9 +6723,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return choices
     }
 
+    private var canChangePanelLayout: Bool {
+        !showingCardSettings && updateConfirmation == nil
+    }
+
     @objc private func selectDesign(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let next = KimiPanelDesign(rawValue: raw),
-              next != design, !showingCardSettings, updateConfirmation == nil else { return }
+              next != design, canChangePanelLayout else { return }
         if !usesMoon { classicPosition = readingPosition() }
         design = next
         if persistenceEnabled { UserDefaults.standard.set(next.rawValue, forKey: KimiPanelDesign.key) }
@@ -6743,15 +6754,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     /// 用同一右对齐制表位排版两行。按最长选项留宽，切换后不挤压名称。
     /// 保留原生菜单项，由 AppKit 处理高亮文字、子菜单箭头和键盘导航。
-    private func styleMenuItems() -> [NSMenuItem] {
+    private func addStyleItems(to menu: NSMenu) {
         let font = NSFont.menuFont(ofSize: 0)
         let valueFont = NSFont.menuFont(ofSize: font.pointSize - 1)
+        let designName = "面板样式"
+        let backgroundName = "背景样式"
         let values = KimiPanelDesign.allCases.map(\.title) + PanelBackgroundStyle.allCases.map(\.menuTitle)
-        let names = ["面板样式", "背景样式"]
         func widest(_ texts: [String], _ font: NSFont) -> CGFloat {
-            ceil(texts.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0)
+            ceil(texts.lazy.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0)
         }
-        let edge = widest(names, font) + 32 + widest(values, valueFont)
+        let edge = widest([designName, backgroundName], font) + 32 + widest(values, valueFont)
         let paragraph = NSMutableParagraphStyle()
         paragraph.tabStops = [NSTextTab(textAlignment: .right, location: edge)]
         func row(_ name: String, _ value: String, _ submenu: NSMenu) -> NSMenuItem {
@@ -6764,59 +6776,48 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             item.submenu = submenu
             return item
         }
-        let designItem = row(names[0], design.title, makeDesignMenu())
-        designItem.isEnabled = !showingCardSettings && updateConfirmation == nil
-        // 旧系统的液态玻璃降级为经典毛玻璃。父项显示实际效果，子菜单保留所选偏好。
-        let active = previewBackgroundOverride ?? storedBackgroundStyle
-        let effective: PanelBackgroundStyle =
-            (active == .liquidGlass && !Self.isLiquidGlassSupported) ? .classicMaterial : active
-        return [designItem, row(names[1], effective.menuTitle, makeBackgroundStyleMenu())]
+        let designItem = row(designName, design.title, makeDesignMenu())
+        designItem.isEnabled = canChangePanelLayout
+        menu.addItem(designItem)
+        menu.addItem(row(backgroundName, supportedBackgroundStyle.menuTitle, makeBackgroundStyleMenu()))
     }
 
-    /// ⚙ 每次打开都按当前样式和悬停状态重建原生菜单。
     func makePanelSettingsMenu() -> NSMenu {
-        func groupHeader(_ title: String) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func addGroupHeader(_ title: String) {
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
             item.isEnabled = false
             item.attributedTitle = NSAttributedString(string: title, attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor])
+        }
+        func addAction(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
             return item
         }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.addItem(groupHeader("外观与布局"))
-        for item in styleMenuItems() { menu.addItem(item) }
-        let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
-        cards.target = self
-        cards.isEnabled = !showingCardSettings && updateConfirmation == nil
-        menu.addItem(cards)
+
+        addGroupHeader("外观与布局")
+        addStyleItems(to: menu)
+        addAction("卡片显示与排序…", #selector(showCardSettings)).isEnabled = canChangePanelLayout
+
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(groupHeader("通用设置"))
-        let hover = NSMenuItem(title: "悬停自动展开", action: #selector(toggleHoverPanel), keyEquivalent: "")
-        hover.target = self
+        addGroupHeader("通用设置")
+        let hover = addAction("悬停自动展开", #selector(toggleHoverPanel))
         hover.state = hoverPanelEnabled ? .on : .off
-        menu.addItem(hover)
-        let privacy = NSMenuItem(title: "悬停时隐藏账号信息", action: #selector(toggleHoverPrivacy), keyEquivalent: "")
-        privacy.target = self
+        let privacy = addAction("悬停时隐藏账号信息", #selector(toggleHoverPrivacy))
         privacy.indentationLevel = 1
         privacy.isEnabled = hover.state == .on
         privacy.state = hideAccountOnHover ? .on : .off
-        menu.addItem(privacy)
-        let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
-        login.target = self
+        let login = addAction("开机自启", #selector(toggleLoginItem))
         login.state = (loginItemMenuStateProvider?() ?? false) ? .on : .off
-        menu.addItem(login)
         if usesMoon {
-            let item = NSMenuItem(title: "检查更新…   \(model?.version ?? "")", action: #selector(requestUpdateCheck), keyEquivalent: "")
-            item.target = self
+            let item = addAction("检查更新…   \(model?.version ?? "")", #selector(requestUpdateCheck))
             if !item.title.hasSuffix(BuildInfo.version) { item.toolTip = BuildInfo.version }
-            menu.addItem(item)
         }
+
         menu.addItem(NSMenuItem.separator())
-        let quit = NSMenuItem(title: "退出 KimiUsage", action: #selector(quitFromMenu), keyEquivalent: "q")
-        quit.target = self
-        quit.keyEquivalentModifierMask = .command
-        menu.addItem(quit)
+        addAction("退出 KimiUsage", #selector(quitFromMenu), key: "q").keyEquivalentModifierMask = .command
         return menu
     }
 
@@ -9732,8 +9733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       menu.items[5].title == "通用设置", !menu.items[5].isEnabled,
                       menu.items[6].title == "悬停自动展开", menu.items[7].title == "悬停时隐藏账号信息",
                       menu.items[8].title == "开机自启", menu.items.last?.title == "退出 KimiUsage" else {
-                    fputs("KimiUsage background menu test: FAIL: panel menu structure changed\n", stderr)
-                    exit(1)
+                    fail("panel menu structure changed")
                 }
                 let goal = plan[step]
                 let choices = goal.design == current ? submenu : designs
@@ -11030,6 +11030,8 @@ enum KimiOfflineRegression {
             // 内存 backend：绝不读写真实用户偏好；结束恢复生产存取与系统判定。
             let endPrivacy = PanelHoverPrivacyPreference.beginMemoryOverride()
             defer { endPrivacy() }
+            let endHoverBackend = PanelHoverPreference.beginMemoryOverride()
+            defer { endHoverBackend() }
             let endMemoryBackend = PanelBackgroundStyleStore.beginMemoryOverride()
             // 卡片布局同款内存 backend：self-test 从干净默认布局开始，
             // 不读真实用户已保存的 panelCardLayout（否则后续卡片顺序/几何断言会变成机器相关）。
@@ -11178,7 +11180,9 @@ enum KimiOfflineRegression {
             try expect(legacyLiquidController.solid.isHidden && !legacyLiquidController.effect.isHidden,
                        "legacy system did not degrade stored liquid style to classic material")
             try expect(PanelBackgroundStyleStore.load() == .liquidGlass, "legacy degradation rewrote stored preference")
-            let legacyLiquidMenu = legacyLiquidController.makeBackgroundStyleMenu()
+            let legacyBackground = legacyLiquidController.makePanelSettingsMenu().items[2]
+            try expect(legacyBackground.title == "背景样式\t经典毛玻璃", "legacy background label did not match rendering")
+            guard let legacyLiquidMenu = legacyBackground.submenu else { throw Failure(description: "missing background submenu") }
             try expect(legacyLiquidMenu.items[1].state == .on && !legacyLiquidMenu.items[1].isEnabled,
                        "legacy menu did not reflect stored liquid style as checked but disabled")
 
@@ -11797,9 +11801,6 @@ enum KimiOfflineRegression {
             try expect(KimiPanelLayoutStore.hasValueForTest, "panel layout store did not persist value")
 
             // 统一 ⚙ 菜单：两个样式子菜单先于卡片设置，悬停隐私是自动展开的子项。
-            // 悬停偏好启用内存 backend：菜单勾选态断言不读写真实偏好，缺省态（无存储值）确定为开
-            let endHoverBackend = PanelHoverPreference.beginMemoryOverride()
-            defer { endHoverBackend() }
             _ = KimiPanelLayoutStore.beginMemoryOverride()   // 重置 backend：设置页会话从干净状态开始
             let settingsController = UsagePanelController()
             try expect(KimiPanelDesign.parse(nil) == .classic && KimiPanelDesign.parse("future") == .classic &&

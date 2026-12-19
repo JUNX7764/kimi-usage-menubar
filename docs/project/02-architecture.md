@@ -90,6 +90,7 @@ GitHub Release → 按 `update.sh` 接受的目标格式筛选版本，读取对
 - 背景偏好缺省或非法时回退 solid。打开面板、切换背景、系统无障碍通知（经 `NSWorkspace.shared.notificationCenter` 注册）共用同一应用入口，切换不重建面板内容。
 - 独立卡片使用 12pt 连续圆角；纯色使用冷灰底板和实色卡片，玻璃样式通过渐变边缘和头尾遮罩保持对比，经典毛玻璃为 `NSVisualEffectView(.popover)` 加中性遮罩，液态玻璃为原生 Popover 加逐卡 `NSGlassEffectView`、高光边缘和阴影（`#available(macOS 26.0, *)`）。旧系统降级为经典毛玻璃；降低透明度临时改用纯色，增强对比度提高底色和边框不透明度，不改写偏好。
 - 旧系统禁用液态菜单项并渲染降级 classicMaterial；「降低透明度」临时强制 solid 且不改写持久化偏好。
+- 两行样式值使用原生菜单富文本，按最长选项计算共享制表位。悬停隐私使用一级原生缩进，与悬停开关读取同一个运行状态。隐私开关禁用时不改写原值。
 - NSMenu 弹出期间挂起面板 local/global 事件 monitor（避免面板被自己的 monitor 关闭），结束后恢复；主 Popover 保持 transient。
 - 预览回归经 `--visual-preview-background=` / `--visual-preview-backdrop` / `--visual-preview-background-test=` / `--visual-preview-background-menu-test` 走覆盖模式，所有预览路径不写真实 UserDefaults；矩阵/单拍不弹真实 NSMenu，背板只存在于预览进程，合成截图带面板墨水有效性守门。
 - 底栏时间只对应 7 天额度。版本按钮绑定同一检查更新动作，经典版保留原底栏按钮，月相版常驻页眉并保留 ⚙ 菜单入口。两者都支持 ⌘R 刷新，⌘Q 由面板根视图接管。

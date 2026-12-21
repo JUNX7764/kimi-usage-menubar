@@ -418,9 +418,9 @@ final class KimiCardSettingsView: NSView {
         let root = KimiSettingsWidget.stack(spacing: 8)
         KimiSettingsWidget.addFullWidth(
             KimiSettingsWidget.label("卡片显示与排序", size: 13, weight: .semibold, wrapping: false), to: root)
-        KimiSettingsWidget.addFullWidth(
-            KimiSettingsWidget.label("拖动排序。改动自动保存，隐藏后仍会更新。",
-                                     size: 11, color: secondaryText), to: root)
+        let hint = moon ? "拖动调整明细顺序，改动自动保存。概览固定显示剩余额度和每日趋势。"
+                        : "拖动排序。改动自动保存，隐藏后仍会更新。"
+        KimiSettingsWidget.addFullWidth(KimiSettingsWidget.label(hint, size: 11, color: secondaryText), to: root)
         KimiSettingsWidget.addFullWidth(rowsStack, to: root)
 
         let buttons = KimiSettingsWidget.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)

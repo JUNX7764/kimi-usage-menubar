@@ -1,6 +1,6 @@
 # KimiUsage 发布与回滚说明
 
-> 状态：当前发布清单。最后核对：2026-12-15。
+> 状态：当前发布清单。最后核对：2026-12-21。
 > 本文区分脚本自动检查与仍需人工完成的验收。
 
 ## 1. 发布资产
@@ -30,6 +30,8 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 用 `--visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details` 检查月相连续分区，再加 `--visual-preview-narrow --visual-preview-tools --visual-preview-cache`，滚动到末尾核对窄面板底部的文字和比例条。在月相概览和明细中核对三组额度的连续横条、分段圆点和香槟金参考线。悬停额度读数及说明行，确认只在面板内显示差值。核对月海深蓝背景止于额度区，概览和明细中版本号均可见，默认顺序切换时日图不跳动。检查月相周期图、日期对比、缓存名称与底栏时间不会重复弹出同文。预览中切回经典，检查原有提示、独立卡片和本次预览调整的布局。
 
 原生设置菜单交互分别用 `--visual-preview --visual-preview-background-menu-test` 和 `--visual-preview --visual-preview-hover-test` 核对样式选择及悬停隐私联动。
+
+用 `--visual-preview --visual-preview-moon-test` 回放旧布局、实际折叠和全部隐藏后的返回操作。用 `--visual-preview --visual-preview-moon --visual-preview-folded` 核对概览日图，用 `--visual-preview --visual-preview-moon --visual-preview-empty` 核对首次统计占位。普通预览固定从经典版开始，启动默认值由离线自检单独验证。
 
 确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 

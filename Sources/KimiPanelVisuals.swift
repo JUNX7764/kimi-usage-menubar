@@ -169,15 +169,17 @@ struct KimiTokenTransition {
 final class KimiAnimatedTokenLabel: NSTextField {
     private let format: (Double) -> String
     private let valueColor: NSColor
+    private let missingText: String
     private var transition = KimiTokenTransition()
     private var timer: Timer?
     private var motionObserver: NSObjectProtocol?
     private var exactText = ""
     var isAnimatingForTest: Bool { transition.isAnimating }
 
-    init(valueColor: NSColor = .labelColor, format: @escaping (Double) -> String) {
+    init(valueColor: NSColor = .labelColor, missingText: String = "数据不足", format: @escaping (Double) -> String) {
         self.format = format
         self.valueColor = valueColor
+        self.missingText = missingText
         super.init(frame: .zero)
         isEditable = false
         isSelectable = false
@@ -233,7 +235,7 @@ final class KimiAnimatedTokenLabel: NSTextField {
             stringValue = format(display)
             textColor = valueColor
         } else {
-            stringValue = "数据不足"
+            stringValue = missingText
             textColor = .secondaryLabelColor
         }
     }

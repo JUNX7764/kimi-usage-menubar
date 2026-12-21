@@ -248,6 +248,49 @@ extension UsagePanelController {
               let reopen = footer("details") else { return fail("return to moon") }
         reopen.performClick(nil)
         guard matchesCards(custom), choose(.classic), matchesCards(custom) else { return fail("custom layout") }
+
+        // 模拟从旧版升级，明细和经典保留原设置，概览始终展示额度和 30 天趋势。
+        func fixedSummary(_ layout: KimiPanelLayout) -> Bool {
+            let rows = arrangedContentViewsForTest
+            return panelLayout == layout && rows.count == 2 && rows.first is MoonQuotaSection
+                && chart()?.compact == true && chart()?.dayList.count == 30 && topReadoutFits()
+                && preferencesIntact()
+        }
+        let legacy = KimiPanelLayout.decode(Data(#"{"order":["usage","quota","brief"],"hidden":["quota","brief"]}"#.utf8))
+        previewOverridePanelLayout(legacy)
+        guard choose(.moon), fixedSummary(legacy), let open = footer("details") else { return fail("hidden summary") }
+        open.performClick(nil)
+        guard matchesCards(legacy), chart() == nil, choose(.classic), matchesCards(legacy) else {
+            return fail("hidden cards leaked into details or classic")
+        }
+        previewOverridePanelLayout(.default)
+        guard choose(.moon), let expand = footer("details") else { return fail("open before folding") }
+        expand.performClick(nil)
+        guard let fold = arrangedContentViewsForTest.flatMap(descendants).first(where: {
+            $0.identifier?.rawValue == "kimi-heading-\(KimiPanelCardID.brief.title)"
+        }) as? NSButton else { return fail("daily disclosure") }
+        fold.performClick(nil)
+        let folded = panelLayout
+        guard !folded.isExpanded(.brief), chart() == nil, let close = footer("details") else { return fail("fold daily") }
+        close.performClick(nil)
+        guard fixedSummary(folded), let again = footer("details") else { return fail("folded summary") }
+        again.performClick(nil)
+        guard chart() == nil, panelLayout == folded else { return fail("lost disclosure") }
+
+        showCardSettings()
+        guard let editor = cardSettingsEditorForTest else { return fail("hide all editor") }
+        for id in KimiPanelCardID.allCases {
+            guard let button = descendants(editor).first(where: {
+                $0.identifier?.rawValue == "CardToggle.\(id.rawValue)"
+            }) as? NSButton else { return fail("hide all toggle") }
+            button.performClick(nil)
+        }
+        finishCardSettings()
+        let hidden = panelLayout
+        guard hidden.visibleOrder.isEmpty, let exitDetails = footer("details") else { return fail("all hidden return") }
+        exitDetails.performClick(nil)
+        guard fixedSummary(hidden), footer("details") == nil, choose(.classic), chart() == nil,
+              panelLayout == hidden else { return fail("all hidden summary or classic") }
         previewOverridePanelLayout(.default)
         guard choose(.moon), panelLayout == .default, chart()?.compact == true,
               preferencesIntact() else { return fail("preference isolation") }

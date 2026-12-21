@@ -4026,7 +4026,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     var onConfirmUpdate: ((String, String) -> Void)?
     // 五张内容卡的折叠状态统一存入 panelLayout；工具和缓存缺省收起。
     private var usageExpanded: Bool { panelLayout.isExpanded(.usage) }
-    private var briefExpanded: Bool { panelLayout.isExpanded(.brief) }
+    private var briefExpanded: Bool { showingMoonSummary || panelLayout.isExpanded(.brief) }
     private var toolsExpanded: Bool { panelLayout.isExpanded(.tools) }
     private var cacheExpanded: Bool { panelLayout.isExpanded(.cache) }
     private var historyExpanded: Bool {
@@ -4089,20 +4089,22 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var moonPinned: String?
     private var classicPosition: KimiPanelReadingPosition?
     fileprivate var usesMoon: Bool { design == .moon }
+    private var showingMoonContent: Bool {
+        usesMoon && !showingCardSettings && updateConfirmation == nil
+    }
+    fileprivate var showingMoonSummary: Bool { showingMoonContent && (!moonDetails || presentedByHover) }
     /// 额度不可见且无错误详情入口时，底栏仍是查看 7 天失败原因的入口。
     fileprivate var showsMoonFailureDetails: Bool {
-        guard usesMoon, !showingCardSettings, updateConfirmation == nil else { return false }
-        return displayedFailures.count > 1 || (panelLayout.isVisible(.quota) && model?.quotaPlaceholder == nil)
+        guard showingMoonContent else { return false }
+        return displayedFailures.count > 1 || (visiblePanelCards.contains(.quota) && model?.quotaPlaceholder == nil)
     }
-    fileprivate var canShowMoonSummary: Bool {
-        usesMoon && panelLayout.isVisible(.quota) && !showingCardSettings && updateConfirmation == nil
-            && panelLayout.visibleOrder.contains(where: { $0 != .quota })
+    fileprivate var canToggleMoonDetails: Bool {
+        // 明细中隐藏最后一张卡后，仍能返回概览。
+        showingMoonContent && (!showingMoonSummary || panelLayout.visibleOrder.contains { $0 != .quota })
     }
-    fileprivate var showingMoonSummary: Bool { canShowMoonSummary && (!moonDetails || presentedByHover) }
     /// 概览是一层展示，不向卡片偏好写入临时排序、显隐和开合。
     private var visiblePanelCards: [KimiPanelCardID] {
-        guard showingMoonSummary else { return panelLayout.visibleOrder(moon: usesMoon) }
-        return panelLayout.isVisible(.brief) && briefExpanded ? [.quota, .brief] : [.quota]
+        showingMoonSummary ? [.quota, .brief] : panelLayout.visibleOrder(moon: usesMoon)
     }
 
     func loadDesign(_ value: KimiPanelDesign, details: Bool = false) {
@@ -4112,7 +4114,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     }
 
     private var continuousDetails: Bool {
-        usesMoon && !showingMoonSummary && !showingCardSettings && updateConfirmation == nil
+        showingMoonContent && !showingMoonSummary
     }
     private var savedPosition: KimiPanelReadingPosition?
     private var returnPosition: KimiPanelReadingPosition?
@@ -4463,7 +4465,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         switch id {
         case .quota: return old.quotas == new.quotas && old.loginRequired == new.loginRequired
         case .usage: return old.usage == new.usage
-        case .brief: return old.brief == new.brief
+        case .brief: return old.brief == new.brief && old.scanningLocalUsage == new.scanningLocalUsage
         case .history: return old.history == new.history && old.historyResetElapsed == new.historyResetElapsed
         case .tools: return old.tools == new.tools
         case .cache: return old.cache == new.cache
@@ -4518,7 +4520,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                     self?.briefSelectedLabel = transient ? nil : label
                 },
                 onBaseline: { [weak self] label in self?.briefBaselineLabel = label }, compact: compact,
-                moonDetails: continuous, seaLead: seaLead)
+                moonDetails: continuous, seaLead: seaLead, scanning: model.scanningLocalUsage)
             if compact || seaLead {
                 return MoonDetailSection(containing: view, expanded: briefExpanded, followsQuota: true)
             }
@@ -4565,7 +4567,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let grouped = continuousDetails && !visibleCards.isEmpty
         stack.edgeInsets = NSEdgeInsets(top: lunarFirst ? 0 : 12, left: side,
             bottom: grouped || showingMoonSummary ? 0 : 12, right: side)
-        stack.spacing = grouped || (showingMoonSummary && lunarFirst && !model.scanningLocalUsage) ? 0 : 10
+        stack.spacing = grouped || (showingMoonSummary && lunarFirst) ? 0 : 10
         installChrome(model: model)
         // 正常轮询只替换变化的卡。未变的图表不离开 window，保留焦点、tracking 和临时选择。
         if reusingStableCards, let oldModel, !model.scanningLocalUsage, !oldModel.scanningLocalUsage,
@@ -4626,7 +4628,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             var addedScanPrompt = false
             for id in visibleCards {
                 // 首轮扫描完成前只占用第一张可见本机卡的位置。
-                if model.scanningLocalUsage, id != .quota, id != .history {
+                if model.scanningLocalUsage, !showingMoonSummary, id != .quota, id != .history {
                     if !addedScanPrompt {
                         addContentRow(PanelCardView(containing: PanelUI.label("正在统计本机用量…", color: .secondaryLabelColor)))
                         addedScanPrompt = true
@@ -6742,7 +6744,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     }
 
     @objc fileprivate func toggleMoonDetails() {
-        guard canShowMoonSummary else { return }
+        guard canToggleMoonDetails else { return }
+        pinPreview()
         moonDetails.toggle()
         refreshPanelLayout()
         scroll(to: 0)
@@ -7327,18 +7330,19 @@ private final class DailyBriefSectionView: NSView {
     init(model: UsagePanelModel.BriefSection, expanded: Bool, selectedIndex: Int?, baselineLabel: String?,
          target: AnyObject, action: Selector, onSelect: @escaping (Int, String) -> Void,
          onBaseline: @escaping (String?) -> Void, compact: Bool = false, moonDetails: Bool = false,
-         seaLead: Bool = false) {
+         seaLead: Bool = false, scanning: Bool = false) {
         let amounts = model.days.map(\.displayAmount)
         let values = amounts.compactMap { $0 }
         let complete = model.days.count == 30 && values.count == 30 && model.days.allSatisfy(\.scanComplete)
-        let showBody = expanded || compact
-        let topReadout = (compact || seaLead) && showBody && !values.isEmpty
+        // 概览保留日期轴和缺失读数，未覆盖的日期不画零值柱。
+        let showChart = expanded && (!values.isEmpty || (compact && !model.days.isEmpty))
+        let topReadout = (compact || seaLead) && showChart
         rangeText = complete ? "近 30 天" : values.isEmpty ? "数据不足" : "统计不完整"
         dateLabel = PanelUI.label("", size: topReadout ? 13 : 10, weight: topReadout ? .medium : .regular,
                                   color: topReadout ? .labelColor : .secondaryLabelColor, wrapping: false,
                                   monospacedDigits: true)
         valueLabel = KimiAnimatedTokenLabel(valueColor: topReadout ? .labelColor : PanelAccent.codex.color,
-                                            format: Fmt.tokens)
+                                            missingText: compact ? "—" : "数据不足", format: Fmt.tokens)
         valueLabel.font = .monospacedDigitSystemFont(ofSize: topReadout ? 19 : 18, weight: .semibold)
         valueLabel.identifier = NSUserInterfaceItemIdentifier("kimi-brief-value")
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -7357,7 +7361,7 @@ private final class DailyBriefSectionView: NSView {
         if topReadout {
             // 概览和首个明细区共用读数与坐标；展开时只在行尾追加折叠控件。
             root.edgeInsets = NSEdgeInsets(top: 13, left: 0, bottom: 0, right: 0)
-            let readout = makeTopReadout(complete: complete)
+            let readout = makeTopReadout(showRange: complete || values.isEmpty)
             let header = compact ? readout : KimiSectionHeading.make(title: KimiPanelCardID.brief.title,
                 icon: "chart.bar.fill", expanded: true, target: target, action: action,
                 moonDetails: true, leadingContent: readout)
@@ -7385,7 +7389,7 @@ private final class DailyBriefSectionView: NSView {
             PanelUI.addFullWidth(header, to: root)
         }
 
-        if showBody && !values.isEmpty && !moonDetails && !compact {
+        if showChart && !moonDetails && !compact {
             let selectionRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
             selectionRow.addArrangedSubview(valueLabel)
             selectionRow.addArrangedSubview(unitLabel)
@@ -7395,7 +7399,7 @@ private final class DailyBriefSectionView: NSView {
             root.setCustomSpacing(2, after: selectionRow)
         }
 
-        if showBody && !values.isEmpty {
+        if showChart {
             canvas.configure(days: model.days, initialIndex: selectedIndex ?? model.days.count - 1,
                              baselineLabel: baselineLabel, compact: compact, moonDetails: moonDetails,
                              seaLead: seaLead)
@@ -7420,6 +7424,15 @@ private final class DailyBriefSectionView: NSView {
             canvas.setAccessibilityLabel("近 30 天每日用量柱状图，左右方向键选日，空格固定或取消基准，Esc 取消比较")
             canvas.heightAnchor.constraint(equalToConstant: topReadout ? 49 : moonDetails ? 43 : 50).isActive = true
             PanelUI.addFullWidth(canvas, to: root)
+            if values.isEmpty {
+                let message = PanelUI.label(scanning ? "正在统计本机用量…" : "暂无可用的每日记录",
+                                            size: 11, color: .secondaryLabelColor)
+                canvas.addSubview(message)
+                NSLayoutConstraint.activate([
+                    message.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
+                    message.centerYAnchor.constraint(equalTo: canvas.centerYAnchor)
+                ])
+            }
 
             let ticks = PanelUI.stack(orientation: .horizontal, spacing: 0)
             ticks.distribution = .fillEqually
@@ -7450,10 +7463,10 @@ private final class DailyBriefSectionView: NSView {
                 PanelUI.addFullWidth(fixed, to: root)
             }
             syncSelection(canvas.selectedIndex)
-        } else if showBody && model.notices.isEmpty {
+        } else if expanded && model.notices.isEmpty {
             PanelUI.addFullWidth(PanelUI.label("暂无可用的每日记录", size: 11, color: .secondaryLabelColor), to: root)
         }
-        if showBody {
+        if expanded {
             for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
         }
         addSubview(root)
@@ -7461,14 +7474,14 @@ private final class DailyBriefSectionView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func makeTopReadout(complete: Bool) -> NSStackView {
+    private func makeTopReadout(showRange: Bool) -> NSStackView {
         let row = PanelUI.stack(orientation: .horizontal, alignment: .firstBaseline, spacing: 5)
         row.identifier = NSUserInterfaceItemIdentifier("kimi-moon-daily-reading")
         row.heightAnchor.constraint(equalToConstant: 26).isActive = true
         row.setHuggingPriority(.init(1), for: .horizontal)
         dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         unitLabel.font = .systemFont(ofSize: 11)
-        let scope = PanelUI.label(complete ? "本机 · 近 30 天" : "统计不完整",
+        let scope = PanelUI.label(showRange ? "本机 · 近 30 天" : "统计不完整",
                                   size: 11.5, color: .secondaryLabelColor, wrapping: false)
         scope.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         scope.allowsExpansionToolTips = true
@@ -8189,7 +8202,7 @@ private final class PanelFooterView: NSView {
         let root = PanelUI.stack(spacing: 8)
         let meta = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
 
-        if target.canShowMoonSummary {
+        if target.canToggleMoonDetails {
             let more = PanelActionButton()
             more.title = target.showingMoonSummary ? "查看明细" : "收起明细"
             more.font = NSFont.systemFont(ofSize: 12, weight: .medium)
@@ -11803,9 +11816,31 @@ enum KimiOfflineRegression {
             // 统一 ⚙ 菜单：两个样式子菜单先于卡片设置，悬停隐私是自动展开的子项。
             _ = KimiPanelLayoutStore.beginMemoryOverride()   // 重置 backend：设置页会话从干净状态开始
             let settingsController = UsagePanelController()
-            try expect(KimiPanelDesign.parse(nil) == .classic && KimiPanelDesign.parse("future") == .classic &&
+            try expect(KimiPanelDesign.parse(nil) == .moon && KimiPanelDesign.parse("future") == .classic &&
                        KimiPanelDesign.parse("moon") == .moon && KimiPanelDesign.parse("classic") == .classic,
                        "面板选择的缺省值或存储值有误")
+            // 旧版隐藏额度、折叠用量简析。概览始终显示日图，缺失日不能伪装成 0。
+            let legacyMoon = KimiPanelLayout.decode(Data(#"{"order":["usage","quota","brief"],"hidden":["quota"],"collapsed":["brief"]}"#.utf8))
+            let moonController = UsagePanelController()
+            moonController.previewSuppressesPersistence = true
+            moonController.previewOverridePanelLayout(legacyMoon)
+            moonController.loadDesign(.parse(nil))
+            var pending = makeHistoryPanelModel(history: .inactive)
+            pending.brief.days = (1...30).map { day in
+                UsagePanelModel.BriefDay(label: String(day), total: 0, input: 0, output: 0,
+                                         covered: false, isToday: day == 30, scanComplete: false)
+            }
+            for scanning in [true, false] {
+                pending.scanningLocalUsage = scanning
+                moonController.update(model: pending)
+                let summary = moonController.rebuildContentForTest(width: 300)
+                let fields = summary.flatMap(descendants).compactMap { $0 as? NSTextField }
+                let chart = summary.flatMap(descendants).compactMap { $0 as? DailyBarChartCanvas }.first
+                try expect(summary.count == 2 && chart?.compact == true && chart?.dayList.count == 30
+                           && fields.contains { $0.identifier?.rawValue == "kimi-brief-value" && $0.stringValue == "—" }
+                           && fields.contains { $0.stringValue == (scanning ? "正在统计本机用量…" : "暂无可用的每日记录") }
+                           && moonController.panelLayout == legacyMoon, "月相缺少趋势图、错误补零或覆盖旧布局")
+            }
             settingsController.previewReduceTransparencyOverride = false
             settingsController.previewSuppressesPersistence = true
             let panelMenu = settingsController.makePanelSettingsMenu()

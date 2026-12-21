@@ -1,12 +1,15 @@
 import AppKit
 
-/// 面板结构与背景材质分开记忆。未选择过的安装、未知值均使用经典版。
+/// 面板结构与背景材质分开记忆。无记录时用月相，未知值仍回退经典。
 enum KimiPanelDesign: String, CaseIterable {
     case classic, moon
     static let key = "panel.design.v1"
     var title: String { self == .classic ? "经典" : "月相 · 探索版" }
 
-    static func parse(_ raw: String?) -> Self { raw.flatMap(Self.init(rawValue:)) ?? .classic }
+    static func parse(_ raw: String?) -> Self {
+        guard let raw else { return .moon }
+        return Self(rawValue: raw) ?? .classic
+    }
     static func load() -> Self { parse(UserDefaults.standard.string(forKey: key)) }
 }
 

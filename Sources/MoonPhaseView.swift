@@ -1,0 +1,204 @@
+import AppKit
+
+/// 月球是 5 小时读数的辅助表达。无有效数据时不画球体，避免把未知画成用尽。
+/// 没有定时器或动画，键盘、辅助功能和指针始终交给实际的额度行。
+final class MoonPhaseView: NSView {
+    private let remainingRatio: Double?
+    var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+        didSet { if oldValue != increasedContrast { needsDisplay = true } }
+    }
+
+    init(remainingRatio: Double?) {
+        self.remainingRatio = remainingRatio.flatMap { (0...1).contains($0) ? $0 : nil }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, !bounds.isEmpty else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.clip(to: bounds)
+        // 以月心为原点，向左给读数留白，向下给主刻度留出空间。
+        ctx.translateBy(x: bounds.width * 0.53, y: bounds.height - 56)
+        let scale = min(bounds.width / 170, bounds.height / 130, 1)
+        ctx.scaleBy(x: scale, y: scale)
+        if !increasedContrast { Self.drawSky(ctx, showGlow: remainingRatio != nil) }
+        guard let ratio = remainingRatio, let image = Self.moon(for: ratio) else { return }
+        ctx.rotate(by: -16 * .pi / 180)
+        let disc = CGRect(x: -49, y: -49, width: 98, height: 98)
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: disc)
+        if increasedContrast {
+            ctx.setStrokeColor(Self.silver(0.8))
+            ctx.setLineWidth(1)
+            ctx.strokeEllipse(in: disc)
+        }
+    }
+
+    private static func silver(_ alpha: CGFloat) -> CGColor {
+        CGColor(red: 0.77, green: 0.88, blue: 1, alpha: alpha)
+    }
+
+    private static func drawSky(_ ctx: CGContext, showGlow: Bool) {
+        // 顶端不越过固定页眉，左下的金色伴星与匀速标记呼应。
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        // 月晕与轨道共用边缘渐隐，避免在固定页眉下方裁出一条亮边。
+        if showGlow, let glow = CGGradient(colorsSpace: nil,
+            colors: [silver(0.15), silver(0.055), silver(0)] as CFArray, locations: [0, 0.38, 1]) {
+            ctx.drawRadialGradient(glow, startCenter: .zero, startRadius: 48,
+                                   endCenter: .zero, endRadius: 75, options: [.drawsBeforeStartLocation])
+        }
+        ctx.saveGState()
+        ctx.rotate(by: 31 * .pi / 180)
+        for (rx, ry, opacity) in [(101.0, 47.0, 0.26), (119.0, 57.0, 0.18)] {
+            ctx.setStrokeColor(silver(opacity))
+            ctx.setLineWidth(0.7)
+            ctx.strokeEllipse(in: CGRect(x: -rx, y: -ry, width: 2 * rx, height: 2 * ry))
+        }
+        ctx.setFillColor(MoonPalette.gold.cgColor)
+        ctx.fillEllipse(in: CGRect(x: -55.7, y: -42.1, width: 4.4, height: 4.4))
+        ctx.setStrokeColor(MoonPalette.gold.withAlphaComponent(0.38).cgColor)
+        ctx.strokeEllipse(in: CGRect(x: -58.2, y: -44.6, width: 9.4, height: 9.4))
+        ctx.setFillColor(silver(0.94))
+        ctx.fillEllipse(in: CGRect(x: 86, y: 22, width: 3, height: 3))
+        ctx.fillEllipse(in: CGRect(x: 40.8, y: -54.6, width: 2.4, height: 2.4))
+        // 上半弧的短刻线。
+        ctx.setStrokeColor(silver(0.52))
+        ctx.setLineWidth(1.2)
+        ctx.setLineDash(phase: 0, lengths: [0.8, 5.2])
+        ctx.move(to: CGPoint(x: -108, y: 32))
+        ctx.addCurve(to: CGPoint(x: 47, y: 58), control1: CGPoint(x: -78, y: 63),
+                     control2: CGPoint(x: -14, y: 68))
+        ctx.strokePath()
+        ctx.restoreGState()
+        ctx.setFillColor(silver(0.8))
+        let stars: [(CGFloat, CGFloat, CGFloat)] = [
+            (-63, -11, 0.8), (-69, 22, 0.7), (-85, -27, 0.7), (69, 32, 0.87),
+            (74, 2, 0.58), (44, 52, 0.72), (53, 18, 1.1), (40, -41, 0.9),
+            (54, -48, 0.62), (-82, 42, 0.55), (-31, -63, 0.75), (64, -37, 0.85)
+        ]
+        for (x, y, r) in stars {
+            ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+        }
+        for (x, y, size) in [(-57.0, 46.0, 4.5), (61.0, -21.0, 3.0)] {
+            for i in 0..<8 {
+                let a = CGFloat(i) * .pi / 4
+                let r = i.isMultiple(of: 2) ? size : size * 0.29
+                let p = CGPoint(x: x + cos(a) * r, y: y + sin(a) * r)
+                if i == 0 { ctx.move(to: p) } else { ctx.addLine(to: p) }
+            }
+            ctx.fillPath()
+        }
+        // 轨迹靠近页眉和主标尺时渐隐；只遮罩轨道，不改变月面与背景。
+        if let mask = CGGradient(colorsSpace: nil, colors: [silver(0), silver(1), silver(1), silver(0)] as CFArray,
+                                 locations: [0, 0.09, 0.84, 1]) {
+            ctx.setBlendMode(.destinationIn)
+            ctx.drawLinearGradient(mask, start: CGPoint(x: 0, y: -71), end: CGPoint(x: 0, y: 56),
+                                   options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            // 窄面板显示 100% 或 <20% 时，左侧弧线不能穿过数字。
+            if let leftEdge = CGGradient(colorsSpace: nil, colors: [silver(0), silver(1)] as CFArray,
+                                         locations: [0, 1]) {
+                ctx.drawLinearGradient(leftEdge, start: CGPoint(x: -83, y: 0), end: CGPoint(x: -59, y: 0),
+                                       options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            }
+        }
+        ctx.endTransparencyLayer()
+    }
+
+    // 固定月面只生成一次。每次换额度只重算光照，仅保留最近一张位图。
+    private static let resolution = 256
+    private static let terrain = lunarSurface()
+    private static var cached: (ratio: Double, image: CGImage)?
+
+    private static func moon(for ratio: Double) -> CGImage? {
+        if let cached, cached.ratio == ratio { return cached.image }
+        let side = resolution
+        // 正交投影下亮面面积占比为 (1 + cos θ) / 2；朝右受光，沿球面弯曲。
+        let front = Float(2 * ratio - 1)
+        let right = sqrt(max(0, 1 - front * front))
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        for (index, spot) in terrain.enumerated() where spot.alpha > 0 {
+            let light = pow(max(0, spot.x * right + spot.z * front), 0.31) * spot.shade
+            let base = spot.rock * 19
+            let i = index * 4
+            pixels[i] = UInt8(min(255, 25 + base + spot.rim * 132 + light * 242) * spot.alpha)
+            pixels[i + 1] = UInt8(min(255, 38 + base + spot.rim * 148 + light * 237) * spot.alpha)
+            pixels[i + 2] = UInt8(min(255, 62 + spot.rock * 25 + spot.rim * 173 + light * 217) * spot.alpha)
+            pixels[i + 3] = UInt8(255 * spot.alpha)
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: side * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { return nil }
+        cached = (ratio, image)
+        return image
+    }
+
+    private struct Spot {
+        var x: Float = 0, z: Float = 0, rock: Float = 0, shade: Float = 0, rim: Float = 0, alpha: Float = 0
+    }
+
+    private static func lunarSurface() -> [Spot] {
+        // 确定性的多尺度噪声，避免刷新或切换账号后月海与陨石坑跳动。
+        var seed: UInt32 = 263
+        func random() -> Double {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return Double(seed) / 4_294_967_296
+        }
+        let lut = (0..<65_536).map { _ in random() }
+        func noise(_ x: Double, _ y: Double) -> Double {
+            let i = Int(x), j = Int(y)
+            let u = x - Double(i), v = y - Double(j)
+            let fx = u * u * (3 - 2 * u), fy = v * v * (3 - 2 * v)
+            let k = i + j * 256
+            let top = lut[k & 65535] * (1 - fx) + lut[(k + 1) & 65535] * fx
+            let bottom = lut[(k + 256) & 65535] * (1 - fx) + lut[(k + 257) & 65535] * fx
+            return top * (1 - fy) + bottom * fy
+        }
+        let side = resolution, radius = Double(side) / 2
+        var pits = [Double](repeating: 0, count: side * side)
+        func crater(_ x: Double, _ y: Double, _ r: Double, _ depth: Double) {
+            for j in max(0, Int(y - 1.4 * r))..<min(side, Int(y + 1.4 * r) + 1) {
+                for i in max(0, Int(x - 1.4 * r))..<min(side, Int(x + 1.4 * r) + 1) {
+                    let dx = (Double(i) - x) / r, dy = (Double(j) - y) / r
+                    let d = sqrt(dx * dx + dy * dy)
+                    let edge = max(0, 1 - 3.3 * abs(d - 0.95)) * (0.54 + 0.47 * dx)
+                    pits[j * side + i] += depth * (d < 0.84 ? -0.25 - dx * 0.62 : edge)
+                }
+            }
+        }
+        let size = Double(side)
+        for _ in 0..<670 {
+            crater(random() * size, random() * size, 0.5 + pow(random(), 7) * 6.5, 0.05 + random() * 0.22)
+        }
+        for (x, y, r) in [(0.75, 0.32, 0.065), (0.52, 0.81, 0.047), (0.37, 0.37, 0.088),
+                          (0.62, 0.26, 0.054), (0.85, 0.49, 0.044)] {
+            crater(x * size, y * size, r * size, 0.16)
+        }
+        var result = [Spot](repeating: Spot(), count: side * side)
+        for i in result.indices {
+            let u = (Double(i % side) + 0.5) / radius - 1
+            let v = (Double(i / side) + 0.5) / radius - 1
+            let height = 1 - u * u - v * v
+            guard height > 0 else { continue }
+            let z = sqrt(height)
+            let x = 20 + u * (1.5 - 0.5 * z), y = 19 + v * (1.5 - 0.5 * z)
+            let low = noise(4*x, 4*y) * 0.37 + noise(10*x, 10*y) * 0.26
+            let high = noise(22*x, 22*y) * 0.18 + noise(53*x, 53*y) * 0.12 + noise(99*x, 99*y) * 0.07
+            let rock = max(0, low + high + pits[i] + (random() - 0.5) * 0.11)
+            let seas = min(1, max(0, (0.425 - low - high) * 6))
+            let shade = (0.95 + 0.53 * (rock - 0.5) - 0.25 * seas) * (0.97 - 0.13 * v)
+            result[i] = Spot(x: Float(u), z: Float(z), rock: Float(rock), shade: Float(shade),
+                             rim: Float(pow(1 - z, 3) * 0.28), alpha: Float(min(1, height * radius)))
+        }
+        return result
+    }
+}

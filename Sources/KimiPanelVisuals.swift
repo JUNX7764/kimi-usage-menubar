@@ -53,7 +53,7 @@ enum KimiPanelVisuals {
         return path
     }
 
-    /// 用量简析每日柱：零值日保持直线短柱，正常柱顶边微圆（画布 y 向上，顶边 = maxY）。
+    /// 每日柱：零值日保持直线短柱，正常柱顶边微圆（画布 y 向上，顶边 = maxY）。
     static func dailyBarPath(in rect: NSRect, isZero: Bool) -> NSBezierPath {
         isZero ? NSBezierPath(rect: rect)
                : topRoundedPath(in: rect, radius: dailyCornerRadius)
@@ -81,13 +81,12 @@ enum KimiPanelVisuals {
     }
 }
 
-// MARK: - 涨跌胶囊（比较条数值的 soft chip）
+// MARK: - 环比数值
 
-/// 比较条「日环比 / 7 日环比」数值胶囊：同色系低透明底 + 现有方向语义色文字。
+/// 比较条「日环比 / 7 日环比」共用的等宽数值，正负号表达方向，不暗示好坏。
 /// 不理解比较口径——文本与颜色都由调用方给；AX 由外层比较条承担，胶囊不重复读数。
 final class KimiDeltaChip: NSView {
     let valueLabel: NSTextField
-    private let foreground: NSColor
 
     /// 固有尺寸：文本宽 + 左右各 6pt 内边距，固定 20pt 高（30pt 比较条内居中）。
     static func size(for text: String, font: NSFont) -> NSSize {
@@ -102,12 +101,9 @@ final class KimiDeltaChip: NSView {
     }
 
     init(text: String, font: NSFont, foreground: NSColor) {
-        self.foreground = foreground
         valueLabel = NSTextField(labelWithString: text)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        layer?.cornerRadius = 9
         valueLabel.font = font
         valueLabel.textColor = foreground
         valueLabel.maximumNumberOfLines = 1
@@ -127,19 +123,6 @@ final class KimiDeltaChip: NSView {
 
     override var intrinsicContentSize: NSSize {
         Self.size(for: valueLabel.stringValue, font: valueLabel.font!)
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let dark = self.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            self.layer?.backgroundColor = self.foreground
-                .withAlphaComponent(dark ? 0.16 : 0.10).cgColor
-        }
-    }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
     }
 }
 
@@ -185,14 +168,18 @@ struct KimiTokenTransition {
 /// 只在交互路径播放：面板重建经 `animated: false` 同步，不做后台常驻动画；窗口移除立即收尾。
 final class KimiAnimatedTokenLabel: NSTextField {
     private let format: (Double) -> String
+    private let valueColor: NSColor
+    private let missingText: String
     private var transition = KimiTokenTransition()
     private var timer: Timer?
     private var motionObserver: NSObjectProtocol?
     private var exactText = ""
     var isAnimatingForTest: Bool { transition.isAnimating }
 
-    init(format: @escaping (Double) -> String) {
+    init(valueColor: NSColor = .labelColor, missingText: String = "数据不足", format: @escaping (Double) -> String) {
         self.format = format
+        self.valueColor = valueColor
+        self.missingText = missingText
         super.init(frame: .zero)
         isEditable = false
         isSelectable = false
@@ -225,6 +212,7 @@ final class KimiAnimatedTokenLabel: NSTextField {
         timer = nil
         let allowed = animated && window != nil
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !CommandLine.arguments.contains("--visual-preview-reduce-motion")
         transition.set(tokens, at: ProcessInfo.processInfo.systemUptime, animated: allowed)
         exactText = transition.target.map(format) ?? "数据不足"
         render()
@@ -245,9 +233,9 @@ final class KimiAnimatedTokenLabel: NSTextField {
     private func render() {
         if let display = transition.display {
             stringValue = format(display)
-            textColor = .labelColor
+            textColor = valueColor
         } else {
-            stringValue = "数据不足"
+            stringValue = missingText
             textColor = .secondaryLabelColor
         }
     }

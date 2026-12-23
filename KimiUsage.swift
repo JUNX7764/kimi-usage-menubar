@@ -490,6 +490,9 @@ enum TokenAggregator {
         var work: [String: FileScanState] = [:]   // Kimi Work 本地会话
         var cli: [String: FileScanState] = [:]    // API 客户端（仅 Kimi 模型）
         var hermes: HermesState?                  // hermes（sqlite 快照差分）
+        var godwitModelDays: ModelDays?
+        var powerToolsModelDays: ModelDays?
+        var nowledge: NowledgeUsageReader.Snapshot?
         var zcodeDays: [String: [Double]]?         // 最近一次成功快照（兼容旧调用）
         var zcodeModelDays: ModelDays?             // 同一快照的模型维度
     }
@@ -665,6 +668,10 @@ enum TokenAggregator {
             }
             result.hermes = hermes
         }
+        if result.godwitModelDays?.values.allSatisfy(valid) == false { result.godwitModelDays = nil }
+        if result.powerToolsModelDays?.values.allSatisfy(valid) == false { result.powerToolsModelDays = nil }
+        if let snapshot = result.nowledge, !snapshot.models.values.allSatisfy(valid)
+            || snapshot.unreported.values.contains(where: { $0 < 0 }) { result.nowledge = nil }
         if let days = result.zcodeDays, !valid(days) { result.zcodeDays = nil }
         if let days = result.zcodeModelDays, !days.values.allSatisfy(valid) {
             result.zcodeModelDays = nil  // 仍有合法旧版总量时沿用「未知模型」回退。
@@ -710,7 +717,7 @@ enum TokenAggregator {
         var mergedDays: ModelDays
         var daily: [String: [Double]]
         var tools: [ToolStats]
-        /// 缓存命中卡装配快照（六源；zcode 缓存读取失败 → 该源 (input, cache) 同退）
+        /// 缓存命中卡装配快照（逐源；zcode 缓存读取失败 → 该源 (input, cache) 同退）
         var cache: CacheSnapshot
 
         var scanDiagnostics: [String] {
@@ -759,6 +766,9 @@ enum TokenAggregator {
             hermesSnapshot.pruneDays(cutoffKey: cutoffKey)
             st.hermes = hermesSnapshot
         }
+        let clients = readClients(home: NSHomeDirectory(), state: &st,
+                                  cutoff: aggNow.addingTimeInterval(-retainSeconds), now: aggNow)
+        let installedClients = clients.filter { $0.tool.installed }
         state = st
         if persist { saveState(st) }
         // 旧缓存没有模型维度时保留总量并归入未知模型；数据库恢复后会自动替换为真实模型。
@@ -782,7 +792,7 @@ enum TokenAggregator {
         let promaToolCacheDays = cliPartition.toolCacheDays[.proma] ?? [:]
         let claudeToolModelDays = cliPartition.toolModelDays[.claude] ?? [:]
         let claudeToolCacheDays = cliPartition.toolCacheDays[.claude] ?? [:]
-        // v1.5 用量洞察：逐工具贡献（Work + 5 类 API 客户端），与上方窗口同一扫描快照。
+        // v1.5 用量洞察：逐工具贡献（Work + 各类 API 客户端），与上方窗口同一扫描快照。
         var tools: [ToolStats] = [
             fileToolStats(id: .work, roots: [sessionsRoot], okRoots: workScan.okRoots, modelDays: workToolModelDays),
             fileToolStats(id: .cli, roots: [apiSessionsRoots[0]], okRoots: cliScan.okRoots, modelDays: cliToolModelDays),
@@ -800,9 +810,10 @@ enum TokenAggregator {
         } else if let cached = uninstalledCacheTool(id: .zcode, modelDays: zcodeModels) {
             tools.append(cached)
         }
+        tools.append(contentsOf: clients.map(\.tool))
         var mergedDays: ModelDays = [:]
         for tool in tools { mergeModelDays(into: &mergedDays, from: tool.modelDays) }
-        // 缓存命中卡 v2（六源各自成对）：文件源按 root 分区（与 fileToolStats 同款前缀规则），
+        // 缓存命中卡 v2（各源分别配对）：文件源按 root 分区（与 fileToolStats 同款前缀规则），
         // 分子 cacheDays 与分母 modelDays 同区拆，防来源行分子分母错位；Hermes 来自同一段行
         // 快照；ZCode 缓存读取失败 → 该源 (input, cache) 同退（整体缺席，不静默造 0）。
         // 「整体」= 保留源合并，数学与 v1 全源合并一致（self-test 有 parity 断言）。
@@ -818,13 +829,20 @@ enum TokenAggregator {
             cacheSources.append(CacheSnapshot.SourcePair(id: .zcode, modelDays: zcodeModels,
                                                          cacheDays: zcodeCacheDays))
         }
+        for client in clients {
+            if let cache = client.cache {
+                cacheSources.append(.init(id: client.tool.id, modelDays: client.tool.modelDays, cacheDays: cache))
+            }
+        }
         let cacheSnapshot = assembleCacheSnapshot(sources: cacheSources)
         var cliAllModelDays = cliPartition.allModelDays
         mergeModelDays(into: &cliAllModelDays, from: extraModels)
+        for client in clients { mergeModelDays(into: &cliAllModelDays, from: client.tool.modelDays) }
         return BothStats(
             asOf: aggNow, workDays: workPartition.allModelDays, cliDays: cliAllModelDays,
             workError: sourceError(installed: workScan.installed, enumerated: workScan.enumerated, hermesOK: nil),
-            cliError: sourceError(installed: cliScan.installed, enumerated: cliScan.enumerated,
+            cliError: sourceError(installed: cliScan.installed + installedClients.count,
+                                  enumerated: cliScan.enumerated + installedClients.filter { $0.tool.ok }.count,
                                   hermesOK: hermesOK, zcodeOK: zcodeOK),
             workFailedFiles: workScan.failedFiles,
             cliFailedFiles: cliScan.failedFiles,
@@ -1326,7 +1344,7 @@ enum TokenAggregator {
     }
 
     /// 缓存卡装配（纯函数，可离线断言）：分子与分母必须同源。
-    /// v2 按源保留快照对（六源各自成对，与「工具明细」同款 root 分区）：文件源分子分母来自
+    /// v2 按源保留快照对（各源分别配对，与「工具明细」同款 root 分区）：文件源分子分母来自
     /// 同一 FileScanState 按 root 拆分（cacheDays 与 modelDays 同区拆，防分子分母错位），
     /// Hermes 来自同一段行快照；ZCode sibling reader 失败（nil）→ 该源整体缺席
     /// （input 与 cache 同退，防「新分子配旧分母」错位），其余来源照常渲染，不静默造 0。
@@ -1665,7 +1683,7 @@ enum TokenAggregator {
         return result
     }
 
-    /// 用量简析的固定对比项（较昨日 / 较前 7 天）。
+    /// 每日趋势 · 本机的固定对比项（较昨日 / 较前 7 天）。
     /// 区间以 D=今天为基准、本地日历日运算；仅当覆盖可证实（失败来源在区间内无贡献）才出百分比。
     struct Comparison {
         enum Value {
@@ -1732,9 +1750,9 @@ enum TokenAggregator {
 
     // MARK: 逐工具维度（v1.5 用量洞察）
 
-    /// 面板「工具明细」的来源维度：Work 与 5 类 API 客户端各自独立聚合。
+    /// 面板「工具明细」的来源维度：Work 与各类 API 客户端各自独立聚合。
     enum ToolID: String, CaseIterable {
-        case work, cli, proma, claude, hermes, zcode
+        case work, cli, proma, claude, hermes, zcode, godwit, powerTools, nowledge
 
         var displayName: String {
             switch self {
@@ -1744,6 +1762,9 @@ enum TokenAggregator {
             case .claude: return "Claude Code"
             case .hermes: return "Hermes"
             case .zcode: return "ZCode"
+            case .godwit: return "Godwit"
+            case .powerTools: return "Power Tools"
+            case .nowledge: return "Nowledge Mem"
             }
         }
 
@@ -1756,6 +1777,9 @@ enum TokenAggregator {
             case .claude: return .systemOrange
             case .hermes: return .systemPurple
             case .zcode: return .systemGreen
+            case .godwit: return .systemPink
+            case .powerTools: return .systemBrown
+            case .nowledge: return .systemIndigo
             }
         }
     }
@@ -1765,6 +1789,7 @@ enum TokenAggregator {
         let modelDays: ModelDays
         let installed: Bool
         let ok: Bool   // 本轮读取成功；installed 且 !ok = 保留上次快照（stale）
+        var unreportedByDay: [String: Int64] = [:]
         func windows(now: Date = Date()) -> (today: TokenStat, week: TokenStat, month: TokenStat) {
             statWindows(modelDays, now: now)
         }
@@ -2202,6 +2227,19 @@ enum StackImage {
         let label: String
         let value: String
         let remaining: Int?
+
+        static func quota(label: String, used: Double?, stale: Bool, reset: Date?, now: Date) -> Line {
+            let elapsed = resetElapsed(reset, now: now)
+            // reset 已到时，上次剩余比例不再代表当前窗口，绝不能继续显示旧百分比。
+            let remaining = elapsed ? nil : UsageNumber.remaining(used)
+            return Line(label: stale || elapsed ? "⚠ " + label : label,
+                        value: Fmt.quotaPct(remaining),
+                        remaining: Fmt.quotaTierPercent(remaining))
+        }
+    }
+
+    static func resetElapsed(_ reset: Date?, now: Date) -> Bool {
+        reset.map { $0 <= now } == true
     }
 
     private static func attributed(_ line: Line, font: NSFont, appearance: NSAppearance? = nil) -> NSAttributedString {
@@ -2230,8 +2268,7 @@ enum StackImage {
         let s2 = attributed(line2, font: font, appearance: appearance)
         let w = max(ceil(s1.size().width), ceil(s2.size().width)) + 2
         // 21pt 画布 / 22pt 菜单栏：两行基线按 capHeight + 1.5pt 行距落位。
-        // ⚠️ emoji 高于 capHeight（约 11pt），顶部与画布上缘齐平（与 9pt 时代一致）；
-        // 数字/字母/百分比都在 capHeight 内，无裁切。
+        // ⚠ 文本符号与数字/字母/百分比都按同一 10pt 字体渲染，保持两行基线且不裁切。
         let baseline2: CGFloat = 1.5
         let baseline1 = baseline2 + font.capHeight + 1.5
         let draw = {
@@ -2257,6 +2294,17 @@ enum StackImage {
 // MARK: - 格式化
 
 enum Fmt {
+    static func quotaTierPercent(_ ratio: Double?) -> Int? {
+        guard let ratio, ratio.isFinite, (0...1).contains(ratio) else { return nil }
+        let rounded = Int((ratio * 100).rounded(.toNearestOrEven))
+        return rounded == 20 && QuotaOverview.belowWarningThreshold(ratio) ? 19 : rounded
+    }
+    static func quotaPct(_ ratio: Double?) -> String {
+        if let ratio, QuotaOverview.belowWarningThreshold(ratio), (ratio * 100).rounded(.toNearestOrEven) == 20 {
+            return "<20%"
+        }
+        return pct(ratio)
+    }
     static func pct(_ v: Double?) -> String {
         guard let v = v else { return "--" }
         let p = v * 100
@@ -2606,10 +2654,14 @@ final class UpdateChecker {
     private(set) var lastError = false
     typealias Transport = (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
     private let transport: Transport
+    private let localVersion: String
 
-    init(transport: @escaping Transport = { request, completion in
+    init(localVersion: String = BuildInfo.version, transport: @escaping Transport = { request, completion in
         URLSession.shared.dataTask(with: request, completionHandler: completion).resume()
-    }) { self.transport = transport }
+    }) {
+        self.localVersion = localVersion
+        self.transport = transport
+    }
 
     /// force=false 时按 interval 节流；completion 固定主线程回调
     func check(force: Bool = false, completion: @escaping () -> Void = {}) {
@@ -2641,7 +2693,7 @@ final class UpdateChecker {
                     if let release = UpdateCheck.latestDownloadableRelease(in: releases) {
                         let tag = release.tag
                         self.releaseNotes = release.notes
-                        self.available = UpdateCheck.isOutdated(local: BuildInfo.version, remote: tag)
+                        self.available = UpdateCheck.isOutdated(local: self.localVersion, remote: tag)
                         self.targetTag = self.available ? tag : nil
                     } else {
                         self.available = false
@@ -2704,6 +2756,7 @@ struct UsagePanelModel: Equatable {
     struct Notice: Equatable {
         var text: String
         var level: NoticeLevel
+        var shortText: String? = nil
     }
     typealias ScanStatus = (error: String?, lastSuccess: Date?, stale: Bool, failedFiles: Int)
 
@@ -2725,8 +2778,37 @@ struct UsagePanelModel: Equatable {
         var title: String
         var resetText: String
         var remainingRatio: Double?
-        var remaining: Int? { remainingRatio.map { Int(($0 * 100).rounded(.toNearestOrEven)) } }
+        var remaining: Int? { Fmt.quotaTierPercent(remainingRatio) }
+        /// 匀速参考 T；nil = 当前窗口缺少可信计算条件，不绘制竖线。
+        var pace: QuotaPace? = nil
+        /// 窗口结构独立于 pace：即使参考不可用，仍按完整窗口绘制等分圆点。
+        var windowDuration: TimeInterval? = nil
+        var resetPresentation: QuotaOverview.ResetPresentation? = nil
         var notices: [Notice]
+
+        var divisions: Int { QuotaOverview.divisions(for: windowDuration) }
+        var resetDisplayText: String { resetPresentation?.text ?? resetText }
+        var resetOriginalText: String { resetPresentation?.originalTime ?? resetText }
+
+        var paceDetail: String? {
+            guard let remainingRatio, let pace else { return nil }
+            return pace.detail(remainingRatio: remainingRatio,
+                               remainingText: Fmt.quotaPct(remainingRatio),
+                               referenceText: Fmt.pct(pace.referenceRatio))
+        }
+
+        var comparison: QuotaOverview.Comparison? {
+            QuotaOverview.comparison(remainingRatio: remainingRatio, pace: pace,
+                duration: windowDuration,
+                resetElapsed: resetPresentation?.phase == .elapsed,
+                degraded: notices.contains { $0.level != .info })
+        }
+
+        var allowanceHelp: String {
+            let detail = comparison?.detail ?? "匀速估算暂不可用"
+            return resetOriginalText + "\n" + detail
+                + "\n按整轮时长和剩余额度匀速折算，实际可用时长取决于使用速度。"
+        }
     }
     struct TokenModel: Equatable {
         var name: String
@@ -2756,6 +2838,11 @@ struct UsagePanelModel: Equatable {
         var output: Double
         var covered: Bool        // false = 覆盖未证实：缺失占位，不补零
         var isToday: Bool
+        // 部分来源读取失败仍展示可用柱，但不可当作一个完整历史日比较。
+        var scanComplete = true
+        var reading: KimiDailyComparison.Reading {
+            .init(covered: covered && scanComplete, isToday: isToday, total: total)
+        }
     }
     struct BriefComparison: Equatable {
         var label: String        // 较昨日 / 较前 7 天
@@ -2776,9 +2863,13 @@ struct UsagePanelModel: Equatable {
         var share: Double        // 0...1
         var shareText: String
         var status: String
-        var detail: String       // 悬停 / VoiceOver：状态 · 输入 · 输出 · 占比
+        var exactTotal: String
+        var breakdown: String
+        var detail: String { "\(status) · \(exactTotal) Token · 占比 \(shareText)\n\(breakdown)" }
+        var supplementalDetail: String { "\(status) · \(exactTotal) Token\n\(breakdown)" }
     }
     struct ToolsSection: Equatable {
+        var scanComplete = true
         var periods: [[ToolRow]] // [今日, 近 7 天, 近 30 天]
         var notices: [Notice]
     }
@@ -2787,6 +2878,7 @@ struct UsagePanelModel: Equatable {
         var hitText: String      // "97% 命中" / "— 命中"（整数百分比；「—」= 窗口内无缓存读写证据）
         var inputText: String    // "输入196M"（Fmt.tokens）
         var isOverall: Bool      // 「整体」行恒置顶，不可展开
+        var hitRatio: Double? = nil   // 原始比率用于月相标尺。无证据时不绘制，区别于真实 0%。
     }
     /// v2 来源行：可展开的逐源汇总（id 为 ToolID.rawValue，控制器 expandedCacheSources 键）；
     /// models 为该源窗口内模型行（input 降序、input ≤ 0 已过滤），同模型跨源各自显示该源数字。
@@ -2796,6 +2888,7 @@ struct UsagePanelModel: Equatable {
         var hitText: String
         var inputText: String
         var models: [CacheRow]
+        var hitRatio: Double? = nil
     }
     /// 单窗口行集：「整体」行置顶不可展开；零用量源不出行；来源行按窗口 input 降序
     /// （tie 按 ToolID 固定序）；整体行与来源行分子分母同源装配。
@@ -2804,9 +2897,10 @@ struct UsagePanelModel: Equatable {
         var sources: [CacheSourceRow]
     }
     struct CacheSection: Equatable {
+        var scanComplete = true
         var periods: [CachePeriodRows] // [今日, 近 7 天, 近 30 天]；每段「整体」行恒置顶
-        /// 由六源快照对预计算三窗口行（v2 来源行结构）。分母复用现有聚合的各模型窗口 input
-        /// （与「用量情况」同源，不重算）；input ≤ 0 不进任何行（除零守卫，也不出行）；
+        /// 由各源快照对预计算三窗口行（v2 来源行结构）。分母复用现有聚合的各模型窗口 input
+        /// （与「本机用量」同源，不重算）；input ≤ 0 不进任何行（除零守卫，也不出行）；
         /// 窗口内 cache_read == 0 且 cache_creation == 0 → 「—」（区分「无缓存证据」与「0% 命中」）；
         /// 零用量源不显示行；来源行按窗口 input 降序（tie 按 ToolID 固定序）；
         /// 「整体」= 保留源合并（全来源全模型合计比值，全部模型无证据 → 同「—」规则），
@@ -2841,10 +2935,11 @@ struct UsagePanelModel: Equatable {
                     }
             }
             // 「—」规则：窗口内 cache_read 与 cache_creation 均为 0 → 「—」，区分「无缓存数据」与「0% 命中」
-            func hitText(_ read: Double, _ creation: Double, input: Double) -> String {
+            func hitRate(_ read: Double, _ creation: Double, input: Double) -> (text: String, ratio: Double?) {
                 guard read > 0 || creation > 0, input.isFinite, input > 0,
-                      read >= 0, read <= input else { return "— 命中" }
-                return "\(Int((read / input * 100).rounded()))% 命中"
+                      read >= 0, read <= input else { return ("— 命中", nil) }
+                let ratio = read / input
+                return ("\(Int((ratio * 100).rounded()))% 命中", ratio)
             }
             func overallRow(_ stat: TokenStat, _ cache: [String: [Double]]) -> CacheRow? {
                 let models = stat.models.filter { $0.value.input > 0 }
@@ -2856,9 +2951,9 @@ struct UsagePanelModel: Equatable {
                     totalRead += cacheValue[0]
                     totalCreation += cacheValue[1]
                 }
-                let overallHit = hitText(totalRead, totalCreation, input: totalInput)
-                return CacheRow(name: "整体", hitText: overallHit,
-                                inputText: "输入\(Fmt.tokens(totalInput))", isOverall: true)
+                let hit = hitRate(totalRead, totalCreation, input: totalInput)
+                return CacheRow(name: "整体", hitText: hit.text,
+                                inputText: "输入\(Fmt.tokens(totalInput))", isOverall: true, hitRatio: hit.ratio)
             }
             func sourceRow(_ window: SourceWindow) -> CacheSourceRow? {
                 // 嵌套模型行：input 降序（tie 按模型名）；input ≤ 0 不进任何行
@@ -2875,15 +2970,16 @@ struct UsagePanelModel: Equatable {
                     totalInput += value.input
                     totalRead += cacheValue[0]
                     totalCreation += cacheValue[1]
-                    let modelHit = hitText(cacheValue[0], cacheValue[1], input: value.input)
+                    let modelHit = hitRate(cacheValue[0], cacheValue[1], input: value.input)
                     modelRows.append(CacheRow(name: TokenAggregator.modelDisplayName(model),
-                                              hitText: modelHit,
-                                              inputText: "输入\(Fmt.tokens(value.input))", isOverall: false))
+                                              hitText: modelHit.text,
+                                              inputText: "输入\(Fmt.tokens(value.input))", isOverall: false,
+                                              hitRatio: modelHit.ratio))
                 }
-                let sourceHit = hitText(totalRead, totalCreation, input: totalInput)
+                let sourceHit = hitRate(totalRead, totalCreation, input: totalInput)
                 return CacheSourceRow(id: window.id.rawValue, name: window.id.displayName,
-                                      hitText: sourceHit, inputText: "输入\(Fmt.tokens(totalInput))",
-                                      models: modelRows)
+                                      hitText: sourceHit.text, inputText: "输入\(Fmt.tokens(totalInput))",
+                                      models: modelRows, hitRatio: sourceHit.ratio)
             }
             var periods: [CachePeriodRows] = []
             for index in 0..<3 {
@@ -2909,11 +3005,12 @@ struct UsagePanelModel: Equatable {
     var planName: String?        // 套餐名标签（缺失隐藏）
     var accountLine: String?     // 头部账号行（CodexUsage 同款布局：标题行下一行账号信息）
     var quotas: [Quota]
-    var usage: TokenSection      // 用量情况：合并本机全部来源，口径见 docs/DEVELOPMENT.md
-    var brief: BriefSection      // 用量简析：近 30 天日图 + 较昨日/较前 7 天
+    var usage: TokenSection      // 本机用量：合并本机全部来源，口径见 docs/DEVELOPMENT.md
+    var brief: BriefSection      // 每日趋势 · 本机：近 30 天日图 + 较昨日/较前 7 天
     var tools: ToolsSection      // 工具明细：逐来源占比
     var cache: CacheSection = CacheSection(periods: [])   // 缓存命中：三窗口预计算行（分子分母同源装配）
     var history: QuotaCycleSnapshot   // 额度周期回顾：typed 快照，视图不读磁盘/网络/凭据
+    var historyResetElapsed = false   // 只比较跨过重置点的状态变化，不让时钟使每次面板刷新都重建。
     var notices: [Notice]
     var version: String
     var refreshItem: NSMenuItem
@@ -2922,8 +3019,23 @@ struct UsagePanelModel: Equatable {
     /// 自动 10s 轮询不置位；sevenDayErrorLine = 7 天额度失败行（含「最后成功」原文，
     /// 与额度卡 notice 同源），nil = 无失败。
     var quotaLastOKText: String = ""
+    /// 手动操作实际在飞：从首次点击起立即为 true，用于防重入和完成回执。
     var refreshInFlight: Bool = false
+    /// 约 0.2 秒后才为 true；底栏仅据此切换“刷新中…”，快速完成不闪屏。
+    var refreshBusyVisible: Bool = false
     var sevenDayErrorLine: String?
+    var loginRequired = false
+    var scanningLocalUsage = false
+
+    /// 到期等待、部分成功和真实零余额仍按窗口分行展示。
+    var quotaPlaceholder: String? {
+        guard !quotas.isEmpty,
+              quotas.allSatisfy({ $0.remainingRatio == nil && $0.resetPresentation?.phase != .elapsed }) else { return nil }
+        if loginRequired { return "请先登录 Kimi 桌面端，再点下方刷新。" }
+        if quotas.allSatisfy({ $0.notices.isEmpty }) { return "正在读取账号额度…" }
+        if quotas.allSatisfy({ !$0.notices.isEmpty }) { return "暂时无法读取额度，请稍后刷新。" }
+        return nil
+    }
 
     /// 等值比较（供面板展开期间「无变化跳过重建」使用，L1 半项）。
     /// 模型树全量核查过：嵌套类型均为纯值语义（无 NSObject/NSView/class 字段），
@@ -2945,11 +3057,79 @@ struct UsagePanelModel: Equatable {
             && lhs.tools == rhs.tools
             && lhs.cache == rhs.cache
             && lhs.history == rhs.history
+            && lhs.historyResetElapsed == rhs.historyResetElapsed
             && lhs.notices == rhs.notices
             && lhs.version == rhs.version
             && lhs.quotaLastOKText == rhs.quotaLastOKText
             && lhs.refreshInFlight == rhs.refreshInFlight
+            && lhs.refreshBusyVisible == rhs.refreshBusyVisible
             && lhs.sevenDayErrorLine == rhs.sevenDayErrorLine
+            && lhs.loginRequired == rhs.loginRequired
+            && lhs.scanningLocalUsage == rhs.scanningLocalUsage
+    }
+}
+
+// MARK: - 仅面板展示副本：脱敏、失败汇总与刷新回执（不修改真实账号/凭据模型）
+
+extension UsagePanelModel {
+    func hidingAccountInfo() -> Self {
+        var display = self
+        if accountLine != nil { display.accountLine = "当前账号" }
+        return display
+    }
+
+    var refreshFailures: [String] {
+        func errors(_ notices: [Notice]) -> [String] { notices.filter { $0.level == .error }.map(\.text) }
+        var rows = (loginRequired ? [] : quotas).flatMap { quota in errors(quota.notices).map { "\(quota.title) · \($0)" } }
+        rows += errors(notices)
+        rows += errors(usage.notices).map { "本机用量 · \($0)" }
+        rows += errors(brief.notices).map { "每日趋势 · 本机 · \($0)" }
+        rows += errors(tools.notices).map { "工具明细 · \($0)" }
+        var unique: [String] = []
+        for row in rows where !unique.contains(row) { unique.append(row) }
+        return unique
+    }
+
+    func summarizingFailures() -> Self {
+        var display = self
+        func compact(_ notices: [Notice]) -> [Notice] {
+            guard notices.contains(where: { $0.level == .error }) else { return notices }
+            var kept = notices.filter { $0.level != .error }
+            if !kept.contains(where: { $0.level == .warning }) {
+                kept.append(Notice(text: "未更新", level: .warning))
+            }
+            return kept
+        }
+        display.quotas = quotas.map { value in
+            var copy = value
+            if let shortText = value.notices.first(where: { $0.level == .error })?.shortText,
+               !value.notices.contains(where: { $0.level == .warning }) {
+                copy.notices = [Notice(text: shortText, level: .warning, shortText: shortText)]
+            } else {
+                copy.notices = compact(value.notices)
+            }
+            return copy
+        }
+        display.usage.notices = compact(usage.notices)
+        display.brief.notices = compact(brief.notices)
+        display.tools.notices = compact(tools.notices)
+        display.notices = compact(notices)
+        return display
+    }
+
+    static func refreshWindows(_ quotas: [Quota]) -> [KimiPanelRefreshResult.Window] {
+        quotas.map { quota in
+            KimiPanelRefreshResult.Window(
+                title: quota.title,
+                remaining: quota.remainingRatio.map(Fmt.quotaPct),
+                valid: quota.remainingRatio != nil && quota.notices.isEmpty
+                    && quota.resetPresentation?.phase != .elapsed)
+        }
+    }
+
+    func refreshResult(from before: [Quota]) -> KimiPanelRefreshResult? {
+        guard refreshFailures.isEmpty else { return nil }
+        return KimiPanelRefreshResult.comparing(Self.refreshWindows(before), Self.refreshWindows(quotas))
     }
 }
 
@@ -2981,7 +3161,7 @@ enum PanelAccent: Equatable {
     }
 }
 
-private enum PanelUI {
+enum PanelUI {
     static func stack(orientation: NSUserInterfaceLayoutOrientation = .vertical,
                       alignment: NSLayoutConstraint.Attribute = .width,
                       spacing: CGFloat = 8) -> NSStackView {
@@ -3016,7 +3196,7 @@ private enum PanelUI {
         label.font = monospacedDigits
             ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
             : NSFont.systemFont(ofSize: size, weight: weight)
-        label.textColor = color
+        label.textColor = color == .secondaryLabelColor ? KimiPanelMaterial.secondary : color
         label.maximumNumberOfLines = wrapping ? 0 : 1
         label.cell?.lineBreakMode = wrapping ? .byWordWrapping : .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -3064,43 +3244,24 @@ private enum PanelUI {
         }
     }
 
-    /// 卡片统一头部：图标固定 14pt，标题统一 13pt semibold，尾部依次放入 accessory 视图。
-    /// 四张可见卡片（额度 / 用量情况 / 用量简析 / 工具明细）与重置卡、Tibo 共用，保证头部一致。
+    /// 卡片统一头部：图标固定 14pt，标题统一 12pt semibold，尾部依次放入 accessory 视图。
+    /// 不折叠的额度标题与可折叠的 KimiSectionHeading 使用相同的间距和字号。
     static func cardHeader(icon: String, iconColor: NSColor = PanelAccent.codex.color, title: String,
                            trailing: [NSView] = []) -> NSStackView {
-        let header = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
+        let header = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
         header.addArrangedSubview(PanelUI.symbol(icon, size: 14, color: iconColor))
-        header.addArrangedSubview(PanelUI.label(title, size: 13, weight: .semibold, wrapping: false))
+        header.addArrangedSubview(PanelUI.label(title, size: 12, weight: .semibold, wrapping: false))
         header.addArrangedSubview(PanelUI.spacer())
         for view in trailing { header.addArrangedSubview(view) }
         return header
     }
 
-    /// 共享折叠箭头：同一 SF Symbol（chevron.up/down）、同一配置与 secondary 色。
-    /// 曾出现的"浅色下用量情况箭头偏粗偏蓝"实际是首卡片箭头拿到初始第一响应者、
-    /// 被焦点强调染成品牌蓝（已在弹出时清初始焦点修复）；箭头本身仍统一走本工厂。
-    static func disclosureToggle(expanded: Bool, section: String,
-                                 target: AnyObject?, action: Selector?) -> NSButton {
-        let name = expanded ? "chevron.up" : "chevron.down"
-        let image = NSImage(systemSymbolName: name,
-                            accessibilityDescription: expanded ? "折叠\(section)" : "展开\(section)")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .regular))
-        let toggle = NSButton(image: image ?? NSImage(), target: target, action: action)
-        toggle.isBordered = false
-        toggle.contentTintColor = .secondaryLabelColor
-        toggle.toolTip = expanded ? "折叠" : "展开"
-        toggle.setAccessibilityLabel(expanded ? "折叠\(section)" : "展开\(section)")
-        toggle.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        toggle.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        return toggle
-    }
 }
 
 /// 面板背景样式（头部「背景样式」菜单的三选一）：
 /// - solid：自绘纯色层（PanelSolidBackgroundView，opacity=1）
-/// - liquidGlass：macOS 26+ 隐藏全部自绘背景层，露出新 SDK 原生 NSPopover chrome（液态玻璃）；
-///   不引入 NSGlassEffectView / NSPanel。旧系统菜单项禁用，存储值渲染降级为 classicMaterial。
-/// - classicMaterial：仅显示现有 NSVisualEffectView(.popover)（经典毛玻璃）
+/// - liquidGlass：macOS 26+ 原生 Popover 背景与逐卡玻璃，旧系统降级为经典毛玻璃。
+/// - classicMaterial：NSVisualEffectView(.popover) 加中性遮罩降低桌面透色。
 /// 持久化使用单个 UserDefaults key；缺省与非法值一律回退 solid。
 enum PanelBackgroundStyle: String, CaseIterable {
     case solid
@@ -3166,12 +3327,11 @@ enum PanelBackgroundStyleStore {
 }
 
 final class PanelSolidBackgroundView: NSView {
-    // 取消历史 0.9 混合：solid 档就是全不透明纯色；毛玻璃需求走 classicMaterial 档。
-    var opacity: CGFloat = 1 { didSet { needsDisplay = true } }
+    var moon = false { didSet { if oldValue != moon { needsDisplay = true } } }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(opacity).cgColor
+            layer?.backgroundColor = (moon ? MoonPalette.paper : KimiPanelMaterial.canvas).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -3186,8 +3346,56 @@ final class PanelActionButton: NSButton {
         /// 底栏版本胶囊专用视觉态（常驻 6% / hover 12%），只影响该按钮，
         /// 不改动其他按钮的普通 hover 分支（0/8%）。
         case pillNeutral
-        /// 底栏数据刷新胶囊：主题蓝浅底（常驻 18% / hover 28%），文字/icon 前景色为 accent。
+        case moonHeader
+        /// 轻量操作：蓝色浅底，悬停时加深。
         case accentSubtle
+    }
+
+    /// 经典版在底栏保留原胶囊，月相版在固定页眉展示同一版本、更新状态和检查入口。
+    static func versionButton(model: UsagePanelModel, target: AnyObject?, moon: Bool) -> PanelActionButton {
+        let shortVersion = model.version.hasPrefix("版本 ")
+            ? String(model.version.dropFirst("版本 ".count)) : model.version
+        let version = PanelActionButton()
+        version.style = moon ? .moonHeader : .pillNeutral
+        version.target = target
+        version.action = #selector(UsagePanelController.requestUpdateCheck)
+        version.isBordered = false
+        version.setButtonType(.momentaryChange)
+        (version.cell as? NSButtonCell)?.highlightsBy = []
+        version.cell?.wraps = false   // 单行硬保证：wrap 布局会把内部 title field 撑出边界、破坏单行居中
+        version.wantsLayer = true
+        version.layer?.cornerRadius = 12
+        version.alignment = .center
+        // attributedTitle 不吃 button.alignment：富文本按字符串自身段落属性排版（缺省左对齐），
+        // 显式居中段落才能保证胶囊左右 padding 对称
+        let versionParagraph = NSMutableParagraphStyle()
+        versionParagraph.alignment = .center
+        version.attributedTitle = NSAttributedString(string: shortVersion, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: moon ? MoonPalette.mist : NSColor.labelColor,
+            .paragraphStyle: versionParagraph])
+        if !moon { version.toolTip = "\(BuildInfo.version) · 点击检查更新" }
+        version.setAccessibilityLabel("\(model.version)，点击检查更新")
+        if moon { version.setAccessibilityHelp(BuildInfo.version) }
+        version.identifier = NSUserInterfaceItemIdentifier(moon ? "PanelRole.header.version" : "PanelRole.footer.version")
+        version.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        version.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(version.attributedTitle.size().width) + (moon ? 14 : 24)).isActive = true
+        // 更新圆点：钉挂胶囊右上（top/trailing −2，可越界 2pt），有可用更新才显示；
+        // 纯展示不截获点击（PanelActionButton.hitTest 承接整个胶囊区域）
+        let dot = PanelAccentDotView()
+        dot.moon = moon
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3
+        dot.layer?.masksToBounds = true
+        dot.isHidden = model.updateItem == nil
+        version.addSubview(dot)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+            dot.topAnchor.constraint(equalTo: version.topAnchor, constant: -2),
+            dot.trailingAnchor.constraint(equalTo: version.trailingAnchor, constant: -2)])
+        return version
     }
 
     var menuItem: NSMenuItem?
@@ -3207,8 +3415,12 @@ final class PanelActionButton: NSButton {
                     : NSColor.clear).cgColor
             case .pillNeutral:
                 layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovered ? 0.12 : 0.06).cgColor
+            case .moonHeader:
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(hovered && isEnabled ? 0.11 : 0).cgColor
             case .accentSubtle:
-                layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(hovered ? 0.28 : 0.18).cgColor
+                layer?.backgroundColor = PanelAccent.codex.color.withAlphaComponent(hovered && isEnabled ? 0.22 : 0.13).cgColor
+                layer?.cornerCurve = .continuous
+                layer?.cornerRadius = identifier?.rawValue == "PanelRole.footer.refresh" ? 14 : 8
             }
         }
     }
@@ -3236,10 +3448,11 @@ final class PanelActionButton: NSButton {
 /// 即时刷新；纯展示不参与命中——PanelActionButton.hitTest 对 bounds 内点一律返回按钮自身，
 /// 圆点不会截获点击（点击区域保持整个胶囊）。
 final class PanelAccentDotView: NSView {
+    var moon = false
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PanelAccent.codex.color.cgColor
+            layer?.backgroundColor = (moon ? MoonPalette.gold : PanelAccent.codex.color).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -3270,13 +3483,18 @@ class PanelCardView: NSView {
     static let verticalInset: CGFloat = 10
 
     let contentStack = PanelUI.stack(spacing: 4)
+    let surface = KimiCardSurface(frame: .zero)
 
     init(padding: CGFloat? = nil) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = 14
-        layer?.borderWidth = 0.5
+        layer?.cornerRadius = KimiPanelMaterial.radius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
+        surface.frame = bounds
+        surface.autoresizingMask = [.width, .height]
+        addSubview(surface)
         let horizontalPadding = padding ?? Self.contentInset
         let verticalPadding = padding ?? Self.verticalInset
         addSubview(contentStack)
@@ -3295,71 +3513,75 @@ class PanelCardView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.035).cgColor
-            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
-        }
-    }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
 }
 
 final class PanelHeaderView: NSView {
     /// 标题行右侧「面板设置」按钮（无 target/action 时为 nil）。
     private(set) var panelSettingsButton: NSButton?
     /// settingsTarget/settingsAction：标题行右侧 ⚙ 统一面板设置入口（生产由 UsagePanelController 注入）。
-    init(model: UsagePanelModel, settingsTarget: AnyObject? = nil, settingsAction: Selector? = nil) {
+    init(model: UsagePanelModel, settingsTarget: AnyObject? = nil, settingsAction: Selector? = nil, moon: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         // 最外层一行：icon + 标题区 + 弹性间隔 + 面板设置按钮（24×24）。
         // 按钮固定在 header trailing，套餐文字长短只影响中间标题区。
-        let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 12)
+        let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
         let icon = NSImageView(image: NSApp.applicationIconImage)
         icon.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             icon.widthAnchor.constraint(equalToConstant: 32),
             icon.heightAnchor.constraint(equalToConstant: 32)
         ])
-        row.addArrangedSubview(icon)
+        if !moon { row.addArrangedSubview(icon) }
         let titles = PanelUI.stack(spacing: 2)
         titles.alignment = .leading
-        let titleRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let title = PanelUI.label(model.title, size: 15, weight: .semibold, wrapping: false)
+        let titleRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+        let title = PanelUI.label(moon ? "Kimi" : model.title, size: moon ? 19 : 15, weight: .semibold,
+                                  color: moon ? .white : .labelColor, wrapping: false)
         // 标题与套餐都完整保留；横向空间不足时只压缩下方账号行，避免刷新后标题被截断。
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
         titleRow.addArrangedSubview(title)
         if let plan = model.planName, !plan.isEmpty {
-            let tag = PlanTagView(text: plan)
-            tag.toolTip = plan
+            let tag: NSView
+            if moon {
+                let field = PanelUI.label(" ·  " + plan, size: 11.5, color: MoonPalette.mist, wrapping: false)
+                field.allowsExpansionToolTips = true
+                tag = field
+            } else {
+                tag = PlanTagView(text: plan)
+                tag.toolTip = plan
+            }
             tag.setAccessibilityLabel("套餐 \(plan)")
             titleRow.addArrangedSubview(tag)
         }
         PanelUI.addFullWidth(titleRow, to: titles)
         if let accountLine = model.accountLine, !accountLine.isEmpty {
-            // 单行截断（同 PlanTag 惯例）：超长昵称不得换行撑高固定头部；全名进 toolTip
-            let accountLabel = PanelUI.label(accountLine, size: 11, color: .secondaryLabelColor, wrapping: false)
-            accountLabel.toolTip = accountLine
+            // 长昵称不换行，截断展开也只使用当前面板已处理过的账号文字。
+            let accountLabel = PanelUI.label(accountLine, size: 11, color: moon ? MoonPalette.mist : KimiPanelMaterial.secondary, wrapping: false)
+            accountLabel.setPanelTextHelp(accountLine, moon: moon)
             PanelUI.addFullWidth(accountLabel, to: titles)
         }
         row.addArrangedSubview(titles)
         row.addArrangedSubview(PanelUI.spacer())
+        if moon {
+            let version = PanelActionButton.versionButton(model: model, target: settingsTarget, moon: true)
+            row.addArrangedSubview(version)
+            row.setCustomSpacing(3, after: version)
+        }
         if let settingsTarget, let settingsAction {
             // 右上角 ⚙ 设置入口（PanelActionButton 自带 hover 底）：image-only、24×24 +
             // cornerRadius 12 = 圆形 hover 底。target/action 直连 showPanelSettingsMenu，
             // 不经 performAction（menuItem 为 nil 的按钮走按钮自身 target/action，见其兜底）。
             let settingsButton = PanelActionButton()
+            if moon { settingsButton.style = .moonHeader }
             settingsButton.isBordered = false
             settingsButton.setButtonType(.momentaryChange)
             (settingsButton.cell as? NSButtonCell)?.highlightsBy = []
             settingsButton.image = NSImage(systemSymbolName: "gearshape",
                                            accessibilityDescription: "面板设置")?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: moon ? 13 : 11, weight: .medium))
             settingsButton.imagePosition = .imageOnly
-            settingsButton.contentTintColor = .secondaryLabelColor
+            settingsButton.contentTintColor = moon ? MoonPalette.mist : KimiPanelMaterial.secondary
+            settingsButton.identifier = NSUserInterfaceItemIdentifier("PanelRole.header.settings")
             settingsButton.target = settingsTarget
             settingsButton.action = settingsAction
             settingsButton.wantsLayer = true
@@ -3437,99 +3659,376 @@ final class PlanTagView: NSView {
 }
 
 final class QuotaProgressView: NSView {
-    var remaining: Int? { didSet { needsLayout = true; needsDisplay = true } }
-    private let fill = CALayer()
+    static let trackHeight: CGFloat = 8
+    // 轨道上下各留 5pt，下方 3pt 间距 + 2pt 差值线。交互不改变行高。
+    static let canvasHeight: CGFloat = 18
+    static let markerHeight: CGFloat = 14
+    static let markerWidth: CGFloat = 4
+    static let dotDiameter: CGFloat = 3.2
 
-    init(remaining: Int?) {
-        self.remaining = remaining
+    private let remainingRatio: Double?
+    private let pace: QuotaPace?
+    private let muted: Bool
+    fileprivate let comparison: QuotaOverview.Comparison?
+    private let track = CALayer()
+    private let fill = CALayer()
+    private let paceMarker = CALayer()
+    private let gapLine = CALayer()
+    fileprivate var comparisonColor: NSColor {
+        guard let comparison, comparison.difference != 0 else { return .labelColor }
+        if comparison.difference > 0 { return RemainingColorTier.green.color() }
+        return NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return RemainingColorTier.orange.color(for: appearance)
+            }
+            return NSColor(srgbRed: 0.78, green: 0.36, blue: 0.17, alpha: 1)
+        }
+    }
+    private let dots: [(base: CALayer, overlay: CALayer)]
+    private var hovered = false { didSet { reportInteraction() } }
+    private var focused = false { didSet { reportInteraction() } }
+    private(set) var showsComparison = false
+    var onInteraction: ((Bool) -> Void)?
+
+    init(remainingRatio: Double?, pace: QuotaPace?, divisions: Int, muted: Bool = false,
+         comparison: QuotaOverview.Comparison? = nil) {
+        self.remainingRatio = remainingRatio
+        self.pace = pace
+        self.muted = muted
+        self.comparison = muted ? nil : comparison
+        let count = max(1, divisions)
+        dots = (1..<count).map { _ in
+            let base = CALayer()
+            base.cornerRadius = Self.dotDiameter / 2
+            base.masksToBounds = true
+            let overlay = CALayer()
+            base.addSublayer(overlay)
+            return (base, overlay)
+        }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = 4
-        layer?.masksToBounds = true
-        fill.cornerRadius = 4
-        layer?.addSublayer(fill)
-        heightAnchor.constraint(equalToConstant: 8).isActive = true
+        focusRingType = .default
+        // 竖线可在 0%/100% 端点完整显示，不能用轨道圆角裁掉。
+        layer?.masksToBounds = false
+        track.cornerRadius = Self.trackHeight / 2
+        track.masksToBounds = true
+        fill.cornerRadius = Self.trackHeight / 2
+        track.addSublayer(fill)
+        dots.forEach { track.addSublayer($0.base) }
+        layer?.addSublayer(track)
+        paceMarker.cornerRadius = 1
+        paceMarker.borderWidth = 1
+        if pace != nil { layer?.addSublayer(paceMarker) }
+        gapLine.cornerRadius = 1
+        gapLine.isHidden = true
+        if self.comparison != nil { layer?.addSublayer(gapLine) }
+        heightAnchor.constraint(equalToConstant: Self.canvasHeight).isActive = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var acceptsFirstResponder: Bool { comparison != nil }
+
+    override func becomeFirstResponder() -> Bool {
+        guard acceptsFirstResponder, super.becomeFirstResponder() else { return false }
+        focused = true
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        focused = false
+        return true
+    }
+
+    override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 0, dy: 2) }
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 6, yRadius: 6).fill()
+    }
+
+    func setRowHovered(_ value: Bool) { hovered = value }
+
+    private func reportInteraction() {
+        let next = comparison != nil && (hovered || focused)
+        guard next != showsComparison else { return }
+        showsComparison = next
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layoutGapLine()
+        CATransaction.commit()
+        onInteraction?(next)
+    }
 
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
-            fill.backgroundColor = RemainingColorTier(remaining: remaining).color(for: effectiveAppearance).cgColor
+            track.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+            fill.backgroundColor = muted ? NSColor.tertiaryLabelColor.cgColor
+                : RemainingColorTier(remaining: Fmt.quotaTierPercent(remainingRatio)).color(for: effectiveAppearance).cgColor
+            // 对齐 Codex/GLM：label 实芯 + windowBackground 1pt 外缘，跨轨道与填充保持可辨。
+            gapLine.backgroundColor = comparisonColor.cgColor
+            paceMarker.backgroundColor = NSColor.labelColor.cgColor
+            paceMarker.borderColor = NSColor.windowBackgroundColor.cgColor
+
+            // 灰轨上用深色点，彩色或过期灰填充上用浅色点；深色外观反转。
+            // overlay 按填充边缘裁切，因此圆点跨界时两侧仍分别保持对比。
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let trackDot = (dark ? NSColor.white : NSColor.black).withAlphaComponent(0.35).cgColor
+            let fillDot = (dark ? NSColor.black : NSColor.white).withAlphaComponent(0.55).cgColor
+            for dot in dots {
+                dot.base.backgroundColor = trackDot
+                dot.overlay.backgroundColor = fillDot
+            }
         }
     }
     override func layout() {
         super.layout()
-        let value = CGFloat(max(0, min(100, remaining ?? 0))) / 100
+        let validRemaining = remainingRatio.flatMap {
+            $0.isFinite && (0...1).contains($0) ? CGFloat($0) : nil
+        }
+        let trackY = (bounds.height - Self.trackHeight) / 2
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * value, height: bounds.height)
+        track.frame = CGRect(x: 0, y: trackY, width: bounds.width, height: Self.trackHeight)
+        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * (validRemaining ?? 0),
+                            height: Self.trackHeight)
+        paceMarker.isHidden = pace == nil || bounds.width <= 0
+        if let pace {
+            // 以竖线中心在 [w/2, width-w/2] 内移动，0%/100% 都保留完整 4pt 宽度。
+            let travel = max(0, bounds.width - Self.markerWidth)
+            paceMarker.frame = CGRect(x: travel * CGFloat(pace.referenceRatio),
+                                      y: track.frame.midY - Self.markerHeight / 2,
+                                      width: Self.markerWidth, height: Self.markerHeight)
+        }
+        layoutGapLine()
+        layoutDots()
         CATransaction.commit()
+    }
+
+    private func layoutGapLine() {
+        // 用实际图层坐标而非百分比重算：参考线两端有半个线宽的内缩。
+        let end = track.frame.minX + fill.frame.maxX
+        let reference = paceMarker.frame.midX
+        guard showsComparison, let comparison, comparison.difference != 0,
+              !paceMarker.isHidden, bounds.width >= Self.markerWidth, end != reference else {
+            gapLine.isHidden = true
+            return
+        }
+        let y = isFlipped ? track.frame.maxY + 3 : track.frame.minY - 5
+        gapLine.frame = CGRect(x: min(end, reference), y: y, width: abs(end - reference), height: 2)
+        gapLine.isHidden = false
+    }
+
+    private func layoutDots() {
+        let diameter = Self.dotDiameter
+        let width = track.bounds.width
+        let y = (track.bounds.height - diameter) / 2
+        let fillEnd = fill.frame.maxX
+        let markerSpan = paceMarker.isHidden ? nil : paceMarker.frame.minX..<paceMarker.frame.maxX
+        for (index, dot) in dots.enumerated() {
+            let x = width * CGFloat(index + 1) / CGFloat(dots.count + 1)
+            let frame = CGRect(x: x - diameter / 2, y: y, width: diameter, height: diameter)
+            dot.base.frame = frame
+            let filledWidth = max(0, min(diameter, fillEnd - frame.minX))
+            dot.overlay.frame = CGRect(x: 0, y: 0, width: filledWidth, height: diameter)
+            // 参考线是更高优先级的信息；1pt 余量避免圆点贴边干扰线轮廓。
+            let paddedSpan = (frame.minX - 1)..<(frame.maxX + 1)
+            dot.base.isHidden = width <= 0 || markerSpan?.overlaps(paddedSpan) == true
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
     }
+
+    /// 图形本身不截获鼠标；整行 tracking 与 Tab 焦点仍可驱动原位说明。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    // 离线自检和原生预览共用真实图层几何，不用截图目测替代断言。
+    var gapFrameForTest: CGRect? { gapLine.isHidden ? nil : gapLine.frame }
+    var trackFrameForTest: CGRect { track.frame }
+    var fillFrameForTest: CGRect { fill.frame }
+    var fillColorForTest: CGColor? { fill.backgroundColor }
+    var dotLayersForTest: [(base: CALayer, overlay: CALayer)] { dots }
+    var markerFrameForTest: CGRect? { pace == nil ? nil : paceMarker.frame }
+    var markerBorderWidthForTest: CGFloat { paceMarker.borderWidth }
+    var markerColorsForTest: (background: CGColor?, border: CGColor?) {
+        (paceMarker.backgroundColor, paceMarker.borderColor)
+    }
 }
 
 final class QuotaWindowView: NSView {
+    let progress: QuotaProgressView
+    let title: String
+    let remainingLabel: NSTextField
+    private var tracking: NSTrackingArea?
+    private var resetLabel: NSTextField!
+    private(set) var warningLabel: NSTextField?
+    private static let titleWidth: CGFloat = 38
+    private static let valueWidth: CGFloat = 42
+
     init(model: UsagePanelModel.Quota) {
+        let muted = model.resetPresentation?.phase == .elapsed || model.notices.contains { $0.level != .info }
+        self.title = model.title
+        let remainingColor: NSColor = muted ? .secondaryLabelColor : NSColor(name: nil) { appearance in
+            RemainingColorTier(remaining: model.remaining).color(for: appearance)
+        }
+        remainingLabel = PanelUI.label(Fmt.quotaPct(model.remainingRatio),
+            size: 14, weight: .semibold, color: remainingColor,
+            wrapping: false, monospacedDigits: true)
+        progress = QuotaProgressView(remainingRatio: model.remainingRatio, pace: model.pace,
+            divisions: model.divisions, muted: muted, comparison: model.comparison)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let root = PanelUI.stack(spacing: 4)
+        let root = PanelUI.stack(spacing: 2)
         let main = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
+        main.heightAnchor.constraint(equalToConstant: 24).isActive = true
         let shortTitle = model.title.replacingOccurrences(of: "窗口", with: "")
         let title = PanelUI.label(shortTitle, size: 12, weight: .semibold, wrapping: false)
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
-        title.widthAnchor.constraint(equalToConstant: 43).isActive = true
+        title.widthAnchor.constraint(equalToConstant: Self.titleWidth).isActive = true
         main.addArrangedSubview(title)
-        let remainingColor = NSColor(name: nil) { appearance in
-            RemainingColorTier(remaining: model.remaining).color(for: appearance)
-        }
-        let remaining = PanelUI.label(Fmt.pct(model.remainingRatio),
-            size: 14, weight: .semibold, color: remainingColor,
+        remainingLabel.alignment = .right
+        remainingLabel.widthAnchor.constraint(equalToConstant: Self.valueWidth).isActive = true
+        main.addArrangedSubview(remainingLabel)
+        let spacer = PanelUI.spacer()
+        main.addArrangedSubview(spacer)
+        main.setCustomSpacing(2, after: remainingLabel)
+        main.setCustomSpacing(0, after: spacer)
+        let approaching = model.resetPresentation?.phase == .approaching
+        let issue = model.notices.first(where: { $0.level == .warning })?.shortText
+        let normalTint: NSColor = approaching ? PanelAccent.codex.color : .secondaryLabelColor
+        let reset = PanelUI.label(issue ?? model.resetDisplayText, size: issue == nil ? 12 : 11,
+            weight: approaching ? .semibold : .regular,
+            color: issue == nil ? normalTint : RemainingColorTier.orange.color(),
             wrapping: false, monospacedDigits: true)
-        // 保留两位百分比时的对齐宽度；100% 按实际文字宽度扩展，避免百分号被截断。
-        remaining.widthAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
-        remaining.setContentHuggingPriority(.required, for: .horizontal)
-        remaining.setContentCompressionResistancePriority(.required, for: .horizontal)
-        main.addArrangedSubview(remaining)
-        let progress = QuotaProgressView(remaining: model.remaining)
-        progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
-        progress.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        main.addArrangedSubview(progress)
-        let reset = PanelUI.label(model.resetText, size: 12, weight: .semibold,
-            wrapping: false, monospacedDigits: true)
+        resetLabel = reset
+        reset.identifier = NSUserInterfaceItemIdentifier("quotaReset-\(model.title)")
         reset.alignment = .right
+        reset.toolTip = model.resetOriginalText
+        reset.setAccessibilityLabel(model.resetPresentation?.phase == .elapsed
+            ? "\(model.resetDisplayText)，原定 \(model.resetOriginalText)" : model.resetOriginalText)
+        if let issue { reset.setAccessibilityLabel(issue + "，" + model.resetOriginalText) }
         reset.setContentHuggingPriority(.required, for: .horizontal)
         reset.setContentCompressionResistancePriority(.required, for: .horizontal)
         main.addArrangedSubview(reset)
         PanelUI.addFullWidth(main, to: root)
-        for notice in PanelUI.notices(model.notices) {
-            PanelUI.addFullWidth(notice, to: root)
+        PanelUI.addFullWidth(progress, to: root)
+
+        if let comparison = progress.comparison, comparison.needsWarning(reset: model.resetPresentation) {
+            // 紧张时重置时间与差值同时可见，悬停/聚焦仍会绘制差值线。
+            reset.toolTip = model.allowanceHelp
+            let warning = PanelUI.label(comparison.detail, size: 11, weight: .medium,
+                color: RemainingColorTier.red.color(), monospacedDigits: true)
+            warning.toolTip = model.allowanceHelp
+            PanelUI.addFullWidth(warning, to: root)
+            warningLabel = warning
+        } else if let comparison = progress.comparison {
+            let detail = comparison.detail
+            reset.toolTip = model.allowanceHelp
+            let normalText = reset.stringValue
+            let normalColor = reset.textColor
+            let normalFont = reset.font
+            let detailColor = progress.comparisonColor
+            let detailFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            progress.onInteraction = { [weak reset, weak main] active in
+                guard let reset else { return }
+                var text = active ? detail : normalText
+                if active, let main, main.bounds.width > 0 {
+                    let available = main.bounds.width - Self.titleWidth - Self.valueWidth - 12
+                    text = [detail, comparison.compactDetail].first {
+                        ($0 as NSString).size(withAttributes: [.font: detailFont]).width <= available
+                    } ?? comparison.status
+                }
+                reset.stringValue = text
+                reset.textColor = active ? detailColor : normalColor
+                reset.font = active ? detailFont : normalFont
+                reset.setAccessibilityLabel(active ? model.allowanceHelp : model.resetOriginalText)
+            }
+        }
+        if let paceDetail = model.paceDetail {
+            let help = model.comparison == nil ? paceDetail : model.allowanceHelp
+            toolTip = help
+            main.toolTip = help
+            progress.toolTip = help
+            progress.setAccessibilityElement(true)
+            progress.setAccessibilityRole(.staticText)
+            progress.setAccessibilityLabel("\(model.title)额度")
+            let spoken = [paceDetail, model.comparison?.detail,
+                          model.comparison == nil ? nil : "可用时长为按完整窗口计算的匀速估算"]
+                .compactMap { $0 }.joined(separator: "；")
+            progress.setAccessibilityValue(spoken)
+        }
+        if issue == nil {
+            for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
         }
         addSubview(root)
         PanelUI.pin(root, to: self)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        guard progress.acceptsFirstResponder else { return }
+        let area = NSTrackingArea(rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { progress.setRowHovered(true) }
+    override func mouseExited(with event: NSEvent) { progress.setRowHovered(false) }
+
+    var resetLabelForTest: NSTextField { resetLabel }
 }
 
-/// 三个额度窗口与各自异常状态组成一张完整卡片；单行布局、文案和语义色保持原样。
+/// 三个额度窗口与各自异常状态组成一张完整卡片；每窗上行为标题/余量/重置，下行为全宽进度条。
 final class QuotaSectionView: PanelCardView {
+    /// 手动刷新反馈只短暂强调实际变动的读数，不改变字体或行高。
+    func highlightChange(_ title: String) {
+        guard let row = contentStack.arrangedSubviews.compactMap({ $0 as? QuotaWindowView })
+                .first(where: { $0.title == title }) else { return }
+        Self.flash(row.remainingLabel)
+    }
+
+    static func flash(_ label: NSTextField) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              !CommandLine.arguments.contains("--visual-preview-reduce-motion") else { return }
+        label.wantsLayer = true
+        let flash = CABasicAnimation(keyPath: "backgroundColor")
+        label.effectiveAppearance.performAsCurrentDrawingAppearance {
+            flash.fromValue = PanelAccent.codex.color.withAlphaComponent(0.23).cgColor
+        }
+        flash.toValue = NSColor.clear.cgColor
+        flash.duration = 0.8
+        label.layer?.cornerRadius = 4
+        label.layer?.add(flash, forKey: "panel.refresh")
+    }
+
     init(quotas: [UsagePanelModel.Quota]) {
         super.init()
         contentStack.spacing = 6
-        // 卡片头部沿用共享头部工厂（14pt 图标 + 13pt 标题）；"重置时间"继续右对齐充当列头。
-        let resetLabel = PanelUI.label("重置时间", size: 10, color: .secondaryLabelColor, wrapping: false)
-        resetLabel.alignment = .right
-        let heading = PanelUI.cardHeader(icon: "stopwatch", title: KimiPanelCardID.quota.title, trailing: [resetLabel])
+        // 对齐 Codex/GLM：卡头不设置“重置时间”列头，仅在至少一窗有线时展示图例。
+        var trailing: [NSView] = []
+        if quotas.contains(where: { $0.pace != nil }) {
+            let legend = PanelUI.label("│ 匀速参考", size: 10, color: .secondaryLabelColor, wrapping: false)
+            legend.identifier = NSUserInterfaceItemIdentifier("QuotaHeader.paceLegend")
+            legend.toolTip = "参考线表示按剩余时间匀速使用时的剩余额度"
+            legend.setContentCompressionResistancePriority(.required, for: .horizontal)
+            trailing.append(legend)
+        }
+        let heading = PanelUI.cardHeader(icon: "stopwatch", title: KimiPanelCardID.quota.title, trailing: trailing)
         PanelUI.addFullWidth(heading, to: contentStack)
         for (index, quota) in quotas.enumerated() {
             let view = QuotaWindowView(model: quota)
             PanelUI.addFullWidth(view, to: contentStack)
-            if index < quotas.count - 1 { contentStack.setCustomSpacing(8, after: view) }
+            if index < quotas.count - 1 { contentStack.setCustomSpacing(6, after: view) }
         }
     }
 
@@ -3544,11 +4043,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     var onCheckUpdate: (() -> Void)?
     private var updateConfirmation: (tag: String, notes: String)?
     var onConfirmUpdate: ((String, String) -> Void)?
-    private var usageExpanded = true
-    private var briefExpanded = true
-    private var toolsExpanded = false
-    private var cacheExpanded = true     // 缓存命中：独立板块折叠，默认展开；与来源行展开态分离
-    private var historyExpanded = true   // 额度周期回顾：独立折叠，默认展开
+    // 五张内容卡的折叠状态统一存入 panelLayout；工具和缓存缺省收起。
+    private var usageExpanded: Bool { panelLayout.isExpanded(.usage) }
+    private var briefExpanded: Bool { showingMoonSummary || panelLayout.isExpanded(.brief) }
+    private var toolsExpanded: Bool { panelLayout.isExpanded(.tools) }
+    private var cacheExpanded: Bool { panelLayout.isExpanded(.cache) }
+    private var historyExpanded: Bool {
+        panelLayout.isExpanded(.history) && !(usesMoon && panelLayout.useMoonHistoryDefault)
+    }
     /// 额度周期回顾浏览状态：页锚点/固定选择/浏览窗口都在控制器，视图每次重建即销毁，
     /// 不能藏视图里。关闭重开与刷新保留本进程状态；重启进程回到默认（最新页、默认选择）；
     /// 凭据作用域切换由 AppDelegate 调 resetQuotaHistoryBrowsing() 整体重置。
@@ -3557,7 +4059,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var quotaHistoryRecordIDs: [UUID] = []
     private var toolPeriodIndex = 1   // 工具明细默认「7 天」（板块折叠状态独立于周期选择）
     private var cachePeriodIndex = 1  // 缓存命中默认「近 7 天」；in-memory 不落盘，对齐 toolPeriodIndex 现状
-    private var briefSelectedIndex: Int?   // 用量简析选中日（重建保留；nil = 最新一日）
+    private var briefSelectedIndex: Int?   // 旧索引仅作标签消失时的合理回退
+    private var briefSelectedLabel: String?
+    private var briefBaselineLabel: String?
     private var expandedUsageBuckets: Set<Int> = []
     /// 缓存命中卡来源行展开态（v2）：键为 ToolID.rawValue；in-memory 不落盘，模式对齐 expandedUsageBuckets
     private var expandedCacheSources: Set<String> = []
@@ -3585,14 +4089,69 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// 退出 KimiUsage（⚙ 设置菜单 ⌘Q）：语义在宿主（NSApp.terminate / preview 计数）；
     /// 未注入时菜单项点击静默（--self-test 的隔离控制器不退出进程）。
     var quitItemHandler: (() -> Void)?
-    // effect/solid 暴露为 internal：--self-test 断言背景层 hidden/opacity 用，生产路径仍只经 applyBackgroundStyle() 驱动。
+    // effect/solid 暴露为 internal：--self-test 断言背景层显隐及实际底色，生产路径只经 applyBackgroundStyle() 驱动。
     let effect = NSVisualEffectView()
     let solid = PanelSolidBackgroundView()
+    private let veil = KimiMaterialVeil(frame: .zero)
+    private var material = KimiPanelMaterial.solid
+    var previewIncreaseContrastOverride: Bool?
     private let headerContainer = NSView()
     private let footerContainer = NSView()
     private let scrollView = NSScrollView()
     private let stack = PanelUI.stack(spacing: 8)
     private var model: UsagePanelModel?
+    private var renderedModel: UsagePanelModel?
+    private var renderedLayout: KimiPanelLayout?
+    private var renderedCards: [KimiPanelCardID: NSView] = [:]
+    private(set) var design = KimiPanelDesign.classic
+    private var moonDetails = false
+    private var moonPinned: String?
+    private var classicPosition: KimiPanelReadingPosition?
+    fileprivate var usesMoon: Bool { design == .moon }
+    private var showingMoonContent: Bool {
+        usesMoon && !showingCardSettings && updateConfirmation == nil
+    }
+    fileprivate var showingMoonSummary: Bool { showingMoonContent && (!moonDetails || presentedByHover) }
+    /// 额度不可见且无错误详情入口时，底栏仍是查看 7 天失败原因的入口。
+    fileprivate var showsMoonFailureDetails: Bool {
+        guard showingMoonContent else { return false }
+        return displayedFailures.count > 1 || (visiblePanelCards.contains(.quota) && model?.quotaPlaceholder == nil)
+    }
+    fileprivate var canToggleMoonDetails: Bool {
+        // 明细中隐藏最后一张卡后，仍能返回概览。
+        showingMoonContent && (!showingMoonSummary || panelLayout.visibleOrder.contains { $0 != .quota })
+    }
+    /// 概览是一层展示，不向卡片偏好写入临时排序、显隐和开合。
+    private var visiblePanelCards: [KimiPanelCardID] {
+        showingMoonSummary ? [.quota, .brief] : panelLayout.visibleOrder(moon: usesMoon)
+    }
+
+    func loadDesign(_ value: KimiPanelDesign, details: Bool = false) {
+        design = value
+        moonDetails = details
+        needsRebuild = true
+    }
+
+    private var continuousDetails: Bool {
+        showingMoonContent && !showingMoonSummary
+    }
+    private var savedPosition: KimiPanelReadingPosition?
+    private var returnPosition: KimiPanelReadingPosition?
+    private var displayedFailures: [String] = []
+    private var showingFailures = false
+    private var initialQuotas: [UsagePanelModel.Quota]?
+    private var refreshReceipt: KimiPanelRefreshResult?
+    private var pendingHighlights: [String] = []
+    private var receiptDismissal: DispatchWorkItem?
+    /// hover 打开且尚未固定。此状态只影响展示副本与打开锚点，不进入底层账号模型。
+    var presentedByHover = false
+    private var hideAccountOnHover = PanelHoverPrivacyPreference.load()
+    private var activeDailyChart: DailyBarChartCanvas? {
+        renderedCards[.brief].flatMap { card in
+            allDescendants(card).compactMap { $0 as? DailyBarChartCanvas }.first
+        }
+    }
+    var displayedAccountLineForTest: String? { renderedModel?.accountLine }
     // 面板关闭时 update() 只存 model 不拆建视图，打开时一次性重建；
     // 打开期间同一轮刷新的多次 update 合并到下一个 runloop 只重排一次。
     private var needsRebuild = false
@@ -3600,6 +4159,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var localMonitor: Any?
     private var globalMonitor: Any?
     private weak var anchorButton: NSStatusBarButton?
+    private var resizePreviewAnchor: NSWindow?
     /// 悬停显示状态面板用：面板内容视图（跨开合复用，NSTrackingArea 装一次即可）。
     var hoverPanelView: NSView { contentController.view }
     /// 悬停显示状态面板用：popover 窗口屏幕矩形（关闭时为 nil）。
@@ -3649,6 +4209,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// --self-test 用：读取真实 footer 工厂创建的底栏子树（版本/刷新胶囊、更新时间标签；
     /// 退出按钮已移除，退出仅存 ⚙ 菜单）。
     var footerContainerForTest: NSView { footerContainer }
+    func containsReceiptForPreview(_ view: NSView, _ text: String) -> Bool {
+        allDescendants(view).contains { ($0 as? NSTextField)?.stringValue == text }
+    }
     /// --self-test 用：按指定面板宽度强制重建并布局内容栈，返回各行（几何/顺序断言用）。
     /// 面板保持关闭：不依赖屏幕、窗口或 Popover 展示路径。
     @discardableResult
@@ -3680,10 +4243,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         contentController.view = root
         configureContent()
         popover.contentViewController = contentController
-        // 仅 --visual-preview-hover-test 离线回归进程改用 applicationDefined：避免测试期间的
-        // 真实鼠标点击（用户正在用机）把 transient Popover 关掉造成时序断言误报；生产与普通预览不变
-        popover.behavior = CommandLine.arguments.contains("--visual-preview-hover-test")
-            ? .applicationDefined : .transient
+        // 自动截图或定时合成事件期间隔离真实桌面焦点变化；生产、菜单跟踪等仍为 transient。
+        let isolatedPreview = CommandLine.arguments.contains { arg in
+            ["--visual-preview-panel-test", "--visual-preview-hover-test", "--visual-preview-key-test",
+             "--visual-preview-test", "--visual-preview-moon-test"].contains(arg)
+                || arg.hasPrefix("--visual-preview-output=") || arg.hasPrefix("--visual-preview-popover-test=")
+        }
+        popover.behavior = isolatedPreview ? .applicationDefined : .transient
         popover.animates = false
         popover.delegate = self
         applyBackgroundStyle()
@@ -3723,6 +4289,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         solid.layer?.cornerRadius = 20
         solid.layer?.masksToBounds = true
         container.addSubview(solid)
+        veil.frame = container.bounds
+        veil.autoresizingMask = [.width, .height]
+        container.addSubview(veil)
+        for background in [container, effect, solid] { background.layer?.cornerCurve = .continuous }
 
         for view in [headerContainer, footerContainer] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -3764,27 +4334,78 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         ])
     }
 
+    private func presentation(_ raw: UsagePanelModel) -> UsagePanelModel {
+        let visible = presentedByHover && hideAccountOnHover ? raw.hidingAccountInfo() : raw
+        return visible.refreshFailures.count > 1 ? visible.summarizingFailures() : visible
+    }
+
+    fileprivate func invalidateRefreshFeedback() {
+        initialQuotas = nil
+        pendingHighlights = []
+        refreshReceipt = nil
+        receiptDismissal?.cancel()
+        receiptDismissal = nil
+    }
+
+    private func updateRefreshFeedback(previous: UsagePanelModel?, next: UsagePanelModel) {
+        guard isOpen else { return }
+        if !next.refreshFailures.isEmpty && !next.refreshInFlight { invalidateRefreshFeedback() }
+        if next.refreshInFlight && previous?.refreshInFlight != true {
+            invalidateRefreshFeedback()
+            initialQuotas = previous?.quotas
+        }
+        guard !next.refreshInFlight, previous?.refreshInFlight == true else { return }
+        defer { initialQuotas = nil }
+        guard let before = initialQuotas, let result = next.refreshResult(from: before) else { return }
+        refreshReceipt = result
+        if !showingCardSettings && updateConfirmation == nil { pendingHighlights = result.changedWindows }
+        let dismissal = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.refreshReceipt = nil
+            self.receiptDismissal = nil
+            if self.isOpen, let model = self.model { self.installChrome(model: self.presentation(model)) }
+        }
+        receiptDismissal = dismissal
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.9, execute: dismissal)
+    }
+
     func update(model: UsagePanelModel) {
         update(model: model, panelIsOpen: isOpen)
     }
 
     /// panelIsOpen 参数供离线自检绕过真实 popover 展示路径（面板无需真开即可断言等值跳过）。
     func update(model: UsagePanelModel, panelIsOpen: Bool) {
-        // 等值跳过（L1 半项）：面板展开期间新旧模型等值时只换存 model，不重排重建；
-        // 面板关闭路径行为不变（仍置 needsRebuild，重开时重建）。其余 UI 状态变化
-        // （更新消息/确认框/折叠/设置页）各有直接 refreshPanelLayout 路径，不经此处。
-        if panelIsOpen, let current = self.model, current == model {
-            self.model = model
+        let previous = self.model
+        let visible = presentation(model)
+        self.model = model
+        updateRefreshFeedback(previous: previous, next: model)
+
+        // 设置编辑器与长更新说明在后台刷新期间保持原视图和内部滚动位置；页头/底栏仍即时更新。
+        if panelIsOpen && (showingCardSettings || updateConfirmation != nil) {
+            installChrome(model: visible)
             return
         }
-        self.model = model
+        if panelIsOpen, renderedModel == visible, previous?.refreshFailures == model.refreshFailures,
+           previous?.refreshInFlight == model.refreshInFlight { return }
         if panelIsOpen {
             guard !layoutScheduled else { return }
             layoutScheduled = true
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.layoutScheduled = false
-                self.refreshPanelLayout()
+                guard !self.showingCardSettings, self.updateConfirmation == nil else {
+                    self.pendingHighlights = []
+                    return
+                }
+                self.refreshPanelLayout(reusingStableCards: true)
+                if let quota = self.renderedCards[.quota] as? QuotaSectionView {
+                    self.pendingHighlights.forEach { quota.highlightChange($0) }
+                } else if let quota = self.renderedCards[.quota] as? MoonQuotaSection {
+                    for reading in quota.readings where self.pendingHighlights.contains(reading.quota.title) {
+                        QuotaSectionView.flash(reading.valueLabel)
+                    }
+                }
+                self.pendingHighlights = []
             }
         } else {
             needsRebuild = true
@@ -3796,107 +4417,294 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     }
 
     private func installChrome(model: UsagePanelModel) {
+        let window = contentController.view.window
+        let focus = (window?.firstResponder as? NSView).flatMap { view in
+            view.isDescendant(of: headerContainer) || view.isDescendant(of: footerContainer) ? view.identifier : nil
+        }
         clear(container: headerContainer)
         clear(container: footerContainer)
 
         let header = PanelHeaderView(model: model, settingsTarget: self,
-                                     settingsAction: #selector(showPanelSettingsMenu(_:)))
+                                     settingsAction: #selector(showPanelSettingsMenu(_:)), moon: usesMoon)
         headerViewForTest = header
+        headerContainer.wantsLayer = true
+        headerContainer.layer?.backgroundColor = usesMoon ? MoonPalette.sky.cgColor : nil
+        solid.moon = usesMoon
         let headerLine = PanelUI.separator()
+        headerLine.isHidden = usesMoon
         headerContainer.addSubview(header)
         headerContainer.addSubview(headerLine)
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: 12),
-            header.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
+            header.topAnchor.constraint(equalTo: headerContainer.topAnchor, constant: usesMoon ? 13 : 12),
+            header.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: usesMoon ? 21 : 16),
             header.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16),
-            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            headerLine.topAnchor.constraint(equalTo: header.bottomAnchor, constant: usesMoon ? 6 : 12),
             headerLine.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 16),
             headerLine.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -16),
             headerLine.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor)
         ])
 
         let footerLine = PanelUI.separator()
-        let footer = PanelFooterView(model: model, updateMessage: updateMessage, target: self)
+        let footer = PanelFooterView(model: model, updateMessage: updateMessage,
+                                     refreshReceipt: refreshReceipt?.text, target: self)
         footerContainer.addSubview(footerLine)
         footerContainer.addSubview(footer)
         NSLayoutConstraint.activate([
             footerLine.topAnchor.constraint(equalTo: footerContainer.topAnchor),
-            footerLine.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: 16),
-            footerLine.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -16),
+            footerLine.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: usesMoon ? 21 : 16),
+            footerLine.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: usesMoon ? -21 : -16),
             footer.topAnchor.constraint(equalTo: footerLine.bottomAnchor, constant: 8),
             footer.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: 16),
             footer.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -16),
-            footer.bottomAnchor.constraint(equalTo: footerContainer.bottomAnchor, constant: -12)
+            footer.bottomAnchor.constraint(equalTo: footerContainer.bottomAnchor, constant: usesMoon ? -9 : -12)
         ])
+        if let focus, let replacement = (allDescendants(header) + allDescendants(footer)).first(where: { $0.identifier == focus }) {
+            window?.makeFirstResponder(replacement)
+        }
     }
 
-    private func addContentRow(_ view: NSView) {
-        stack.addArrangedSubview(view)
-        view.widthAnchor.constraint(equalToConstant: panelWidth - 32).isActive = true
+    private func addContentRow(_ view: NSView, at index: Int? = nil) {
+        (view as? PanelCardView)?.surface.apply(material)
+        (view as? MoonQuotaSection)?.applyContrast(material.increasedContrast)
+        if let index { stack.insertArrangedSubview(view, at: index) }
+        else { stack.addArrangedSubview(view) }
+        let width = view is MoonQuotaSection ? panelWidth : panelWidth - 32
+        if let constraint = view.constraints.first(where: {
+            ($0.firstItem as? NSView) === view && $0.firstAttribute == .width && $0.secondItem == nil
+        }) {
+            constraint.constant = width
+            constraint.isActive = true
+        } else {
+            view.widthAnchor.constraint(equalToConstant: width).isActive = true
+        }
     }
 
-    private func rebuildContent() {
-        guard let model = model else { return }
+    private func cardContent(_ id: KimiPanelCardID, unchangedFrom old: UsagePanelModel,
+                             to new: UsagePanelModel) -> Bool {
+        switch id {
+        case .quota: return old.quotas == new.quotas && old.loginRequired == new.loginRequired
+        case .usage: return old.usage == new.usage
+        case .brief: return old.brief == new.brief && old.scanningLocalUsage == new.scanningLocalUsage
+        case .history: return old.history == new.history && old.historyResetElapsed == new.historyResetElapsed
+        case .tools: return old.tools == new.tools
+        case .cache: return old.cache == new.cache
+        }
+    }
+
+    private func makeCard(_ id: KimiPanelCardID, model: UsagePanelModel) -> NSView {
+        let continuous = continuousDetails
+        func section(_ content: NSView, expanded: Bool) -> NSView {
+            if continuous { return MoonDetailSection(containing: content, expanded: expanded) }
+            return PanelCardView(containing: content)
+        }
+        switch id {
+        case .quota:
+            if let prompt = model.quotaPlaceholder {
+                let content = PanelUI.stack(spacing: 6)
+                PanelUI.addFullWidth(PanelUI.cardHeader(icon: "stopwatch", title: id.title), to: content)
+                PanelUI.addFullWidth(PanelUI.label(prompt, size: 12, color: .secondaryLabelColor), to: content)
+                return PanelCardView(containing: content)
+            }
+            if usesMoon, [QuotaPace.fiveHourDuration, QuotaPace.sevenDayDuration, QuotaPace.monthDuration]
+                .allSatisfy({ duration in model.quotas.contains { $0.windowDuration == duration } }) {
+                return MoonQuotaSection(quotas: model.quotas, pinned: moonPinned) { [weak self] in self?.moonPinned = $0 }
+            }
+            return QuotaSectionView(quotas: model.quotas)
+        case .usage:
+            let view = TokenSectionView(model: model.usage, expanded: usageExpanded,
+                expandedBuckets: expandedUsageBuckets, target: self, action: #selector(toggleUsage),
+                bucketAction: #selector(toggleUsageBucket(_:)), moonDetails: continuous)
+            return section(view, expanded: usageExpanded)
+        case .brief:
+            let selectedIndex = briefSelectedLabel.flatMap { label in
+                model.brief.days.firstIndex { $0.label == label }
+            } ?? briefSelectedIndex
+            if let baseline = briefBaselineLabel, !model.brief.days.contains(where: { day in
+                day.label == baseline && KimiDailyComparison.comparableAmount(day.reading) != nil
+            }) {
+                briefBaselineLabel = nil
+            }
+            let compact = showingMoonSummary
+            let seaLead = continuous && visiblePanelCards.starts(with: [.quota, .brief]) && model.quotaPlaceholder == nil
+            let pinnedDay = briefBaselineLabel.flatMap { baseline in
+                model.brief.days.firstIndex { $0.label == baseline }
+            }
+            let initialDay = compact ? pinnedDay : selectedIndex ?? (continuous ? pinnedDay : nil)
+            let view = DailyBriefSectionView(model: model.brief, expanded: briefExpanded,
+                selectedIndex: initialDay, baselineLabel: briefBaselineLabel,
+                target: self, action: #selector(toggleBrief),
+                onSelect: { [weak self, days = model.brief.days] index, label in
+                    let transient = compact || (continuous && days.indices.contains(index) && days[index].isToday)
+                    self?.briefSelectedIndex = transient ? nil : index
+                    self?.briefSelectedLabel = transient ? nil : label
+                },
+                onBaseline: { [weak self] label in self?.briefBaselineLabel = label }, compact: compact,
+                moonDetails: continuous, seaLead: seaLead, scanning: model.scanningLocalUsage)
+            if compact || seaLead {
+                return MoonDetailSection(containing: view, expanded: briefExpanded, followsQuota: true)
+            }
+            return section(view, expanded: briefExpanded)
+        case .history:
+            return section(makeQuotaHistoryView(model: model), expanded: historyExpanded)
+        case .tools:
+            let view = ToolBreakdownView(model: model.tools, periodIndex: toolPeriodIndex, expanded: toolsExpanded,
+                target: self, periodAction: #selector(toggleToolPeriod(_:)), toggleAction: #selector(toggleTools),
+                moonDetails: continuous)
+            return section(view, expanded: toolsExpanded)
+        case .cache:
+            let view = CacheSectionView(model: model.cache, periodIndex: cachePeriodIndex,
+                expanded: cacheExpanded, expandedSources: expandedCacheSources, target: self,
+                periodAction: #selector(toggleCachePeriod(_:)),
+                sourceAction: #selector(toggleCacheSource(_:)),
+                toggleAction: #selector(toggleCache),
+                toggleAllAction: #selector(toggleAllCacheSources(_:)), moonDetails: continuous)
+            return section(view, expanded: cacheExpanded)
+        }
+    }
+
+    private func rebuildContent(reusingStableCards: Bool = false, replacing changedCard: KimiPanelCardID? = nil) {
+        guard let raw = model else { return }
+        let model = presentation(raw)
+        displayedFailures = raw.refreshFailures
+        if displayedFailures.count < 2 { showingFailures = false }
+        let oldCards = renderedCards
+        let oldModel = renderedModel
+        let oldLayout = renderedLayout
+        let visibleCards = visiblePanelCards
+        if let pinned = moonPinned, !model.quotas.contains(where: { $0.title == pinned && $0.comparison != nil }) {
+            moonPinned = nil
+        }
+        // 被概览收起的本机卡片仍应能报告单项读取失败，含从正常刷新进入失败的那一帧。
+        let summaryError = showingMoonSummary && displayedFailures.count == 1
+            && (raw.usage.notices + raw.tools.notices).contains(where: { $0.level == .error })
+            ? displayedFailures.first : nil
+        let lunarFirst = usesMoon && visibleCards.first == .quota && model.quotaPlaceholder == nil
+            && !showingCardSettings && updateConfirmation == nil && model.updateItem == nil
+            && !UpdateProgressController.shared.isActive && displayedFailures.count < 2
+        let side: CGFloat = usesMoon && visibleCards.contains(.quota) && model.quotaPlaceholder == nil
+            && !showingCardSettings && updateConfirmation == nil ? 0 : 16
+        let grouped = continuousDetails && !visibleCards.isEmpty
+        stack.edgeInsets = NSEdgeInsets(top: lunarFirst ? 0 : 12, left: side,
+            bottom: grouped || showingMoonSummary ? 0 : 12, right: side)
+        stack.spacing = grouped || (showingMoonSummary && lunarFirst) ? 0 : 10
         installChrome(model: model)
+        // 正常轮询只替换变化的卡。未变的图表不离开 window，保留焦点、tracking 和临时选择。
+        if reusingStableCards, let oldModel, !model.scanningLocalUsage, !oldModel.scanningLocalUsage,
+           let oldLayout, oldLayout.visibleOrder(moon: usesMoon) == panelLayout.visibleOrder(moon: usesMoon),
+           !showingCardSettings,
+           updateConfirmation == nil, !UpdateProgressController.shared.isActive,
+           model.updateItem == nil, model.notices.isEmpty, displayedFailures.count < 2, summaryError == nil,
+           !oldCards.isEmpty, stack.arrangedSubviews.count == oldCards.count,
+           visibleCards.count == oldCards.count, visibleCards.allSatisfy({ oldCards[$0] != nil }) {
+            for (index, id) in visibleCards.enumerated()
+                where id == changedCard || oldLayout.isExpanded(id) != panelLayout.isExpanded(id)
+                   || !cardContent(id, unchangedFrom: oldModel, to: model) {
+                guard let old = oldCards[id] else { continue }
+                let card = makeCard(id, model: model)
+                stack.removeArrangedSubview(old)
+                old.removeFromSuperview()
+                addContentRow(card, at: index)
+                renderedCards[id] = card
+            }
+            renderedModel = model
+            renderedLayout = panelLayout
+            return
+        }
         for row in stack.arrangedSubviews {
             stack.removeArrangedSubview(row)
             row.removeFromSuperview()
         }
-        // 更新进行中：原按钮位置换成进度行（重开面板也在此恢复）；空闲时才显示更新按钮
+        renderedCards = [:]
+        // 更新说明独占内容区，避免说明下方冻结的旧额度在换号后继续可见。
+        if let confirmation = updateConfirmation, !showingCardSettings {
+            addContentRow(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes))
+            renderedModel = model
+            renderedLayout = panelLayout
+            stack.needsLayout = true
+            return
+        }
         if UpdateProgressController.shared.isActive {
             addContentRow(UpdateProgressRowView())
-        } else if let confirmation = updateConfirmation {
-            addContentRow(makeUpdateConfirmation(tag: confirmation.tag, notes: confirmation.notes))
         } else if let update = model.updateItem {
             let button = makeActionButton(update, .prominent)
             button.heightAnchor.constraint(equalToConstant: 30).isActive = true
             addContentRow(button)
         }
+        if displayedFailures.count > 1 && !showingCardSettings && updateConfirmation == nil {
+            addContentRow(makeFailureSummary())
+        }
         if showingCardSettings {
-            // 原位设置页：替换全部内容卡（页头/footer/更新行/notices 不动）
             addContentRow(PanelCardView(containing: makeCardSettingsEditor()))
             for notice in PanelUI.notices(model.notices) { addContentRow(notice) }
+            renderedModel = model
+            renderedLayout = panelLayout
             stack.needsLayout = true
             return
         }
-        // 卡片按用户布局（order/hidden）安装；全部隐藏时给明确空态与恢复入口
-        let visibleCards = panelLayout.visibleOrder
         if visibleCards.isEmpty {
             addContentRow(makeAllHiddenPlaceholder())
         } else {
-            for cardID in visibleCards {
-                switch cardID {
-                case .quota:
-                    addContentRow(QuotaSectionView(quotas: model.quotas))
-                case .usage:
-                    let usageView = TokenSectionView(model: model.usage, expanded: usageExpanded,
-                        expandedBuckets: expandedUsageBuckets, target: self, action: #selector(toggleUsage),
-                        bucketAction: #selector(toggleUsageBucket(_:)))
-                    addContentRow(PanelCardView(containing: usageView))
-                case .brief:
-                    let briefView = DailyBriefSectionView(model: model.brief, expanded: briefExpanded,
-                        selectedIndex: briefSelectedIndex, target: self, action: #selector(toggleBrief),
-                        onSelect: { [weak self] index in self?.briefSelectedIndex = index })
-                    addContentRow(PanelCardView(containing: briefView))
-                case .history:
-                    addContentRow(PanelCardView(containing: makeQuotaHistoryView(model: model)))
-                case .tools:
-                    let toolsView = ToolBreakdownView(model: model.tools, periodIndex: toolPeriodIndex, expanded: toolsExpanded,
-                        target: self, periodAction: #selector(toggleToolPeriod(_:)), toggleAction: #selector(toggleTools))
-                    addContentRow(PanelCardView(containing: toolsView))
-                case .cache:
-                    let cacheView = CacheSectionView(model: model.cache, periodIndex: cachePeriodIndex,
-                        expanded: cacheExpanded, expandedSources: expandedCacheSources, target: self,
-                        periodAction: #selector(toggleCachePeriod(_:)),
-                        sourceAction: #selector(toggleCacheSource(_:)),
-                        toggleAction: #selector(toggleCache),
-                        toggleAllAction: #selector(toggleAllCacheSources(_:)))
-                    addContentRow(PanelCardView(containing: cacheView))
+            var addedScanPrompt = false
+            for id in visibleCards {
+                // 首轮扫描完成前只占用第一张可见本机卡的位置。
+                if model.scanningLocalUsage, !showingMoonSummary, id != .quota, id != .history {
+                    if !addedScanPrompt {
+                        addContentRow(PanelCardView(containing: PanelUI.label("正在统计本机用量…", color: .secondaryLabelColor)))
+                        addedScanPrompt = true
+                    }
+                    continue
                 }
+                let canReuse = reusingStableCards && id != changedCard && oldLayout?.isExpanded(id) == panelLayout.isExpanded(id)
+                    && oldLayout?.isVisible(id) == true
+                    && oldModel.map { cardContent(id, unchangedFrom: $0, to: model) } == true
+                let card = canReuse ? oldCards[id] : nil
+                let view = card ?? makeCard(id, model: model)
+                addContentRow(view)
+                renderedCards[id] = view
             }
         }
         for notice in PanelUI.notices(model.notices) { addContentRow(notice) }
+        if let error = summaryError {
+            addContentRow(PanelUI.label(error, size: 11, color: .systemRed))
+        }
+        // 紧邻分区共用一条分隔线；非数据行（更新、扫描、失败提示）仍需单独留白。
+        if grouped {
+            for row in stack.arrangedSubviews where !(row is MoonDetailSection || row is MoonQuotaSection) {
+                stack.setCustomSpacing(10, after: row)
+            }
+        }
+        renderedModel = model
+        renderedLayout = panelLayout
         stack.needsLayout = true
+    }
+
+    private func makeFailureSummary() -> NSView {
+        let root = PanelUI.stack(spacing: 5)
+        let title = showingFailures ? "收起详情" : "查看详情"
+        let heading = model?.quotaPlaceholder != nil && model?.loginRequired == false
+            && model?.quotas.allSatisfy({ !$0.notices.isEmpty }) == true ? "额度未更新" : "部分数据未更新"
+        let item = NSMenuItem(title: "\(heading) · \(title)", action: #selector(toggleFailureDetails), keyEquivalent: "")
+        item.target = self
+        if !usesMoon { item.toolTip = displayedFailures.joined(separator: "\n") }
+        let button = makeActionButton(item, .accentSubtle)
+        button.identifier = NSUserInterfaceItemIdentifier("failureDetails")
+        button.setAccessibilityExpanded(showingFailures)
+        button.setAccessibilityLabel(item.title)
+        PanelUI.addFullWidth(button, to: root)
+        if showingFailures {
+            for reason in displayedFailures {
+                PanelUI.addFullWidth(PanelUI.label(reason, size: 11, color: .secondaryLabelColor), to: root)
+            }
+        }
+        return root
+    }
+
+    @objc private func toggleFailureDetails() {
+        showingFailures.toggle()
+        refreshPanelLayout()
+        scroll(to: 0)
+        let control = allDescendants(stack).first { $0.identifier?.rawValue == "failureDetails" }
+        control?.window?.makeFirstResponder(control)
     }
 
     /// 全部卡片隐藏时的空态：说明语义（隐藏 ≠ 停止统计）并给一键恢复。
@@ -3913,8 +4721,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     /// 原位卡片设置页：显隐 + 排序 + 恢复默认 + 完成；修改即时写内存并按 persistenceEnabled 落盘。
     private func makeCardSettingsEditor() -> NSView {
-        let editor = KimiCardSettingsView(layout: panelLayout,
-                                          doneTarget: self, doneAction: #selector(finishCardSettings))
+        let editor = KimiCardSettingsView(layout: panelLayout, secondaryText: KimiPanelMaterial.secondary,
+                                          doneTarget: self, doneAction: #selector(finishCardSettings), moon: usesMoon)
         editor.onLayoutChange = { [weak self] layout in
             guard let self else { return }
             self.panelLayout = layout
@@ -4016,33 +4824,74 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc private func confirmUpdate() {
         guard let confirmation = updateConfirmation else { return }
         updateConfirmation = nil
+        AnonymousStats.updateConfirmed()
         onConfirmUpdate?(confirmation.tag, confirmation.notes)
         refreshPanelLayout()
     }
 
-    private func refreshPanelLayout() {
-        let previousOrigin = scrollView.contentView.bounds.origin
-        // 重建前第一响应者是图表画布（用户正在方向键逐组）时，重建后恢复焦点，
-        // 否则 10 秒刷新重建会让方向键输入无声落地。
-        let hadCanvasFocus = contentController.view.window?.firstResponder is QuotaCycleChartCanvas
+    private func readingPosition() -> KimiPanelReadingPosition {
+        KimiPanelReadingPosition(stack: stack, cards: renderedCards, clip: scrollView.contentView)
+    }
+
+    private func scroll(to y: CGFloat) {
+        let clip = scrollView.contentView
+        let lower = min(0, clip.bounds.height - stack.frame.height)
+        clip.scroll(to: NSPoint(x: 0, y: min(0, max(y, lower))))
+        scrollView.reflectScrolledClipView(clip)
+    }
+
+    private func restore(_ position: KimiPanelReadingPosition?) {
+        scroll(to: position?.target(in: stack, cards: renderedCards) ?? 0)
+    }
+
+    var readingOffsetForTest: CGFloat { scrollView.contentView.bounds.minY }
+    var readingCardForTest: KimiPanelCardID? { readingPosition().card }
+
+    private func refreshPanelLayout(reusingStableCards: Bool = false, replacing changedCard: KimiPanelCardID? = nil) {
+        let reading = readingPosition()
+        let secondaryPage = showingCardSettings || updateConfirmation != nil
+        if secondaryPage && returnPosition == nil { returnPosition = reading }
+        let responder = contentController.view.window?.firstResponder as? NSView
+        let focusedQuota = (responder as? QuotaProgressView)?.accessibilityLabel()
+        let hadCanvasFocus = responder is QuotaCycleChartCanvas
         let hadDailyFocus = contentController.view.window?.firstResponder is DailyBarChartCanvas
-        // 设置页打开时同理：焦点在编辑器某个复选框/排序按钮上，重建后按 identifier 定位恢复，
-        // 不把用户焦点静默跳回首行（10s 后台刷新也会走到这里）。
         let editorFocusIdentifier = currentEditorFocusIdentifier()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rebuildContent()
+        let focusedID = responder.flatMap { $0.isDescendant(of: stack) ? $0.identifier : nil }
+        rebuildContent(reusingStableCards: reusingStableCards || changedCard != nil, replacing: changedCard)
+        if let focusedID, focusedID.rawValue.hasPrefix("kimi-"),
+           responder?.window == nil,
+           let replacement = allDescendants(stack).first(where: { $0.identifier == focusedID && $0.acceptsFirstResponder }) {
+            replacement.window?.makeFirstResponder(replacement)
+        }
         if hadCanvasFocus { restoreCanvasFocus(QuotaCycleChartCanvas.self) }
         if hadDailyFocus { restoreCanvasFocus(DailyBarChartCanvas.self) }
+        if let focusedQuota, let replacement = allDescendants(stack).first(where: {
+            $0 is QuotaProgressView && $0.accessibilityLabel() == focusedQuota && $0.acceptsFirstResponder
+        }) { replacement.window?.makeFirstResponder(replacement) }
         restoreCardSettingsEditorFocus(identifier: editorFocusIdentifier)
         if let button = anchorButton, let window = button.window {
             layoutPanel(buttonWindow: window)
-            let clip = scrollView.contentView
-            let desired = NSRect(origin: previousOrigin, size: clip.bounds.size)
-            clip.scroll(to: clip.constrainBoundsRect(desired).origin)
-            scrollView.reflectScrolledClipView(clip)
+            if secondaryPage {
+                scroll(to: 0)
+            } else {
+                restore(returnPosition ?? reading)
+                returnPosition = nil
+            }
         }
         CATransaction.commit()
+    }
+
+    private func persistPanelLayout() {
+        if persistenceEnabled { KimiPanelLayoutStore.save(panelLayout) }
+    }
+
+    private func setCardExpanded(_ expanded: Bool, for id: KimiPanelCardID) {
+        let current = id == .history ? historyExpanded : panelLayout.isExpanded(id)
+        guard current != expanded else { return }
+        panelLayout.setExpanded(expanded, for: id)
+        persistPanelLayout()
     }
 
     private func allDescendants(_ root: NSView) -> [NSView] {
@@ -4065,27 +4914,39 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }) else { return }
         window.makeFirstResponder(target)
     }
-    @objc private func toggleUsage() { usageExpanded.toggle(); refreshPanelLayout() }
-    @objc private func toggleBrief() { briefExpanded.toggle(); refreshPanelLayout() }
-    @objc private func toggleTools() { toolsExpanded.toggle(); refreshPanelLayout() }
-    @objc private func toggleCache() { cacheExpanded.toggle(); refreshPanelLayout() }
-    @objc private func toggleHistory() { historyExpanded.toggle(); refreshPanelLayout() }
+    private func toggleCard(_ id: KimiPanelCardID) {
+        let expanded = id == .history ? !historyExpanded : !panelLayout.isExpanded(id)
+        setCardExpanded(expanded, for: id)
+        refreshPanelLayout(replacing: id)
+        guard let card = renderedCards[id],
+              let heading = allDescendants(card).first(where: { $0 is KimiSectionHeading }) as? KimiSectionHeading
+              else { return }
+        heading.animateToggle(expanding: expanded, card: card)
+    }
+
+    @objc private func toggleUsage() { toggleCard(.usage) }
+    @objc private func toggleBrief() { toggleCard(.brief) }
+    @objc private func toggleTools() { toggleCard(.tools) }
+    @objc private func toggleCache() { toggleCard(.cache) }
+    @objc private func toggleHistory() { toggleCard(.history) }
 
     // MARK: 额度周期回顾：浏览状态与交互（状态在控制器，视图无重建即可销毁）
 
     /// 凭据作用域切换（AppDelegate 代际递增处调用）：清空页锚点、固定选择与浏览窗口。
     /// 重启进程不经过这里——新控制器自带默认状态，天然回到最新页。
     func resetQuotaHistoryBrowsing() {
+        invalidateRefreshFeedback()
+        moonPinned = nil
         quotaBrowser.reset()
         quotaHistoryRecordIDs = []
-        if model != nil { refreshPanelLayout() }
+        if model != nil && !showingCardSettings && updateConfirmation == nil { refreshPanelLayout() }
     }
 
     /// 测试断言用：当前浏览状态（页锚点、固定选择、浏览窗口）。
     var quotaBrowserForTest: QuotaCycleBrowser { quotaBrowser }
 
     private func makeQuotaHistoryView(model: UsagePanelModel) -> QuotaCycleHistorySectionView {
-        let items = QuotaCyclePresentation.items(from: model.history)
+        let items = QuotaCyclePresentation.items(from: model.history, resetElapsed: model.historyResetElapsed)
         let chronologicalIDs = items.map(\.id)
         if chronologicalIDs != quotaHistoryRecordIDs {
             // 刷新带来新轮次：只在固定选择存在时把页锚点跟过去保证可见，否则保持当前页。
@@ -4104,14 +4965,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             pageCount: pageCount,
             hasMoreBeyondWindow: QuotaCycleBrowser.hasMoreBeyondWindow(
                 total: total, windowSize: windowSize),
-            pinnedID: quotaBrowser.selectedCycleID)
+            pinnedID: quotaBrowser.selectedCycleID,
+            currentSummary: items.last?.currentSummary)
         return QuotaCycleHistorySectionView(
             model: model.history, state: state, expanded: historyExpanded,
             target: self, action: #selector(toggleHistory),
             onPin: { [weak self] id in self?.quotaHistoryPin(id) },
             onPage: { [weak self] delta in self?.quotaHistoryPage(delta) },
             onExtendWindow: { [weak self] in self?.quotaHistoryExtendWindow() },
-            onStep: { [weak self] delta in self?.quotaHistoryStep(delta) })
+            onStep: { [weak self] delta in self?.quotaHistoryStep(delta) },
+            moonDetails: continuousDetails)
     }
 
     /// 点击固定选择：只记录稳定 ID，不重建面板（悬停/点击不发网络、不写盘）。
@@ -4179,18 +5042,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc private func toggleToolPeriod(_ sender: NSButton) {
         guard sender.tag != toolPeriodIndex else { return }
         toolPeriodIndex = sender.tag
-        refreshPanelLayout()
+        refreshPanelLayout(replacing: .tools)
     }
     // 缓存命中周期行：与 toggleToolPeriod 同款语义（in-memory，不落盘）
     @objc private func toggleCachePeriod(_ sender: NSButton) {
         guard sender.tag != cachePeriodIndex else { return }
         cachePeriodIndex = sender.tag
-        refreshPanelLayout()
+        refreshPanelLayout(replacing: .cache)
     }
     @objc private func toggleUsageBucket(_ sender: NSButton) {
         if expandedUsageBuckets.contains(sender.tag) { expandedUsageBuckets.remove(sender.tag) }
         else { expandedUsageBuckets.insert(sender.tag) }
-        refreshPanelLayout()
+        refreshPanelLayout(replacing: .usage)
     }
     // 缓存命中来源行展开/收起（v2）：与 toggleUsageBucket 同款语义（in-memory Set + 面板重建）；
     // 来源行以 sourceID（ToolID.rawValue）标识，不受周期切换或行序变化影响。
@@ -4198,7 +5061,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard let id = (sender as? CacheSourceRowView)?.sourceID else { return }
         if expandedCacheSources.contains(id) { expandedCacheSources.remove(id) }
         else { expandedCacheSources.insert(id) }
-        refreshPanelLayout()
+        refreshPanelLayout(replacing: .cache)
     }
 
     /// 缓存卡「整体」行尾的全量折叠按钮（v2.2）：对当前周期可见来源一键展开/收起。
@@ -4215,7 +5078,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         } else {
             sources.forEach { expandedCacheSources.insert($0.id) }
         }
-        refreshPanelLayout()
+        refreshPanelLayout(replacing: .cache)
     }
     @objc fileprivate func requestUpdateCheck() { onCheckUpdate?() }
     // 版本点击等临时状态行；dismissAfter 到点后自动清除（与 CodexUsage 一致）
@@ -4223,7 +5086,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         updateMessageDismissal?.cancel()
         updateMessageDismissal = nil
         updateMessage = message
-        refreshPanelLayout()
+        // 临时检查更新反馈只改固定底栏，不重建更新说明、卡片或滚动区。
+        if let model { installChrome(model: presentation(model)) }
         if message != nil, let delay = dismissAfter {
             let dismissal = DispatchWorkItem { [weak self] in self?.setUpdateMessage(nil) }
             updateMessageDismissal = dismissal
@@ -4286,9 +5150,27 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             (view as? NSTextField).map { [$0.stringValue] } ?? []
                 + view.subviews.flatMap { labels($0) }
         }
-        guard isOpen, usageExpanded, briefExpanded else { return false }
+        guard isOpen, usageExpanded, briefExpanded else {
+            fputs("KimiUsage visual test: missing panel or initial expanded cards\n", stderr); return false
+        }
+        if toolsExpanded, model?.tools.periods.first?.isEmpty == false {
+            contentController.view.layoutSubtreeIfNeeded()
+            let toolLabels = allViews(stack).compactMap { $0 as? NSTextField }
+            for name in ["Power Tools", "Godwit", "Nowledge Mem"] {
+                guard let field = toolLabels.first(where: { $0.stringValue == name }),
+                      field.frame.width + 1 >= field.intrinsicContentSize.width,
+                      let tip = field.toolTip, tip.contains("Token"), tip.contains("输入"), tip.contains("输出"),
+                      tip.contains("占比") == !usesMoon, tip.hasPrefix(name + "\n") == !usesMoon else {
+                    fputs("KimiUsage visual test: missing or truncated \(name) details\n", stderr)
+                    return false
+                }
+            }
+        }
         if expectScroll {
-            guard scrollToEndForPreview(), let model = model else { return false }
+            guard scrollToEndForPreview(), let model = model else {
+                fputs("KimiUsage visual test: expected scrollable fixture\n", stderr); return false
+            }
+            let originalReading = readingPosition()
             let oldOrigin = scrollView.contentView.bounds.origin
             guard abs(oldOrigin.y) > 1 else { return false }
             update(model: model)
@@ -4297,12 +5179,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             let sender = NSButton(); sender.tag = 0
             toggleUsageBucket(sender)
             let expandedOrigin = scrollView.contentView.bounds.origin
-            let expected = scrollView.contentView.constrainBoundsRect(NSRect(origin: oldOrigin, size: scrollView.contentView.bounds.size)).origin
-            guard isOpen, abs(expandedOrigin.y - expected.y) < 1 else { return false }
+            // 展开前一张卡会改变绝对偏移，应保持卡片相对锚点，而非旧的像素坐标。
+            guard isOpen, abs(expandedOrigin.y - scrollView.contentView.constrainBoundsRect(
+                NSRect(x: 0, y: originalReading.target(in: stack, cards: renderedCards),
+                       width: scrollView.contentView.bounds.width, height: scrollView.contentView.bounds.height)).minY) < 1
+                else { fputs("KimiUsage visual test: lost expanded anchor\n", stderr); return false }
             toggleUsageBucket(sender)
             let collapsedOrigin = scrollView.contentView.bounds.origin
-            let collapsedExpected = scrollView.contentView.constrainBoundsRect(NSRect(origin: expandedOrigin, size: scrollView.contentView.bounds.size)).origin
-            guard isOpen, abs(collapsedOrigin.y - collapsedExpected.y) < 1 else { return false }
+            guard isOpen, abs(collapsedOrigin.y - oldOrigin.y) < 1 else {
+                fputs("KimiUsage visual test: lost collapsed anchor\n", stderr); return false
+            }
             print("KimiUsage nonzero scroll: before=\(oldOrigin.y) refresh=\(refreshedOrigin.y) expand=\(expandedOrigin.y) collapse=\(collapsedOrigin.y)")
         }
         guard let model = model else { return false }
@@ -4312,8 +5198,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard !requiresErrors || expectedErrors.count == 2 else {
             fputs("KimiUsage visual test: expected two fixture usage errors, got \(expectedErrors.count)\n", stderr); return false
         }
+        if requiresErrors {
+            guard let summary = allDescendants(stack).first(where: { $0.identifier?.rawValue == "failureDetails" }),
+                  summary.accessibilityLabel() == "部分数据未更新 · 查看详情",
+                  (summary.toolTip == nil) == usesMoon,
+                  !labels(stack).contains(where: { $0.contains("统计失败") }) else { return false }
+            toggleFailureDetails()
+        }
         func verifyErrors(_ stage: String) -> Bool {
             let actual = labels(stack).filter { $0.contains("统计失败") }
+                .map { $0.replacingOccurrences(of: "本机用量 · ", with: "") }
             guard actual.sorted() == expectedErrors.sorted() else {
                 fputs("KimiUsage visual test: \(stage) notices expected=\(expectedErrors), actual=\(actual)\n", stderr); return false
             }
@@ -4331,11 +5225,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         window.makeFirstResponder(nil)
         toggleUsage()
-        guard !usageExpanded, briefExpanded, verifyErrors("first collapse") else {
+        guard !usageExpanded, briefExpanded, verifyErrors("first collapse"),
+              let todayTotal = model.usage.buckets.first?.total,
+              labels(stack).contains("今日 · \(todayTotal)") else {
             fputs("KimiUsage visual test: first collapse state or notices\n", stderr); return false
         }
         toggleBrief()
-        guard !usageExpanded, !briefExpanded, verifyErrors("second collapse") else {
+        let completeMonth = model.brief.days.count == 30 && model.brief.days.allSatisfy(\.scanComplete)
+        guard !usageExpanded, !briefExpanded, verifyErrors("second collapse"),
+              let monthlyTotal = model.usage.buckets.last?.total,
+              let briefHeader = headingButton(axLabel: "展开\(KimiPanelCardID.brief.title)")?.superview,
+              labels(briefHeader).contains(completeMonth ? "30 天 · \(monthlyTotal)" : "数据不足") else {
             fputs("KimiUsage visual test: second collapse state or notices\n", stderr); return false
         }
         toggleUsage()
@@ -4349,10 +5249,29 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard verifyTokenBucketInteractionsForPreview() else {
             fputs("KimiUsage visual test: model bucket interactions or alignment\n", stderr); return false
         }
+        // 选择工具周期不折叠卡片，摘要跟随所选周期。结束时还原预览初始状态。
+        let toolsInitiallyExpanded = toolsExpanded
+        if !toolsExpanded { toggleTools() }
+        headingButton(axLabel: "工具明细周期：今日")?.performClick(nil)
+        guard toolsExpanded, toolPeriodIndex == 0, cachePeriodIndex == 1,
+              let leader = model.tools.periods.first?.first else {
+            fputs("KimiUsage visual test: tool period selection changed card state\n", stderr); return false
+        }
+        toggleTools()
+        guard !toolsExpanded, headingButton(axLabel: "工具明细周期：今日") == nil,
+              labels(stack).contains(model.tools.scanComplete ? "今日 · \(leader.name) \(leader.shareText)" : "今日 · 统计不完整") else {
+            fputs("KimiUsage visual test: tool summary or collapsed period controls incorrect\n", stderr); return false
+        }
+        toggleTools()
+        headingButton(axLabel: "工具明细周期：7 天")?.performClick(nil)
+        guard toolPeriodIndex == 1, toolsExpanded else { return false }
+        if !toolsInitiallyExpanded { toggleTools() }
         // 缓存命中卡守门（v2 fixture 固定）：整体置顶行、来源行数值与展开态 AX 播报、
         // 默认展开 Kimi Work 后嵌套模型行文案齐备。默认周期「7 天」= day 0 与 day -3 两天；
         // k3.1-pro 双源各 98%；来源行名称标签带「› / ⌄」前缀，行名经 AX 标签断言（无前缀）；
         // v2.1 数值拆两列，命中率与输入量为两个独立 label。
+        guard !cacheExpanded else { return false }
+        toggleCache()
         let cacheTexts = labels(stack)
         for expected in ["缓存命中", "整体", "K3.1 Pro",
                          "97% 命中", "输入\(Fmt.tokens(129_400_000))",
@@ -4374,19 +5293,30 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         func cacheLabel(_ text: String) -> NSTextField? {
             allViews(stack).compactMap { $0 as? NSTextField }.first { $0.stringValue == text }
         }
-        func cacheButton(axLabel: String) -> NSButton? {
+        func headingButton(axLabel: String) -> NSButton? {
             allViews(stack).compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == axLabel }
         }
-        guard cacheButton(axLabel: "缓存命中周期：今日") != nil,
-              cacheButton(axLabel: "缓存命中周期：7 天") != nil,
-              cacheButton(axLabel: "缓存命中周期：30 天") != nil,
-              cacheButton(axLabel: "缓存命中周期：近 7 天") == nil else {
+        guard headingButton(axLabel: "缓存命中周期：今日") != nil,
+              headingButton(axLabel: "缓存命中周期：7 天") != nil,
+              headingButton(axLabel: "缓存命中周期：30 天") != nil,
+              headingButton(axLabel: "缓存命中周期：近 7 天") == nil else {
             fputs("KimiUsage visual test: cache period buttons must use tool-card short labels\n", stderr); return false
         }
         guard let cacheTitle = cacheLabel("缓存命中"),
-              let periodProbe = cacheButton(axLabel: "缓存命中周期：30 天"),
-              let collapseCache = cacheButton(axLabel: "折叠缓存命中") else {
+              let periodProbe = headingButton(axLabel: "缓存命中周期：30 天"),
+              let selector = periodProbe.superview as? KimiPeriodSelector,
+              abs(selector.bounds.height - 24) < 0.5,
+              let collapseCache = headingButton(axLabel: "折叠缓存命中") else {
             fputs("KimiUsage visual test: cache header title, period button or disclosure missing\n", stderr); return false
+        }
+        // hitTest 接受父视图坐标，模拟卡头标题和周期按钮各自的中心点。
+        guard let heading = selector.superview as? KimiSectionHeading, let parent = heading.superview else { return false }
+        func headerHit(_ view: NSView) -> NSView? {
+            let center = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+            return heading.hitTest(view.convert(center, to: parent))
+        }
+        guard headerHit(cacheTitle) === heading, headerHit(periodProbe) === periodProbe else {
+            fputs("KimiUsage visual test: header intercepted period selector or missed title\n", stderr); return false
         }
         let cacheTitleFrame = cacheTitle.convert(cacheTitle.bounds, to: stack)
         let periodProbeFrame = periodProbe.convert(periodProbe.bounds, to: stack)
@@ -4395,20 +5325,29 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               abs(cacheTitleFrame.midY - cacheToggleFrame.midY) < 4 else {
             fputs("KimiUsage visual test: cache period pills and disclosure must stay on the header line\n", stderr); return false
         }
-        // 板块折叠独立于来源展开：收起后只保留卡头与周期按钮，再展开恢复 work 的模型明细。
+        // 收起后用当前周期的命中率替代按钮，再展开恢复 work 的模型明细。
         collapseCache.performClick(nil)
         let cacheOverallGone = !allViews(stack).contains { $0.identifier?.rawValue == "kimi-cache-overall-row" }
         guard !cacheExpanded, cacheOverallGone, cacheSourceRows().isEmpty,
-              cacheButton(axLabel: "展开缓存命中") != nil,
-              cacheButton(axLabel: "缓存命中周期：7 天") != nil else {
+              headingButton(axLabel: "展开缓存命中") != nil,
+              headingButton(axLabel: "缓存命中周期：7 天") == nil,
+              labels(stack).contains(model.cache.scanComplete ? "7 天 · 97%" : "7 天 · 统计不完整") else {
             fputs("KimiUsage visual test: cache card collapse must hide details but retain its header\n", stderr); return false
         }
-        cacheButton(axLabel: "展开缓存命中")?.performClick(nil)
+        headingButton(axLabel: "展开缓存命中")?.performClick(nil)
         guard cacheExpanded, expandedCacheSources == ["work"],
-              cacheButton(axLabel: "折叠缓存命中") != nil,
+              headingButton(axLabel: "折叠缓存命中") != nil,
               labels(stack).contains("K3.1 Pro") else {
             fputs("KimiUsage visual test: cache card expansion must restore source expansion state\n", stderr); return false
         }
+        headingButton(axLabel: "缓存命中周期：30 天")?.performClick(nil)
+        guard cacheExpanded, cachePeriodIndex == 2, toolPeriodIndex == 1,
+              let lastPeriodTotal = model.cache.periods.last?.overall?.inputText,
+              labels(stack).contains(lastPeriodTotal) else {
+            fputs("KimiUsage visual test: cache period selection failed\n", stderr); return false
+        }
+        headingButton(axLabel: "缓存命中周期：7 天")?.performClick(nil)
+        guard cachePeriodIndex == 1, cacheExpanded, expandedCacheSources == ["work"] else { return false }
         // v2.1 布局守门 B：数值两列（hit/input）三行类型（整体/来源/嵌套模型）共用同一列缘——
         // 经 alignmentRect（Auto Layout 列缘语义；wrapping label 自带 ±2pt 对齐内缩）断言
         // 三行类型的 hit/input 列宽与列缘精确等于 CacheDetailColumns 共享常量、gap 8pt，
@@ -4452,6 +5391,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         // 点击展开 Hermes → 嵌套模型行出现，再点击收起 → 消失，展开切换不改整体行数字；
         // 「整体」行不可展开（无播报「整体」的可点击行）。
         let sourceRows = cacheSourceRows()
+        let cacheRows = [cacheOverallRow, workGroupTailRow] + sourceRows
+        guard cacheRows.allSatisfy({ row in
+            guard let name = allViews(row).compactMap({ $0 as? NSTextField }).first else { return false }
+            return usesMoon ? name.toolTip == nil && name.allowsExpansionToolTips && row.toolTip == nil
+                : name.toolTip != nil
+        }) else {
+            fputs("KimiUsage visual test: cache name help mismatch\n", stderr); return false
+        }
         guard sourceRows.count == 3, sourceRows.allSatisfy({ $0.verifyHoverForPreview() }) else {
             fputs("KimiUsage visual test: cache source rows missing or hover broken\n", stderr); return false
         }
@@ -4468,7 +5415,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               workFrame.minY > cliFrame.minY, cliFrame.minY > hermesFrame.minY else {
             fputs("KimiUsage visual test: cache source rows must sort by window input desc\n", stderr); return false
         }
-        guard let hermesRow = cacheRow("hermes") else {
+        guard let hermesRow = cacheRow("hermes"), window.makeFirstResponder(hermesRow) else {
             fputs("KimiUsage visual test: cache hermes source row missing\n", stderr); return false
         }
         hermesRow.performClick(nil)
@@ -4478,8 +5425,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               cacheLabelsAfter.contains("97% 命中"), cacheLabelsAfter.contains("输入\(Fmt.tokens(129_400_000))") else {
             fputs("KimiUsage visual test: cache hermes expansion missing nested rows or overall drifted\n", stderr); return false
         }
-        guard let hermesRowAfterExpand = cacheRow("hermes") else {
-            fputs("KimiUsage visual test: cache hermes row lost after expand\n", stderr); return false
+        guard let hermesRowAfterExpand = cacheRow("hermes"), window.firstResponder === hermesRowAfterExpand else {
+            fputs("KimiUsage visual test: cache hermes row or focus lost after expand\n", stderr); return false
         }
         hermesRowAfterExpand.performClick(nil)
         cacheLabelsAfter = labels(stack)
@@ -4495,18 +5442,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             allViews(stack).compactMap({ $0 as? NSButton })
                 .first(where: { $0.identifier?.rawValue == "kimi-cache-toggle-all" })
         }
-        guard let toggleAll = findToggleAll() else {
-            fputs("KimiUsage visual test: cache toggle-all button missing\n", stderr); return false
+        guard let toggleAll = findToggleAll(), window.makeFirstResponder(toggleAll) else {
+            fputs("KimiUsage visual test: cache toggle-all button missing or unfocusable\n", stderr); return false
         }
         guard toggleAll.accessibilityLabel() == "全部展开来源" else {
             fputs("KimiUsage visual test: cache toggle-all must offer expand-all when partially expanded\n", stderr); return false
         }
         toggleAll.performClick(nil)   // → 全部展开
-        guard let toggleAllExpanded = findToggleAll() else {
-            fputs("KimiUsage visual test: cache toggle-all lost after rebuild\n", stderr); return false
+        guard let toggleAllExpanded = findToggleAll(), window.firstResponder === toggleAllExpanded else {
+            fputs("KimiUsage visual test: cache toggle-all or focus lost after rebuild\n", stderr); return false
         }
         var labelsAll = labels(stack)
-        // 折叠态断言用来源行 chevron glyph（"⌄/› 名称"）：「K3.1 Pro」等模型名在用量情况
+        // 折叠态断言用来源行 chevron glyph（"⌄/› 名称"）：「K3.1 Pro」等模型名在本机用量
         // 展开的 bucket 明细里也存在，跨卡同名会撞车（守门顺序在用量 gate 之后）
         let allExpandedRows = ["⌄ Kimi Work", "⌄ Kimi CLI", "⌄ Hermes"].allSatisfy { labelsAll.contains($0) }
         guard toggleAllExpanded.accessibilityLabel() == "全部收起来源",
@@ -4514,9 +5461,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             fputs("KimiUsage visual test: cache toggle-all expand-all failed\n", stderr); return false
         }
         toggleAllExpanded.performClick(nil)   // → 全部收起
-        guard let toggleAllCollapsed = findToggleAll() else {
-            fputs("KimiUsage visual test: cache toggle-all lost after collapse rebuild\n", stderr); return false
+        guard let toggleAllCollapsed = findToggleAll(), window.firstResponder === toggleAllCollapsed else {
+            fputs("KimiUsage visual test: cache toggle-all or focus lost after collapse rebuild\n", stderr); return false
         }
+        window.makeFirstResponder(nil)
         labelsAll = labels(stack)
         let allCollapsedRows = ["› Kimi Work", "› Kimi CLI", "› Hermes"].allSatisfy { labelsAll.contains($0) }
         let labelOK = toggleAllCollapsed.accessibilityLabel() == "全部展开来源"
@@ -4538,6 +5486,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return expandedCacheSources == ["work"] && labels(stack).contains("K3.1 Pro")
     }
 
+    func previewQuotaGap(index: Int) {
+        guard previewSuppressesPersistence else { return }
+        let bars = allDescendants(stack).compactMap { $0 as? QuotaProgressView }
+        if bars.indices.contains(index) { bars[index].setRowHovered(true) }
+    }
+
     func expandAllTokenBucketsForPreview() {
         expandedUsageBuckets = [0, 1, 2]
         refreshPanelLayout()
@@ -4550,8 +5504,126 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     /// 视觉预览：展开工具明细（默认折叠，单独开关验证行布局）
     func expandToolsForPreview() {
-        toolsExpanded = true
+        setCardExpanded(true, for: .tools)
         refreshPanelLayout()
+    }
+
+    /// 使用真实 Popover 的滚动区、焦点及本地 Esc monitor；数据和偏好均为当前预览进程副本。
+    func verifyReadingForPreview() -> Bool {
+        func fail(_ reason: String) -> Bool {
+            fputs("KimiUsage panel test: FAIL: \(reason)\n", stderr)
+            return false
+        }
+        guard previewSuppressesPersistence, let button = anchorButton, let initial = model,
+              initial.brief.days.count == 30, !toolsExpanded, !cacheExpanded else { return fail("fixture") }
+        func key(_ code: UInt16, _ text: String) -> Bool {
+            guard let window = contentController.view.window,
+                  let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: text,
+                    charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) else { return false }
+            NSApp.sendEvent(event)
+            return true
+        }
+        func escape() -> Bool { key(53, "\u{1b}") }
+        // 走真实窗口分派：单击标题、空白和图标，各只切换一次，其他卡片保持原视图。
+        func usageHeader() -> KimiSectionHeading? {
+            renderedCards[.usage].flatMap { allDescendants($0).compactMap { $0 as? KimiSectionHeading }.first }
+        }
+        guard let host = keyWindowForPreview(), let stableChart = activeDailyChart else { return fail("window or chart") }
+        for (index, x) in [45.0, 95.0, 9.0].enumerated() {
+            guard let header = usageHeader() else { return fail("heading \(index)") }
+            header.scrollToVisible(header.bounds)
+            let point = header.convert(.init(x: x, y: header.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+                    else { return fail("heading event") }
+                NSApp.sendEvent(event)
+            }
+            guard usageExpanded == (index == 1), activeDailyChart === stableChart else {
+                return fail("heading click or unrelated refresh \(index)")
+            }
+        }
+        guard let toggle = usageHeader()?.disclosure, host.makeFirstResponder(toggle), key(49, " "),
+              usageExpanded, host.firstResponder === usageHeader()?.disclosure,
+              stableChart === activeDailyChart else { return fail("keyboard disclosure or focus") }
+        host.makeFirstResponder(nil)
+        // 让额度不在首位，以实际非零偏移验证两条入口互不覆盖。
+        panelLayout.move(.quota, to: 1)
+        toggleCache()
+        expandToolsForPreview()
+        expandAllTokenBucketsForPreview()
+        guard let brief = renderedCards[.brief] else { return fail("brief missing") }
+        scroll(to: -KimiPanelReadingPosition.top(of: brief, in: stack) - 7)
+        let reading = readingPosition()
+        guard reading.scrollY < -10, reading.card != nil else { return fail("fixture did not scroll: \(reading), clip=\(scrollView.contentView.bounds), stack=\(stack.frame), card=\(brief.frame)") }
+        close()
+        presentedByHover = true
+        show(anchoredTo: button)
+        let anchored = usesMoon
+            ? showingMoonSummary && abs(readingOffsetForTest) < 1 && stack.arrangedSubviews.first is MoonQuotaSection
+            : readingCardForTest == .quota
+        guard anchored, displayedAccountLineForTest == "当前账号",
+              model?.accountLine == initial.accountLine, !allDescendants(headerContainer).contains(where: {
+                  $0.toolTip == initial.accountLine || ($0 as? NSTextField)?.stringValue == initial.accountLine
+              }) else { return fail("hover anchor/privacy") }
+        close()
+        show(anchoredTo: button)
+        guard abs(readingOffsetForTest - reading.scrollY) < 1, displayedAccountLineForTest == initial.accountLine,
+              let chart = activeDailyChart, let window = keyWindowForPreview(), window.makeFirstResponder(chart)
+              else { return fail("click did not restore reading: \(readingOffsetForTest), expected \(reading.scrollY)") }
+        var partial = initial.brief.days[0]
+        partial.scanComplete = false
+        guard KimiDailyComparison.comparableAmount(partial.reading) == nil else { return fail("partial day") }
+        guard key(49, " "), chart.baselineLabel == nil,
+              key(123, "\u{f702}"), key(49, " "), let base = chart.baselineLabel,
+              key(123, "\u{f702}"), let text = chart.comparisonText, text.contains("Token"),
+              (chart.accessibilityValue() as? String)?.contains(text) == true else { return fail("keyboard comparison or AX") }
+        let selected = chart.selectedIndex
+        var next = initial
+        next.quotas[0].remainingRatio = 0.64
+        self.model = next
+        refreshPanelLayout(reusingStableCards: true)
+        guard activeDailyChart === chart, window.firstResponder === chart,
+              abs(readingOffsetForTest - reading.scrollY) < 1 else { return fail("stable chart or anchor") }
+        next.brief.days[0].total = 0
+        self.model = next
+        refreshPanelLayout(reusingStableCards: true)
+        guard let replacement = activeDailyChart, replacement !== chart, replacement.baselineLabel == base,
+              replacement.selectedIndex == selected, replacement.comparisonText == text,
+              window.firstResponder === replacement, escape(), isOpen, replacement.baselineLabel == nil
+              else { return fail("changed chart rebuild or comparison Esc") }
+        func mouse(_ type: NSEvent.EventType, _ index: Int) -> Bool {
+            let point = replacement.convert(NSPoint(x: (CGFloat(index) + 0.5) * replacement.bounds.width / 30,
+                                                   y: replacement.bounds.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                else { return false }
+            if type == .mouseMoved { replacement.mouseMoved(with: event) }
+            else { replacement.mouseDown(with: event) }
+            return true
+        }
+        guard mouse(.leftMouseDown, 0), replacement.baselineLabel == next.brief.days[0].label,
+              mouse(.mouseMoved, 1), replacement.comparisonText?.contains("+") == true,
+              mouse(.mouseMoved, 29), replacement.comparisonText?.contains("不可比较") == true else { return fail("zero / mouse / today") }
+        showCardSettings()
+        guard let editor = currentCardSettingsEditor else { return fail("editor") }
+        update(model: initial)
+        guard editor === currentCardSettingsEditor, escape(), !showingCardSettings,
+              briefBaselineLabel == next.brief.days[0].label, isOpen, abs(readingOffsetForTest - reading.scrollY) < 1
+              else { return fail("settings or layered Esc") }
+        showUpdateConfirmation(tag: "v999.0.0", notes: String(repeating: "离线说明\n", count: 70))
+        guard let notes = allDescendants(stack).compactMap({ $0 as? NSTextView }).first,
+              let clip = notes.enclosingScrollView?.contentView else { return fail("notes") }
+        clip.scroll(to: NSPoint(x: 0, y: 80))
+        let y = clip.bounds.minY
+        update(model: next)
+        guard renderedCards.isEmpty, y > 0, notes.window === window, clip.bounds.minY == y, escape(), isOpen,
+              updateConfirmation == nil, abs(readingOffsetForTest - reading.scrollY) < 1,
+              briefBaselineLabel == next.brief.days[0].label, escape(), isOpen, briefBaselineLabel == nil,
+              escape(), !isOpen else { return fail("notes or final Esc") }
+        return true
     }
 
     /// 卡片设置原生交互守门（--visual-preview-card-settings-test，preview-only，真实窗口）：
@@ -4571,8 +5643,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let storedBefore = UserDefaults.standard.data(forKey: defaultsKey)
         func cardTitleSequence() -> [String] {
             stack.arrangedSubviews.map { row in
-                descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
-                    .first { ["剩余额度", "用量情况", "用量简析", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
+                if let lunar = row as? MoonQuotaSection, lunar.readings.count == 3 {
+                    return KimiPanelCardID.quota.title
+                }
+                if row is MoonDetailSection, descendants(row).contains(where: {
+                    $0.identifier?.rawValue == "kimi-heading-\(KimiPanelCardID.brief.title)"
+                }) { return KimiPanelCardID.brief.title }
+                return descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
+                    .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
             }.compactMap { $0 }
         }
         func editorButton(in view: NSView, _ identifier: String) -> NSButton? {
@@ -4587,16 +5665,21 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
            window.firstResponder !== editor.initialKeyView {
             return fail("settings editor did not take initial focus")
         }
-        guard editor.layout.order == KimiPanelCardID.allCases else {
+        let expected: [KimiPanelCardID] = usesMoon
+            ? [.quota, .brief, .usage, .history, .tools, .cache] : KimiPanelCardID.allCases
+        guard editor.layout.order(moon: usesMoon) == expected else {
             return fail("editor rows must cover every card")
         }
+        guard editor.verifyDragForPreview() else { return fail("drag threshold, drop, cancellation or undo") }
         // 真实复选框：隐藏工具明细
-        guard let toolsToggle = editorButton(in: editor, "CardToggle.tools") else {
+        guard let toolsToggle = editorButton(in: editor, "CardToggle.tools"),
+              toolsToggle.toolTip == (usesMoon ? nil : "显示工具明细"),
+              descendants(editor).contains(where: { $0.toolTip == "拖动排序" }) == !usesMoon else {
             return fail("tools toggle missing")
         }
         toolsToggle.performClick(nil)
         guard editor.layout.isVisible(.tools) == false
-              && editor.layout.visibleOrder == [.quota, .usage, .brief, .history, .cache] else {
+              && editor.layout.visibleOrder(moon: usesMoon) == expected.filter({ $0 != .tools }) else {
             return fail("tools toggle changed other cards")
         }
         // 真实上移：额度周期回顾上移一格
@@ -4604,7 +5687,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("history move-up button missing")
         }
         historyUp.performClick(nil)
-        guard editor.layout.order == [.quota, .usage, .history, .brief, .tools, .cache] else {
+        var moved = expected
+        moved.swapAt(2, 3)
+        guard editor.layout.order(moon: usesMoon) == moved else {
             return fail("history move-up changed order unexpectedly")
         }
         // 真实「完成」：退出设置页并应用布局
@@ -4614,7 +5699,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         doneButton.performClick(nil)
         guard !showingCardSettings else { return fail("settings did not close") }
-        guard cardTitleSequence() == ["剩余额度", "用量情况", "额度周期回顾", "用量简析", "缓存命中"] else {
+        guard cardTitleSequence() == moved.filter({ $0 != .tools }).map(\.title) else {
             return fail("finished layout not applied: \(cardTitleSequence())")
         }
         // 重开：编辑器重建但布局与开关状态保留
@@ -4650,7 +5735,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("all-hidden restore button missing")
         }
         restoreButton.performClick(nil)
-        guard panelLayout == .default, cardTitleSequence() == ["剩余额度", "用量情况", "用量简析", "额度周期回顾", "工具明细", "缓存命中"] else {
+        guard panelLayout == .default, cardTitleSequence() == expected.map(\.title) else {
             return fail("restore default did not reinstall every card")
         }
         guard showingCardSettings == false else { return fail("settings page leaked after restore") }
@@ -4660,7 +5745,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     }
 
     /// 额度周期回顾几何守门（--visual-preview-test / --visual-preview-quota-geometry）：
-    /// 卡片位于用量简析之后、工具明细之前；六组单槽不重叠且不越出画布；详情固定高度。
+    /// 卡片位于每日趋势 · 本机之后、工具明细之前；六组单槽不重叠且不越出画布；详情固定高度。
     /// 直接读已布局的真实 Popover 内容，不用文字存在冒充几何通过。
     func verifyQuotaHistoryGeometryForPreview() -> Bool {
         func fail(_ message: String) -> Bool {
@@ -4674,12 +5759,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         let rows = stack.arrangedSubviews
         func rowTitle(_ row: NSView) -> String? {
-            descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
-                .first { ["用量情况", "用量简析", "额度周期回顾", "工具明细"].contains($0) }
+            if row is MoonDetailSection, descendants(row).contains(where: {
+                $0.identifier?.rawValue == "kimi-heading-\(KimiPanelCardID.brief.title)"
+            }) { return KimiPanelCardID.brief.title }
+            return descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
+                .first { ["本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细"].contains($0) }
         }
         // 注意保持原行索引：无标题行（更新按钮等）不参与 compact，索引必须落在 rows 上。
         let titled = rows.enumerated().compactMap { index, row in rowTitle(row).map { (index, $0) } }
-        guard let brief = titled.first(where: { $0.1 == "用量简析" })?.0,
+        guard let brief = titled.first(where: { $0.1 == "每日趋势 · 本机" })?.0,
               let history = titled.first(where: { $0.1 == "额度周期回顾" })?.0,
               let tools = titled.first(where: { $0.1 == "工具明细" })?.0,
               brief < history, history < tools else {
@@ -4698,7 +5786,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         canvas.layoutSubtreeIfNeeded()
         let groups = canvas.groupFramesForTest
-        let expectedItems = QuotaCyclePresentation.items(from: model?.history ?? .inactive)
+        let expectedItems = QuotaCyclePresentation.items(from: model?.history ?? .inactive,
+            resetElapsed: model?.historyResetElapsed ?? false)
         guard !expectedItems.isEmpty else { return fail("history fixture has no records") }
         guard groups.count == min(QuotaCyclePresentation.pageSize, expectedItems.count) else {
             return fail("expected \(min(QuotaCyclePresentation.pageSize, expectedItems.count)) groups, got \(groups.count)")
@@ -4708,9 +5797,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                   group.track.maxY <= canvas.bounds.height + 0.5, group.track.minY >= -0.5 else {
                 return fail("group \(index) out of canvas bounds: \(group) in \(canvas.bounds)")
             }
-            guard abs(group.track.width - KimiPanelVisuals.slotWidth) < 0.01,
+            let trackWidth = continuousDetails ? QuotaCycleVisualMetrics.moonTrackWidth : KimiPanelVisuals.slotWidth
+            guard abs(group.track.width - trackWidth) < 0.01,
                   abs(group.track.midX - group.slot.midX) < 0.01 else {
-                return fail("group \(index) slot must be centered 12pt track: \(group)")
+                return fail("group \(index) slot must be centered \(trackWidth)pt track: \(group)")
             }
             if let fill = group.fill {
                 guard fill.width == group.track.width,
@@ -4742,14 +5832,20 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("bottom status/remaining strip must be removed")
         }
         if let latest = expectedItems.last {
-            // 状态行呈现 detailTitle（对齐兄弟 App）；detailValue（剩余）仍只在 tooltip/VoiceOver
+            // 两种样式都不把整段详情重复铺在图下。
             guard !visibleTexts.contains(latest.detailValue) else {
                 return fail("remaining detail text must stay in tooltip/VoiceOver only")
             }
-            // 完整详情经画布原生延迟 tooltip（真实命中区域），内容随默认选中项
-            guard canvas.toolTipForPreview?.contains(latest.detailTitle) == true,
-                  canvas.toolTipForPreview?.contains(latest.detailValue) == true else {
-                return fail("canvas tooltip must carry the selected cycle details")
+            if continuousDetails {
+                guard let section = descendants(card).compactMap({ $0 as? QuotaCycleHistorySectionView }).first,
+                      section.showsInlineDetailsForPreview(latest) else {
+                    return fail("moon cycle details must stay inline and accessible without tooltips")
+                }
+            } else {
+                guard canvas.toolTipForPreview?.contains(latest.detailTitle) == true,
+                      canvas.toolTipForPreview?.contains(latest.detailValue) == true else {
+                    return fail("canvas tooltip must carry the selected cycle details")
+                }
             }
         }
         guard canvas.canvasSubviewCountForPreview == 0 else {
@@ -4757,6 +5853,164 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard canvas.focusRingTypeForPreview == .none else {
             return fail("canvas must not draw a full-canvas focus ring outline")
+        }
+        return true
+    }
+
+    /// 三窗口匀速参考原生几何守门。只读当前固定预览模型和真实 Popover 视图树，
+    /// 不访问真实凭据、额度接口、扫描状态或 UserDefaults。
+    func verifyQuotaPaceGeometryForPreview() -> Bool {
+        func fail(_ message: String) -> Bool {
+            fputs("KimiUsage quota pace geometry test: FAIL: \(message)\n", stderr)
+            return false
+        }
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        guard isOpen, let model, model.quotas.count == 3 else { return fail("three-window fixture missing") }
+        contentController.view.layoutSubtreeIfNeeded()
+        stack.layoutSubtreeIfNeeded()
+        guard let card = descendants(stack).compactMap({ $0 as? QuotaSectionView }).first else {
+            return fail("quota card missing")
+        }
+        let cardFrame = card.convert(card.bounds, to: contentController.view)
+        guard abs(cardFrame.width - (panelWidth - 32)) < 0.5,
+              cardFrame.minX >= 15.5, cardFrame.maxX <= panelWidth - 15.5 else {
+            return fail("quota card overflows panel: \(cardFrame) in \(panelWidth)")
+        }
+        let fields = descendants(card).compactMap { $0 as? NSTextField }
+        let legend = fields.first { $0.identifier?.rawValue == "QuotaHeader.paceLegend" }
+        let hasLegend = legend != nil
+        guard hasLegend == model.quotas.contains(where: { $0.pace != nil }) else {
+            return fail("legend must hide only when every row has no marker")
+        }
+        guard !fields.contains(where: { $0.stringValue == "重置时间" }),
+              legend == nil || legend?.toolTip == "参考线表示按剩余时间匀速使用时的剩余额度" else {
+            return fail("obsolete reset column header or missing pace legend tooltip")
+        }
+        let protectedTexts = Set(model.quotas.flatMap {
+            [$0.title.replacingOccurrences(of: "窗口", with: ""), Fmt.quotaPct($0.remainingRatio), $0.resetDisplayText]
+        })
+        for field in fields where field.identifier?.rawValue == "QuotaHeader.paceLegend"
+            || protectedTexts.contains(field.stringValue) {
+            guard field.frame.width + 0.5 >= field.intrinsicContentSize.width else {
+                return fail("truncated text at \(panelWidth)pt: \(field.stringValue)")
+            }
+            if let quota = model.quotas.first(where: { $0.resetDisplayText == field.stringValue }) {
+                let expected = quota.comparison == nil ? quota.resetOriginalText : quota.allowanceHelp
+                guard field.toolTip == expected else { return fail("reset original-time/help tooltip missing") }
+            }
+        }
+        let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
+        let quotaRows = descendants(card).compactMap { $0 as? QuotaWindowView }
+        guard progressViews.count == 3, quotaRows.count == 3 else { return fail("missing quota rows") }
+        card.layoutSubtreeIfNeeded()
+        let valueEdges = quotaRows.map { $0.remainingLabel.convert($0.remainingLabel.bounds, to: card).maxX }
+        guard valueEdges.allSatisfy({ abs($0 - valueEdges[0]) < 0.5 }),
+              quotaRows.allSatisfy({ $0.remainingLabel.alignment == .right }) else {
+            return fail("quota percentages must align: \(valueEdges)")
+        }
+        for (index, progress) in progressViews.enumerated() {
+            let quota = model.quotas[index]
+            progress.layoutSubtreeIfNeeded()
+            let frame = progress.convert(progress.bounds, to: card)
+            guard abs(frame.minX - PanelCardView.contentInset) < 0.5,
+                  abs(frame.width - (card.bounds.width - 2 * PanelCardView.contentInset)) < 0.5,
+                  abs(progress.bounds.height - QuotaProgressView.canvasHeight) < 0.01,
+                  abs(progress.trackFrameForTest.height - QuotaProgressView.trackHeight) < 0.01,
+                  abs(progress.trackFrameForTest.midY - progress.bounds.midY) < 0.01 else {
+                return fail("progress must be full-width with an 8pt track centered in 18pt: \(frame)")
+            }
+            let expectedFill = progress.trackFrameForTest.width * CGFloat(quota.remainingRatio ?? 0)
+            guard abs(progress.fillFrameForTest.width - expectedFill) < 0.01 else {
+                return fail("fill does not use raw remaining ratio")
+            }
+            guard progress.hitTest(NSPoint(x: progress.bounds.midX, y: progress.bounds.midY)) == nil else {
+                return fail("decorative layer intercepted mouse")
+            }
+            let row = quotaRows[index]
+            if let comparison = quota.comparison {
+                progress.setRowHovered(true)
+                contentController.view.layoutSubtreeIfNeeded()
+                row.layoutSubtreeIfNeeded()
+                if comparison.difference != 0, let marker = progress.markerFrameForTest {
+                    guard let line = progress.gapFrameForTest, progress.bounds.contains(line),
+                          abs(line.minX - min(expectedFill, marker.midX)) < 0.01,
+                          abs(line.maxX - max(expectedFill, marker.midX)) < 0.01,
+                          abs(line.maxY + 3 - progress.trackFrameForTest.minY) < 0.01 else {
+                        return fail("missing or misplaced hover comparison line")
+                    }
+                } else if progress.gapFrameForTest != nil { return fail("unexpected line on equal values") }
+                let reset = row.resetLabelForTest
+                let warns = comparison.needsWarning(reset: quota.resetPresentation)
+                if warns {
+                    guard let warning = row.warningLabel, warning.stringValue == comparison.detail,
+                          warning.frame.height > 0, warning.frame.width + 0.5 >= warning.intrinsicContentSize.width,
+                          reset.stringValue == quota.resetDisplayText else {
+                        return fail("low balance must show its comparison and retain reset time")
+                    }
+                } else if row.warningLabel != nil {
+                    return fail("unexpected warning")
+                }
+                // NSTextField 的 frame 含两侧留白，Auto Layout 对齐的是 alignmentRect。
+                let aligned = reset.alignmentRect(forFrame: reset.frame)
+                guard let parent = reset.superview,
+                      warns || [comparison.detail, comparison.compactDetail, comparison.status].contains(reset.stringValue),
+                      aligned.width + 0.5 >= reset.intrinsicContentSize.width,
+                      parent.convert(aligned, to: card).maxX <= card.bounds.width - PanelCardView.contentInset + 0.5,
+                      reset.accessibilityLabel() == (warns ? quota.resetOriginalText : quota.allowanceHelp) else {
+                    return fail("hover overflow: \(reset.stringValue), field=\(reset.convert(reset.bounds, to: card)), intrinsic=\(reset.intrinsicContentSize.width), card=\(card.bounds.width), AX=\(reset.accessibilityLabel() == quota.allowanceHelp)")
+                }
+                progress.setRowHovered(false)
+            }
+            guard progress.gapFrameForTest == nil else { return fail("line remained after hover exit") }
+            if let pace = quota.pace {
+                guard let marker = progress.markerFrameForTest else { return fail("marker missing") }
+                guard abs(marker.width - QuotaProgressView.markerWidth) < 0.01,
+                      abs(marker.height - QuotaProgressView.markerHeight) < 0.01,
+                      marker.minX >= -0.01, marker.maxX <= progress.bounds.width + 0.01 else {
+                    return fail("marker clipped: \(marker) in \(progress.bounds)")
+                }
+                let expectedX = (progress.bounds.width - marker.width) * CGFloat(pace.referenceRatio)
+                let expectedHelp = quota.comparison == nil ? quota.paceDetail : quota.allowanceHelp
+                let spoken = progress.accessibilityValue() as? String
+                guard abs(marker.minX - expectedX) < 0.01,
+                      abs(progress.markerBorderWidthForTest - 1) < 0.01,
+                      progress.toolTip == expectedHelp,
+                      spoken?.contains(quota.paceDetail ?? "") == true,
+                      quota.comparison == nil || (spoken?.contains(quota.comparison?.detail ?? "") == true
+                                                  && spoken?.contains("匀速估算") == true) else {
+                    return fail("marker position, border, tooltip or VoiceOver mismatch")
+                }
+            } else if progress.markerFrameForTest != nil {
+                return fail("degraded row unexpectedly drew marker")
+            }
+        }
+        let args = CommandLine.arguments
+        if args.contains("--visual-preview-quota-elapsed") {
+            guard model.quotas[0].resetDisplayText == "等待重置确认", model.quotas[0].remainingRatio == nil,
+                  model.quotas[0].pace == nil, !progressViews[0].acceptsFirstResponder,
+                  model.quotas[1].resetPresentation?.phase == .approaching else { return fail("elapsed or countdown state") }
+        }
+        if args.contains("--visual-preview-quota-pace") {
+            guard model.quotas[0].paceDetail?.contains("比参考多") == true,
+                  model.quotas[1].paceDetail?.hasSuffix("持平") == true,
+                  model.quotas[2].paceDetail?.contains("比参考少") == true else {
+                return fail("above/equal/below fixture mismatch")
+            }
+        }
+        if args.contains("--visual-preview-quota-pace-degraded") {
+            guard model.quotas.allSatisfy({ $0.pace == nil }), !hasLegend else {
+                return fail("missing reset/stale/error fixture did not fully degrade")
+            }
+        }
+        if args.contains("--visual-preview-quota-pace-endpoints") {
+            guard model.quotas[0].pace?.referenceRatio == 0,
+                  model.quotas[1].pace?.referenceRatio == 1,
+                  model.quotas[2].paceDetail?.contains("剩余 <1%") == true,
+                  model.quotas[2].paceDetail?.contains("49.7 个百分点") == true else {
+                return fail("endpoint or raw <1% delta mismatch")
+            }
         }
         return true
     }
@@ -4856,11 +6110,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               canvasValue.contains("最后观测时间"), canvasValue.contains("已用") else {
             return fail("canvas VoiceOver value incomplete: \(String(describing: initialCanvas.accessibilityValue()))")
         }
-        guard initial.statusTextForPreview == items[12].detailTitle else {
+        func showsCycleDetails(_ item: QuotaCycleItem) -> Bool {
+            if continuousDetails { return initial.showsInlineDetailsForPreview(item) }
+            return initial.statusTextForPreview == item.detailTitle
+                && initialCanvas.toolTipForPreview?.contains(item.detailTitle) == true
+                && initialCanvas.toolTipForPreview?.contains(item.detailValue) == true
+        }
+        guard showsCycleDetails(items[12]) else {
             return fail("status line does not match the default current cycle")
         }
 
-        // B. 整列悬停临时联动：固定选择不动，tooltip/主数值跟随悬停项，移出后恢复。
+        // B. 整列悬停临时联动：固定选择不动，详情跟随悬停项，移出后恢复。
         // 新视觉约束：无图内浮层子视图、无整幅焦点外框。
         guard initialCanvas.canvasSubviewCountForPreview == 0 else {
             return fail("chart must not render any in-canvas overlay view")
@@ -4868,6 +6128,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard initialCanvas.focusRingTypeForPreview == .none else {
             return fail("chart must not draw a full-canvas focus ring")
         }
+        // 小屏或长明细上，前一组折叠/滚动测试可能让图表留在可见区外。
+        // 先像用户一样滚到图表，再换算窗口坐标并走原生事件派发。
+        initialCanvas.scrollToVisible(initialCanvas.bounds)
         guard let hoverPoint = slotCenter(initial, 0) else { return fail("slot 0 frame") }
         guard postEnterExit(.mouseEntered, at: hoverPoint, in: initialCanvas) else {
             return fail("post hover enter event")
@@ -4876,10 +6139,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return fail("hover column 0 must temporarily show item 7, got \(String(describing: initial.displayedItem?.id))")
         }
         guard quotaBrowser.selectedCycleID == nil else { return fail("hover must not pin a selection") }
-        guard initialCanvas.toolTipForPreview?.contains(items[7].detailTitle) == true,
-              initialCanvas.toolTipForPreview?.contains(items[7].detailValue) == true,
-              initial.statusTextForPreview == items[7].detailTitle else {
-            return fail("hover must link the canvas tooltip and status line to the hovered cycle")
+        guard showsCycleDetails(items[7]) else {
+            return fail("hover must link the details and status line to the hovered cycle")
         }
         // 移出点放在画布正下方（状态行区域），确保离开画布跟踪区触发 mouseExited
         let exitPoint = initialCanvas.convert(
@@ -4889,23 +6150,22 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard initial.displayedItem?.id == newestID,
               initialCanvas.hoveredID == nil,
-              initialCanvas.toolTipForPreview?.contains(items[12].detailTitle) == true,
-              initial.statusTextForPreview == items[12].detailTitle else {
-            return fail("mouse exit must restore the default display and tooltip")
+              showsCycleDetails(items[12]) else {
+            return fail("mouse exit must restore the default display and details")
         }
 
         // C. 点击固定：真实 mouseDown 落在第 4 列（本屏第 4 个 = 全量下标 10）。
         guard let clickPoint = slotCenter(initial, 3) else { return fail("slot 3 frame") }
+        guard initialCanvas.visibleRect.contains(initialCanvas.convert(clickPoint, from: nil)) else {
+            return fail("slot 3 outside visible chart after scrolling: \(initialCanvas.visibleRect)")
+        }
         guard postMouse(.leftMouseDown, at: clickPoint, clickCount: 1),
               postMouse(.leftMouseUp, at: clickPoint, clickCount: 1) else { return fail("post click events") }
         guard quotaBrowser.selectedCycleID == chronologicalIDs[10] else {
             return fail("click must pin item 10, got \(String(describing: quotaBrowser.selectedCycleID))")
         }
-        guard initialCanvas.hoveredID == nil,
-              initialCanvas.toolTipForPreview?.contains(items[10].detailTitle) == true,
-              initialCanvas.toolTipForPreview?.contains(items[10].detailValue) == true,
-              initial.statusTextForPreview == items[10].detailTitle else {
-            return fail("click must pin status line and tooltip to the clicked cycle without leaving a hover")
+        guard initialCanvas.hoveredID == nil, showsCycleDetails(items[10]) else {
+            return fail("click must pin details to the clicked cycle without leaving a hover")
         }
         guard window.firstResponder === initialCanvas else { return fail("click must focus canvas for arrow keys") }
         // 焦点进出回归：画布可成为第一响应者，主动退出后焦点真正离开
@@ -4924,6 +6184,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard initial.displayedItem?.id == chronologicalIDs[10] else {
             return fail("mouse exit after click must keep pinned display")
         }
+        // 直接移出不会触发 onHover(nil)。再经过第二列移出，防止视图回读建卡时的旧固定项。
+        guard let other = slotCenter(initial, 1),
+              postEnterExit(.mouseEntered, at: other, in: initialCanvas),
+              initial.displayedItem?.id == chronologicalIDs[8],
+              postEnterExit(.mouseExited, at: exitPoint, in: initialCanvas),
+              quotaBrowser.selectedCycleID == chronologicalIDs[10],
+              initialCanvas.effectiveID == chronologicalIDs[10],
+              showsCycleDetails(items[10]),
+              initialCanvas.accessibilityValue() as? String == items[10].accessibilityText else {
+            return fail("hovering another column must not reset the pinned cycle")
+        }
 
         // D. 方向键逐组并跨页：10 → 7 同页，再一格跨到上一页（第 2/2 页，选中该屏最右）。
         for (step, expectedID) in [(0, chronologicalIDs[9]), (1, chronologicalIDs[8]), (2, chronologicalIDs[7])] {
@@ -4937,6 +6208,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard let paged = section(), hasLabel("第 2/2 页", in: paged) else { return fail("page 2 label") }
         guard paged.displayedItem?.id == chronologicalIDs[6],
+              !continuousDetails || paged.showsInlineDetailsForPreview(items[6]),
               paged.statusTextForPreview == items[6].detailTitle else {
             return fail("page 2 selection display")
         }
@@ -5031,8 +6303,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
         // I. 折叠重开保留本进程状态。
         toggleHistory()
-        guard !historyExpanded, let collapsed = section(), canvas(collapsed) == nil else {
-            return fail("collapse must hide the chart")
+        guard !historyExpanded, let collapsed = section(), canvas(collapsed) == nil,
+              let summary = items.last?.currentSummary, hasLabel(summary, in: collapsed) else {
+            return fail("collapse must hide the chart and summarize the latest cycle")
         }
         toggleHistory()
         guard historyExpanded, let reopened = section(),
@@ -5065,10 +6338,28 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             guard postKey(124, "\u{2192}") else { return fail("post pinned clamp arrow") }
         }
         guard quotaBrowser.selectedCycleID == newestID else { return fail("pinned newest clamp") }
+        // 跨过重置点后尚无新观测，历史快照不变也要刷新状态行、当前标识和提示。
+        var expired = model
+        expired.historyResetElapsed = true
+        update(model: expired)
+        guard runLoopUntil("history reset pending", {
+            guard let view = section(), let chart = canvas(view), let item = view.displayedItem else { return false }
+            return item.id == newestID && !item.isCurrent
+                && view.statusTextForPreview?.contains(QuotaOverview.awaitingReset) == true
+                && (continuousDetails
+                    ? item.detailValue.contains("当时剩余") && view.showsInlineDetailsForPreview(item)
+                    : chart.toolTipForPreview?.contains("当时剩余") == true)
+                && !hasLabel("● 当前", in: view)
+        }) else { return false }
+        update(model: model)
+        guard runLoopUntil("history reset restored", {
+            guard let view = section() else { return false }
+            return view.displayedItem?.isCurrent == true && hasLabel("● 当前", in: view)
+        }) else { return false }
         return true
     }
 
-    /// 逐一点击两个板块的三个周期行，核对明细数量、列坐标和刷新后的展开状态。
+    /// 逐一点击三个周期行，核对明细数量、列坐标、焦点和刷新后的展开状态。
     func verifyTokenBucketInteractionsForPreview() -> Bool {
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
@@ -5086,6 +6377,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             stack.layoutSubtreeIfNeeded()
             let summary = rows(#selector(toggleUsageBucket(_:)))[0].cells
             guard let detail = details().first else { return false }
+            let modelName = detail.columnLabels[0]
+            guard usesMoon ? (modelName.toolTip == nil && modelName.allowsExpansionToolTips)
+                : modelName.toolTip == modelName.stringValue else { return false }
             for index in 1..<4 {
                 let summaryLabel = summary.columnLabels[index]
                 let detailLabel = detail.columnLabels[index]
@@ -5096,14 +6390,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }
             return true
         }
-        guard rows(#selector(toggleUsageBucket(_:))).count == 3,
+        guard let window = keyWindowForPreview(), rows(#selector(toggleUsageBucket(_:))).count == 3,
               rows(#selector(toggleUsageBucket(_:))).allSatisfy({ $0.verifyHoverForPreview() }),
               detailCount() == 0 else { return false }
         for (index, expected) in [(0, 2), (1, 4), (2, 6)] {
-            rows(#selector(toggleUsageBucket(_:)))[index].performClick(nil)
-            guard detailCount() == expected else { return false }
+            let row = rows(#selector(toggleUsageBucket(_:)))[index]
+            guard window.makeFirstResponder(row) else { return false }
+            row.performClick(nil)
+            guard detailCount() == expected,
+                  window.firstResponder === rows(#selector(toggleUsageBucket(_:)))[index] else { return false }
             if index == 0, !numericColumnsAligned() { return false }
         }
+        window.makeFirstResponder(nil)
         rows(#selector(toggleUsageBucket(_:)))[1].performClick(nil)
         guard detailCount() == 4, let model = model else { return false }
         update(model: model)
@@ -5113,19 +6411,23 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     // Runs against one real popover after AppKit has settled the initial presentation.
     func runPopoverResizeTest(outputDirectory: String) {
         func fail(_ message: String) { fputs("KimiUsage popover test: FAIL: \(message)\n", stderr); exit(1) }
-        func row() -> TokenBucketRow? {
+        let measureMoon = showingMoonSummary
+        func row() -> NSButton? {
             func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { all($0) } }
+            if measureMoon {
+                return all(footerContainer).first { $0.identifier?.rawValue == "PanelRole.footer.details" } as? NSButton
+            }
             return all(stack).compactMap { $0 as? TokenBucketRow }
                 .first { $0.action == #selector(toggleUsageBucket(_:)) && $0.tag == 0 }
         }
-        toggleBrief()
+        if !measureMoon { toggleBrief() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             guard self.isOpen, let window = self.contentController.view.window,
                   let button = self.anchorButton, let buttonWindow = button.window,
                   let document = self.scrollView.documentView, let first = row() else { return fail("initial state") }
             let initial = window.frame
             let controller = self.popover.contentViewController
-            let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            let anchor = self.resizePreviewAnchor?.frame ?? buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
             func stable(_ frame: NSRect) -> Bool {
                 self.isOpen && self.contentController.view.window === window &&
                     self.popover.contentViewController === controller && self.scrollView.documentView === document &&
@@ -5245,18 +6547,64 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     func show(anchoredTo button: NSStatusBarButton) {
         guard let buttonWindow = button.window else { return }
         anchorButton = button
-        if needsRebuild { rebuildContent(); needsRebuild = false }
+        if needsRebuild || renderedModel?.accountLine != model.map(presentation)?.accountLine { rebuildContent(); needsRebuild = false }
         layoutPanel(buttonWindow: buttonWindow)
         applyBackgroundStyle()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        // 命令行预览的状态图标可能被系统收纳到屏幕外，AppKit 会把弹窗放到左下角。
+        // 仅尺寸测试在这种情况下给同一个 Popover 提供可见的临时顶边锚点。
+        var anchor: NSView = button
+        if previewSuppressesPersistence, CommandLine.arguments.contains(where: { $0.hasPrefix("--visual-preview-popover-test=") }),
+           let screen = buttonWindow.screen ?? NSScreen.main {
+            let frame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            if frame.midY < screen.visibleFrame.maxY - 8 || !screen.frame.intersects(frame) {
+                let rect = NSRect(x: screen.visibleFrame.midX, y: screen.visibleFrame.maxY - 22, width: 44, height: 22)
+                let host = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+                host.isOpaque = false
+                host.backgroundColor = .clear
+                host.ignoresMouseEvents = true
+                host.orderFrontRegardless()
+                resizePreviewAnchor = host
+                anchor = host.contentView ?? button
+                print("KimiUsage resize preview: offscreen status item \(frame); using test anchor \(rect)")
+            }
+        }
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         // 深色 chrome 需在 show 之后显式赋外观；生产路径 previewAppearance 为 nil，行为不变。
         popover.appearance = previewAppearance
         // 弹出时不把初始第一响应者落在首个可聚焦控件上：焦点强调会让该控件染上品牌蓝。
         // Tab / Full Keyboard Access 导航不依赖初始第一响应者，键盘可达性不受影响。
         contentController.view.window?.makeFirstResponder(nil)
+        contentController.view.window?.recalculateKeyViewLoop()
         if isOpen { installMonitors() }
-        scrollView.contentView.scroll(to: .zero)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        if presentedByHover {
+            // 悬停预览尊重卡片排序/显隐，但从剩余额度卡开始，不覆盖主动阅读锚点。
+            let offset = renderedCards[.quota].map {
+                KimiPanelReadingPosition.top(of: $0, in: stack) - 8
+            } ?? 0
+            scroll(to: -max(0, offset))
+        } else {
+            restore(savedPosition)
+        }
+    }
+
+    /// hover 面板第一次主动点击后固定，并恢复真实账号行。延迟到当前按钮/菜单事件结束再换展示副本。
+    func pinPreview(restoreReading: Bool = false) {
+        guard presentedByHover else { return }
+        let resumeDetails = showingMoonSummary && moonDetails && restoreReading
+        if showingMoonSummary && !restoreReading { moonDetails = false }
+        presentedByHover = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isOpen, !self.presentedByHover, let model = self.model else { return }
+            if resumeDetails && self.usesMoon {
+                self.refreshPanelLayout()
+                self.restore(self.savedPosition)
+                return
+            }
+            let visible = self.presentation(model)
+            self.installChrome(model: visible)
+            self.renderedModel?.accountLine = visible.accountLine
+            if restoreReading { self.restore(self.savedPosition) }
+        }
     }
 
     private func layoutPanel(buttonWindow: NSWindow) {
@@ -5271,7 +6619,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         stack.layoutSubtreeIfNeeded()
         let chromeHeight = headerContainer.fittingSize.height + footerContainer.fittingSize.height
         let fittingHeight = max(chromeHeight + stack.fittingSize.height, 240)
-        let maximumHeight = max(240, visible.height * 0.85)
+        // 大屏上默认六卡可能无需滚动；交互回归显式制造滚动区，不依赖当前显示器高度。
+        let constrainedPreview = CommandLine.arguments.contains("--visual-preview-panel-test")
+            || (CommandLine.arguments.contains("--visual-preview-test") && CommandLine.arguments.contains("--visual-preview-long"))
+        let maximumHeight = min(max(240, visible.height * 0.85), constrainedPreview ? 540 : .greatestFiniteMagnitude)
         let desiredSize = NSSize(width: panelWidth, height: min(fittingHeight, maximumHeight))
         contentController.preferredContentSize = desiredSize
         popover.contentSize = desiredSize
@@ -5283,6 +6634,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private func installMonitors() {
         removeMonitors()
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard self?.popover.behavior != .applicationDefined else { return }
             let location = NSEvent.mouseLocation
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -5294,12 +6646,25 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self = self else { return event }
             if event.type == .keyDown {
-                if event.keyCode == 53 { self.close(); return nil }
+                if event.keyCode == 53 {
+                    if NSApp.modalWindow != nil { return event }
+                    // Esc 只作用于眼前的界面，返回时保留主面板的比较基准。
+                    if self.currentCardSettingsEditor?.cancelDragIfNeeded() == true { return nil }
+                    if self.showingCardSettings { self.finishCardSettings(); return nil }
+                    if self.updateConfirmation != nil { self.cancelUpdateConfirmation(); return nil }
+                    if self.activeDailyChart?.cancelComparison() == true { return nil }
+                    if (self.renderedCards[.quota] as? MoonQuotaSection)?.cancelSelection() == true { return nil }
+                    self.close()
+                    return nil
+                }
                 return event
             }
             if event.window === self.contentController.view.window || event.window === self.anchorButton?.window {
                 // 面板内点击即固定为常开（hover 呈现语义）；图标点击由宿主 togglePanel 分派
-                if event.window === self.contentController.view.window { self.onPanelBodyClick?() }
+                if event.window === self.contentController.view.window {
+                    self.pinPreview()
+                    self.onPanelBodyClick?()
+                }
                 return event
             }
             self.close()
@@ -5309,26 +6674,37 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     // MARK: 背景样式菜单与应用
 
+    private var selectedBackgroundStyle: PanelBackgroundStyle {
+        previewBackgroundOverride ?? storedBackgroundStyle
+    }
+
+    // 旧系统的父菜单和面板使用兼容样式，子菜单仍勾选用户原来的选择。
+    private var supportedBackgroundStyle: PanelBackgroundStyle {
+        let style = selectedBackgroundStyle
+        return style == .liquidGlass && !Self.isLiquidGlassSupported ? .classicMaterial : style
+    }
+
     /// 统一背景应用入口：面板打开、样式切换、系统「降低透明度」通知都走这里；
-    /// 只切换背景层 hidden/opacity，不 rebuild 内容，不改写已保存偏好。
+    /// 只更新面板和卡片的材质层，不重建内容、不改写已保存偏好。
     func applyBackgroundStyle() {
-        var style = previewBackgroundOverride ?? storedBackgroundStyle
-        // 旧系统没有原生液态玻璃 chrome：存储值不变，渲染降级为经典毛玻璃。
-        if style == .liquidGlass && !Self.isLiquidGlassSupported { style = .classicMaterial }
         let reduceTransparency = previewReduceTransparencyOverride
             ?? NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        // 降低透明度临时强制 solid，退出无障碍设置后自动回到用户偏好。
-        if reduceTransparency { style = .solid }
+        // 降低透明度只影响渲染，不改变菜单和偏好。
+        let style: PanelBackgroundStyle = reduceTransparency ? .solid : supportedBackgroundStyle
+        let contrast = previewIncreaseContrastOverride ?? NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        material = KimiPanelMaterial(style: style, increasedContrast: contrast)
+        veil.apply(material, moon: usesMoon)
+        for case let card as PanelCardView in stack.arrangedSubviews { card.surface.apply(material) }
+        (renderedCards[.quota] as? MoonQuotaSection)?.applyContrast(contrast)
         switch style {
         case .solid:
             solid.isHidden = false
-            solid.opacity = 1
             effect.isHidden = true
         case .classicMaterial:
             solid.isHidden = true
             effect.isHidden = false
         case .liquidGlass:
-            // macOS 26+：自绘背景层全部隐藏，露出新 SDK 原生 NSPopover chrome（液态玻璃）。
+            // macOS 26+：保留原生 Popover、低浓度遮罩和逐卡玻璃。
             solid.isHidden = true
             effect.isHidden = true
         }
@@ -5339,7 +6715,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     func makeBackgroundStyleMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let active = previewBackgroundOverride ?? storedBackgroundStyle
+        let active = selectedBackgroundStyle
         for style in PanelBackgroundStyle.allCases {
             let legacy = style == .liquidGlass && !Self.isLiquidGlassSupported
             let item = NSMenuItem(title: legacy ? "液态玻璃（需 macOS 26+）" : style.menuTitle,
@@ -5349,54 +6725,121 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             item.state = style == active ? .on : .off
             if legacy {
                 item.isEnabled = false
-                item.toolTip = "需 macOS 26+"
+                if !usesMoon { item.toolTip = "需 macOS 26+" }
             }
             menu.addItem(item)
         }
         return menu
     }
 
-    /// ⚙ 面板设置菜单（分组结构）：外观与布局（卡片设置入口 + 背景样式子菜单，父标题带当前
-    /// 生效样式）+ 通用设置（悬停自动展开 + 开机自启开关）+ 退出 KimiUsage（⌘Q）。
-    /// 禁用组头仅作分区导航（无 action、isEnabled=false）；退出语义经 quitItemHandler 在宿主
-    /// 执行（NSApp.terminate / preview 计数）。离线测试直接断言本返回值，不弹出真实 NSMenu。
-    func makePanelSettingsMenu() -> NSMenu {
-        func groupHeader(_ title: String) -> NSMenuItem {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            item.attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
+    private func makeDesignMenu() -> NSMenu {
+        let choices = NSMenu()
+        for choice in KimiPanelDesign.allCases {
+            let option = NSMenuItem(title: choice.title, action: #selector(selectDesign(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = choice.rawValue
+            option.state = choice == design ? .on : .off
+            choices.addItem(option)
+        }
+        return choices
+    }
+
+    private var canChangePanelLayout: Bool {
+        !showingCardSettings && updateConfirmation == nil
+    }
+
+    @objc private func selectDesign(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let next = KimiPanelDesign(rawValue: raw),
+              next != design, canChangePanelLayout else { return }
+        if !usesMoon { classicPosition = readingPosition() }
+        design = next
+        if persistenceEnabled { UserDefaults.standard.set(next.rawValue, forKey: KimiPanelDesign.key) }
+        moonDetails = false
+        savedPosition = usesMoon ? nil : classicPosition
+        refreshPanelLayout()
+        applyBackgroundStyle()
+        restore(savedPosition)
+        contentController.view.window?.recalculateKeyViewLoop()
+    }
+
+    @objc fileprivate func toggleMoonDetails() {
+        guard canToggleMoonDetails else { return }
+        pinPreview()
+        moonDetails.toggle()
+        refreshPanelLayout()
+        scroll(to: 0)
+    }
+
+    private var hoverPanelEnabled: Bool {
+        hoverPanelMenuStateProvider?() ?? PanelHoverPreference.load()
+    }
+
+    /// 用同一右对齐制表位排版两行。按最长选项留宽，切换后不挤压名称。
+    /// 保留原生菜单项，由 AppKit 处理高亮文字、子菜单箭头和键盘导航。
+    private func addStyleItems(to menu: NSMenu) {
+        let font = NSFont.menuFont(ofSize: 0)
+        let valueFont = NSFont.menuFont(ofSize: font.pointSize - 1)
+        let designName = "面板样式"
+        let backgroundName = "背景样式"
+        let values = KimiPanelDesign.allCases.map(\.title) + PanelBackgroundStyle.allCases.map(\.menuTitle)
+        func widest(_ texts: [String], _ font: NSFont) -> CGFloat {
+            ceil(texts.lazy.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0)
+        }
+        let edge = widest([designName, backgroundName], font) + 32 + widest(values, valueFont)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = [NSTextTab(textAlignment: .right, location: edge)]
+        func row(_ name: String, _ value: String, _ submenu: NSMenu) -> NSMenuItem {
+            let title = NSMutableAttributedString(string: name + "\t", attributes: [
+                .font: font, .paragraphStyle: paragraph])
+            title.append(NSAttributedString(string: value, attributes: [
+                .font: valueFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph]))
+            let item = NSMenuItem(title: title.string, action: nil, keyEquivalent: "")
+            item.attributedTitle = title
+            item.submenu = submenu
             return item
         }
+        let designItem = row(designName, design.title, makeDesignMenu())
+        designItem.isEnabled = canChangePanelLayout
+        menu.addItem(designItem)
+        menu.addItem(row(backgroundName, supportedBackgroundStyle.menuTitle, makeBackgroundStyleMenu()))
+    }
+
+    func makePanelSettingsMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.addItem(groupHeader("外观与布局"))
-        let cards = NSMenuItem(title: "卡片显示与排序…", action: #selector(showCardSettings), keyEquivalent: "")
-        cards.target = self
-        cards.isEnabled = !showingCardSettings   // 设置页打开中禁用入口，避免重复进入
-        menu.addItem(cards)
-        // 父标题带当前生效样式：liquidGlass 在非 macOS 26 渲染降级 classicMaterial，标题用降级后实值
-        let active = previewBackgroundOverride ?? storedBackgroundStyle
-        let effective: PanelBackgroundStyle =
-            (active == .liquidGlass && !Self.isLiquidGlassSupported) ? .classicMaterial : active
-        let background = NSMenuItem(title: "背景样式（\(effective.menuTitle)）", action: nil, keyEquivalent: "")
-        background.submenu = makeBackgroundStyleMenu()
-        menu.addItem(background)
+        func addGroupHeader(_ title: String) {
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            item.attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor])
+        }
+        func addAction(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = self
+            return item
+        }
+
+        addGroupHeader("外观与布局")
+        addStyleItems(to: menu)
+        addAction("卡片显示与排序…", #selector(showCardSettings)).isEnabled = canChangePanelLayout
+
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(groupHeader("通用设置"))
-        let hover = NSMenuItem(title: "悬停自动展开", action: #selector(toggleHoverPanel), keyEquivalent: "")
-        hover.target = self
-        hover.state = (hoverPanelMenuStateProvider?() ?? PanelHoverPreference.load()) ? .on : .off
-        menu.addItem(hover)
-        let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
-        login.target = self
+        addGroupHeader("通用设置")
+        let hover = addAction("悬停自动展开", #selector(toggleHoverPanel))
+        hover.state = hoverPanelEnabled ? .on : .off
+        let privacy = addAction("悬停时隐藏账号信息", #selector(toggleHoverPrivacy))
+        privacy.indentationLevel = 1
+        privacy.isEnabled = hover.state == .on
+        privacy.state = hideAccountOnHover ? .on : .off
+        let login = addAction("开机自启", #selector(toggleLoginItem))
         login.state = (loginItemMenuStateProvider?() ?? false) ? .on : .off
-        menu.addItem(login)
+        if usesMoon {
+            let item = addAction("检查更新…   \(model?.version ?? "")", #selector(requestUpdateCheck))
+            if !item.title.hasSuffix(BuildInfo.version) { item.toolTip = BuildInfo.version }
+        }
+
         menu.addItem(NSMenuItem.separator())
-        let quit = NSMenuItem(title: "退出 KimiUsage", action: #selector(quitFromMenu), keyEquivalent: "q")
-        quit.target = self
-        quit.keyEquivalentModifierMask = .command
-        menu.addItem(quit)
+        addAction("退出 KimiUsage", #selector(quitFromMenu), key: "q").keyEquivalentModifierMask = .command
         return menu
     }
 
@@ -5406,6 +6849,16 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     /// ⚙ 菜单悬停开关动作：翻转逻辑在宿主（控制器为准 + 生产落盘），控制器只承接菜单事件。
     @objc private func toggleHoverPanel() { hoverPanelToggleHandler?() }
+
+    @objc private func toggleHoverPrivacy() {
+        guard hoverPanelEnabled else { return }
+        hideAccountOnHover.toggle()
+        if persistenceEnabled { PanelHoverPrivacyPreference.save(hideAccountOnHover) }
+        if presentedByHover { refreshPanelLayout(reusingStableCards: true) }
+    }
+
+    /// 预览覆盖初始偏好值，演示选择不写入生产偏好。
+    func previewOverrideHoverPrivacy(_ enabled: Bool = true) { hideAccountOnHover = enabled }
 
     /// ⚙ 菜单自启开关动作：翻转逻辑在宿主（plist 真值 + opt-out 记忆 + launchctl），
     /// 控制器只承接菜单事件；面板保持打开。
@@ -5441,8 +6894,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     /// 只重置卡片顺序与显隐；不动背景样式、折叠状态、每日选中或任何凭据。
     @objc func restoreDefaultCardLayout() {
-        panelLayout = .default
-        if persistenceEnabled { KimiPanelLayoutStore.save(panelLayout) }
+        panelLayout.restoreDefaultArrangement()
+        persistPanelLayout()
         refreshPanelLayout()
     }
 
@@ -5468,11 +6921,19 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     func close() { popover.performClose(nil) }
 
     func popoverDidClose(_ notification: Notification) {
+        if !presentedByHover { savedPosition = returnPosition ?? readingPosition() }
+        returnPosition = nil
         removeMonitors()
         updateConfirmation = nil
         showingCardSettings = false   // 关闭面板退出设置页，但保留已修改布局（GLM 同款）
+        currentCardSettingsEditor = nil
+        showingFailures = false
+        invalidateRefreshFeedback()
         needsRebuild = true
+        presentedByHover = false
         anchorButton = nil
+        resizePreviewAnchor?.orderOut(nil)
+        resizePreviewAnchor = nil
         onClose?()
     }
 }
@@ -5481,33 +6942,36 @@ private final class TokenDetailRow: NSView {
     let isModelDetail: Bool
     private(set) var columnLabels: [NSTextField] = []
 
-    init(values: [String], header: Bool, accent: PanelAccent, modelDetail: Bool = false) {
+    init(values: [String], header: Bool, modelDetail: Bool = false, moonDetails: Bool = false) {
         isModelDetail = modelDetail
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
         row.distribution = .fillEqually
         for (index, value) in values.enumerated() {
-            let size: CGFloat = header ? 10 : (modelDetail ? (index == 0 ? 9 : 10) : 11)
+            let summary = !header && !modelDetail
+            let classicSize: CGFloat = header ? 10 : (modelDetail ? (index == 0 ? 9 : 10) : 11)
+            let size: CGFloat = moonDetails ? (summary ? (index == 1 ? 13 : 12) : 11) : classicSize
             let label = PanelUI.label(value, size: size,
-                weight: header || modelDetail ? .regular : (index == 0 ? .regular : .semibold),
-                color: header || modelDetail ? .secondaryLabelColor : (index == 1 ? accent.color : .labelColor),
+                weight: summary && index == 1 ? .semibold : .regular,
+                color: summary && index < 2 ? .labelColor : .secondaryLabelColor,
                 wrapping: false, monospacedDigits: !header && index > 0)
             label.alignment = index == 0 ? .left : .right
             if modelDetail && index == 0 {
                 label.maximumNumberOfLines = 1
                 label.lineBreakMode = .byTruncatingMiddle
-                label.toolTip = value
+                label.setPanelTextHelp(value, moon: moonDetails)
             }
             row.addArrangedSubview(label)
             columnLabels.append(label)
         }
         addSubview(row)
+        let inset: CGFloat = moonDetails && !header ? (modelDetail ? 3 : 4) : 2
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            row.topAnchor.constraint(equalTo: topAnchor, constant: inset),
             row.leadingAnchor.constraint(equalTo: leadingAnchor),
             row.trailingAnchor.constraint(equalTo: trailingAnchor),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset)
         ])
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -5520,16 +6984,19 @@ private final class TokenBucketRow: NSButton {
         if event.keyCode == 49 || event.keyCode == 36 { performClick(nil) } else { super.keyDown(with: event) }
     }
     let cells: TokenDetailRow
+    private let moonDetails: Bool
     private var hovered = false { didSet { needsDisplay = true } }
     override var wantsUpdateLayer: Bool { true }
 
-    init(bucket: UsagePanelModel.TokenBucket, accent: PanelAccent, expanded: Bool,
-         tag: Int, target: AnyObject, action: Selector) {
-        // 折叠箭头 ›/⌄ 对齐 CodexUsage 用量情况行；禁用行（无模型明细）不带箭头，避免死 affordance
+    init(bucket: UsagePanelModel.TokenBucket, expanded: Bool,
+         tag: Int, target: AnyObject, action: Selector, moonDetails: Bool = false) {
+        self.moonDetails = moonDetails
+        // 无模型明细的行不显示展开箭头。
         let arrow = bucket.models.isEmpty ? "" : (expanded ? "⌄ " : "› ")
         cells = TokenDetailRow(values: [arrow + bucket.summaryLabel, bucket.total, bucket.input, bucket.output],
-            header: false, accent: accent)
+            header: false, moonDetails: moonDetails)
         super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("kimi-bucket-\(tag)")
         translatesAutoresizingMaskIntoConstraints = false
         title = ""
         isBordered = false
@@ -5547,13 +7014,17 @@ private final class TokenBucketRow: NSButton {
             cells.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
         let summary = "\(bucket.detailLabel)，总量 \(bucket.total)，输入 \(bucket.input)，输出 \(bucket.output)"
-        toolTip = bucket.models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细")
+        if !moonDetails {
+            toolTip = bucket.models.isEmpty ? "暂无模型明细" : (expanded ? "收起模型明细" : "展开模型明细")
+        }
+        if !bucket.models.isEmpty { setAccessibilityExpanded(expanded) }
         setAccessibilityLabel(summary + (bucket.models.isEmpty ? "，无模型明细" : "，\(expanded ? "收起" : "展开")模型明细"))
     }
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovered && isEnabled ? 0.08 : 0).cgColor
+            let tint = moonDetails ? PanelAccent.codex.color : NSColor.labelColor
+            layer?.backgroundColor = tint.withAlphaComponent(hovered && isEnabled ? 0.08 : 0).cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -5588,32 +7059,39 @@ private final class TokenBucketRow: NSButton {
 
 private final class TokenSectionView: NSView {
     init(model: UsagePanelModel.TokenSection, expanded: Bool, expandedBuckets: Set<Int>,
-         target: AnyObject, action: Selector, bucketAction: Selector) {
+         target: AnyObject, action: Selector, bucketAction: Selector, moonDetails: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let root = PanelUI.stack(spacing: 3)
-        let toggle = PanelUI.disclosureToggle(expanded: expanded, section: model.title,
-                                              target: target, action: action)
-        let header = PanelUI.cardHeader(icon: model.accent.symbol, iconColor: model.accent.color,
-                                        title: model.title, trailing: [toggle])
+        let root = PanelUI.stack(spacing: moonDetails ? 2 : 3)
+        let summary = model.buckets.first.flatMap { bucket in
+            bucket.total == "--" ? nil : "\(bucket.summaryLabel) · \(bucket.total)"
+        }
+        let header = KimiSectionHeading.make(title: model.title, icon: model.accent.symbol, expanded: expanded,
+                                             target: target, action: action,
+                                             summary: moonDetails && expanded ? "Token" : summary,
+                                             moonDetails: moonDetails)
         PanelUI.addFullWidth(header, to: root)
-        if expanded {
-            let tableHeader = TokenDetailRow(values: ["周期", "总量", "输入", "输出"], header: true, accent: model.accent)
+        if expanded && model.buckets.contains(where: { $0.total != "--" }) {
+            let tableHeader = TokenDetailRow(values: ["周期", "总量", "输入", "输出"], header: true,
+                                             moonDetails: moonDetails)
             PanelUI.addFullWidth(tableHeader, to: root)
             for (index, bucket) in model.buckets.enumerated() {
-                let row = TokenBucketRow(bucket: bucket, accent: model.accent,
-                    expanded: expandedBuckets.contains(index), tag: index, target: target, action: bucketAction)
+                let row = TokenBucketRow(bucket: bucket,
+                    expanded: expandedBuckets.contains(index), tag: index, target: target, action: bucketAction,
+                    moonDetails: moonDetails)
                 PanelUI.addFullWidth(row, to: root)
                 if expandedBuckets.contains(index) {
                     for (modelIndex, tokenModel) in bucket.models.enumerated() {
                         let detail = TokenDetailRow(values: [tokenModel.name, tokenModel.total,
                             tokenModel.input, tokenModel.output], header: false,
-                            accent: model.accent, modelDetail: true)
+                            modelDetail: true, moonDetails: moonDetails)
                         PanelUI.addFullWidth(detail, to: root)
                         if modelIndex == bucket.models.count - 1 { root.setCustomSpacing(8, after: detail) }
                     }
                 }
             }
+        } else if expanded && model.notices.isEmpty {
+            PanelUI.addFullWidth(PanelUI.label("暂未读取本机用量", size: 11, color: .secondaryLabelColor), to: root)
         }
         for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
         addSubview(root)
@@ -5622,16 +7100,39 @@ private final class TokenSectionView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// 用量简析的近 30 天柱状图：整列命中、图内浮层即时读值、今日未结束描边、缺失占位不补零。
-/// 柱条在 draw(_:) 内一次性绘制（避免逐列 layer 帧与布局时序竞争）；列视图只做命中/焦点/VoiceOver。
-/// 用量简析每日柱状图画布：逻辑整体移植 GLMUsage GLMDailyChartCanvas（颜色为 Kimi 深蓝）。
-/// 选中制交互：悬停/点击/左右方向键切换，鼠标离开保留最后选中；缺失日缺口不画、不当 0；
+private extension UsagePanelModel.BriefDay {
+    var displayAmount: Double? { covered && total.isFinite && total >= 0 ? total : nil }
+}
+
+/// 近 30 天每日柱状图。中性色表示其他日期，品牌蓝表示当前读数，固定的比较基准用正文色区分。
+/// 经典版保留最后读数，月相把悬停视为临时查看，移出回到固定日或今天。缺失日留空，不当 0。
 /// 命中覆盖整天宽度；面板重建经 configure(initialIndex:) 保留选择。
 final class DailyBarChartCanvas: NSView {
+    enum SelectionSource { case initial, hover, click, keyboard }
+
+    private(set) var compact = false
+    private(set) var moonDetails = false
+    private(set) var hasTopReadout = false
+    fileprivate var isMoon: Bool { compact || moonDetails }
+    private static let mutedBar = NSColor(name: nil) { appearance in
+        switch appearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua,
+                                            .accessibilityHighContrastDarkAqua]) {
+        case .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua:
+            return .secondaryLabelColor
+        case .darkAqua:
+            return NSColor(srgbRed: 0.34, green: 0.39, blue: 0.47, alpha: 1)
+        default:
+            return NSColor(srgbRed: 0.66, green: 0.72, blue: 0.81, alpha: 1)
+        }
+    }
     private var days: [UsagePanelModel.BriefDay] = []
     private(set) var selectedIndex = 0
-    /// 选中变化回调（含悬停/点击/键盘）；上层记录状态用于面板重建，不触发刷新
+    private(set) var selectionSource: SelectionSource = .initial
+    private(set) var isFocused = false
+    private(set) var baselineLabel: String?
+    /// 当前读数与固定基准分别回调；控制器按日期标签跨重建保存。
     var onSelect: ((Int) -> Void)?
+    var onBaselineChange: ((String?) -> Void)?
     private var trackingArea: NSTrackingArea?
 
     override var acceptsFirstResponder: Bool { true }
@@ -5639,20 +7140,34 @@ final class DailyBarChartCanvas: NSView {
     override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill() }
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { noteFocusRingMaskChanged() }
+        if accepted { isFocused = true; noteFocusRingMaskChanged() }
         return accepted
     }
     override func resignFirstResponder() -> Bool {
         let accepted = super.resignFirstResponder()
-        if accepted { noteFocusRingMaskChanged() }
+        if accepted { isFocused = false; noteFocusRingMaskChanged() }
         return accepted
     }
 
     var dayList: [UsagePanelModel.BriefDay] { days }
 
-    func configure(days: [UsagePanelModel.BriefDay], initialIndex: Int) {
+    private func comparable(_ day: UsagePanelModel.BriefDay) -> Double? {
+        KimiDailyComparison.comparableAmount(day.reading)
+    }
+
+    func configure(days: [UsagePanelModel.BriefDay], initialIndex: Int, baselineLabel: String? = nil,
+                   compact: Bool = false, moonDetails: Bool = false, seaLead: Bool = false) {
         self.days = days
+        self.compact = compact
+        self.moonDetails = moonDetails
+        hasTopReadout = compact || seaLead
         selectedIndex = clamped(initialIndex)
+        selectionSource = .initial
+        if let baselineLabel, let day = days.first(where: { $0.label == baselineLabel }), comparable(day) != nil {
+            self.baselineLabel = baselineLabel
+        } else {
+            self.baselineLabel = nil
+        }
         needsDisplay = true
         updateAccessibilityValue()
     }
@@ -5663,47 +7178,100 @@ final class DailyBarChartCanvas: NSView {
     }
 
     private var columnWidth: CGFloat { bounds.width / CGFloat(max(1, days.count)) }
-
     private func dayIndex(atX x: CGFloat) -> Int { clamped(Int(x / max(1, columnWidth))) }
 
-    private func select(_ index: Int) {
+    private func select(_ index: Int, source: SelectionSource) {
         let next = clamped(index)
-        guard next != selectedIndex else { return }
+        // 指针直接进入今天这根柱子时下标未变，也需显示选中标记或当日读数。
+        let inspect = isMoon && selectionSource == .initial && source != .initial
+        let restore = isMoon && selectionSource != .initial && source == .initial
+        selectionSource = source
+        guard next != selectedIndex || restore || inspect else { return }
         selectedIndex = next
         needsDisplay = true
         updateAccessibilityValue()
         onSelect?(next)
     }
 
+    var comparisonText: String? {
+        guard let baselineLabel, days.indices.contains(selectedIndex),
+              let baseline = days.first(where: { $0.label == baselineLabel }), comparable(baseline) != nil else { return nil }
+        let current = days[selectedIndex]
+        if current.label == baselineLabel { return "已固定 \(baselineLabel) · 选择另一天" }
+        if let delta = KimiDailyComparison.difference(from: baseline.reading, to: current.reading) {
+            let sign = delta > 0 ? "+" : (delta < 0 ? "−" : "")
+            return "\(baselineLabel) → \(current.label)  \(sign)\(Fmt.tokens(abs(delta))) Token"
+        }
+        return "\(baselineLabel) · 今日或缺失数据不可比较"
+    }
+
+    private func toggleBaseline() {
+        guard days.indices.contains(selectedIndex) else { return }
+        let day = days[selectedIndex]
+        if baselineLabel == day.label {
+            cancelComparison()
+            return
+        }
+        if comparable(day) != nil { baselineLabel = day.label }
+        needsDisplay = true
+        updateAccessibilityValue()
+        onBaselineChange?(baselineLabel)
+    }
+
+    @discardableResult
+    func cancelComparison() -> Bool {
+        guard baselineLabel != nil else { return false }
+        baselineLabel = nil
+        if isMoon { restoreReading() }
+        needsDisplay = true
+        updateAccessibilityValue()
+        onBaselineChange?(nil)
+        return true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        // 基线：1pt 全宽发丝线（GLM 同款）
-        NSColor.labelColor.withAlphaComponent(0.15).setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        if !isMoon {
+            NSColor.labelColor.withAlphaComponent(0.15).setFill()
+            NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        }
         guard !days.isEmpty else { return }
-        let peak = max(days.map { $0.total }.max() ?? 0, 1)
-        let chartHeight = bounds.height - 3
-        let width = min(6, columnWidth)
+        let peak = max(days.compactMap(\.displayAmount).max() ?? 0, 1)
+        // 首行图表为固定日和临时查看的日期预留圆点，不改变柱高或坐标轴位置。
+        let chartHeight = bounds.height - (hasTopReadout ? 8 : 3)
+        let width = isMoon ? min(6.5, columnWidth * (hasTopReadout ? 0.63 : 0.66)) : min(6, columnWidth)
+        let other: NSColor = isMoon ? Self.mutedBar : .tertiaryLabelColor
+        let accent = PanelAccent.codex.color
         let inset = (columnWidth - width) / 2
         for (index, day) in days.enumerated() {
-            guard day.covered else { continue }   // 缺失日 = 缺口，不画、不当 0
+            guard let amount = day.displayAmount else { continue }
             let x = CGFloat(index) * columnWidth + inset
-            PanelAccent.codex.color.withAlphaComponent(index == selectedIndex ? 1 : 0.4).setFill()
-            if day.total == 0 {
-                NSRect(x: x, y: 1, width: width, height: 2).fill()   // 有记录的零日 = 基线短柱（保持直线）
+            let fixed = day.label == baselineLabel
+            let selected = index == selectedIndex
+            let fraction = CGFloat(min(1, amount / peak))
+            let color: NSColor
+            if fixed { color = .labelColor }
+            else if selected { color = accent }
+            else if hasTopReadout {
+                color = other.blended(withFraction: fraction * 0.18, of: accent) ?? other
+            } else { color = other }
+            color.setFill()
+            let height = amount == 0 ? 2 : min(chartHeight, max(3, chartHeight * fraction))
+            let rect = NSRect(x: x, y: 1, width: width, height: height)
+            if amount == 0 {
+                rect.fill()
             } else {
-                let height = max(3, chartHeight * CGFloat(min(1, day.total / peak)))
-                // 正常柱仅顶边 1.5pt 微圆角（画布 y 向上，视觉顶边 = maxY），柱宽与高度换算不变
-                KimiPanelVisuals.dailyBarPath(
-                    in: NSRect(x: x, y: 1, width: width, height: min(chartHeight, height)),
-                    isZero: false).fill()
+                KimiPanelVisuals.dailyBarPath(in: rect, isZero: false).fill()
+            }
+            if hasTopReadout && (fixed || (selected && selectionSource != .initial)) {
+                NSBezierPath(ovalIn: NSRect(x: rect.midX - 1.5, y: rect.maxY + 3, width: 3, height: 3)).fill()
             }
         }
     }
 
     override func updateTrackingAreas() { installTrackingArea() }
-    // 面板重建、Popover 关开切换：不依赖 AppKit 时机，入窗/布局时主动重挂
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
         installTrackingArea()
     }
     override func layout() {
@@ -5720,19 +7288,31 @@ final class DailyBarChartCanvas: NSView {
         trackingArea = area
     }
 
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
-        select(dayIndex(atX: convert(event.locationInWindow, from: nil).x))
+        select(dayIndex(atX: convert(event.locationInWindow, from: nil).x), source: .hover)
     }
     override func mouseDown(with event: NSEvent) {
-        select(dayIndex(atX: convert(event.locationInWindow, from: nil).x))
-        window?.makeFirstResponder(self)   // 点击后即可用方向键继续切换
+        select(dayIndex(atX: convert(event.locationInWindow, from: nil).x), source: .click)
+        window?.makeFirstResponder(self)
+        toggleBaseline()
     }
-    // 鼠标离开图表：保留最后选中值，不跳回末日
-    override func mouseExited(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) { restoreReading() }
+
+    private func restoreReading() {
+        if let baselineLabel, let index = days.firstIndex(where: { $0.label == baselineLabel }) {
+            select(index, source: .initial)
+        } else if isMoon, !days.isEmpty {
+            select(days.firstIndex(where: { $0.isToday }) ?? days.count - 1, source: .initial)
+        }
+    }
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 123: select(selectedIndex - 1)   // ←
-        case 124: select(selectedIndex + 1)   // →
+        case 123: select(selectedIndex - 1, source: .keyboard)
+        case 124: select(selectedIndex + 1, source: .keyboard)
+        case 49: if !event.isARepeat { toggleBaseline() }
+        case 53: if !cancelComparison() { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }
     }
@@ -5740,11 +7320,12 @@ final class DailyBarChartCanvas: NSView {
     private func updateAccessibilityValue() {
         guard days.indices.contains(selectedIndex) else { setAccessibilityValue(""); return }
         let day = days[selectedIndex]
-        let value = day.covered ? "\(Fmt.tokens(day.total)) tokens" : "数据不足"
-        setAccessibilityValue("\(selectionDateText(day)) \(value)")
+        let value = day.displayAmount.map { "\(Fmt.tokens($0)) Token" } ?? "数据不足"
+        let comparison = comparisonText.map { "，\($0)" } ?? ""
+        setAccessibilityValue("\(selectionDateText(day))，\(value)\(comparison)")
+        if window != nil { NSAccessibility.post(element: self, notification: .valueChanged) }
     }
 
-    /// 选中日的展示文本「M月D日[（今日未结束）]」；选中行与 VoiceOver 读值共用。
     func selectionDateText(_ day: UsagePanelModel.BriefDay) -> String {
         let parts = day.label.split(separator: "/")
         guard parts.count == 2 else { return day.label }
@@ -5753,165 +7334,283 @@ final class DailyBarChartCanvas: NSView {
     }
 }
 
-/// 用量简析板块：chart.bar.fill 深蓝图标、独立折叠默认展开、无主数值；
-/// 每日图区逻辑移植 GLMUsage——选中行（日期左/数值右）→ 62pt 画布 → 首/中/末三刻度 → 比较条。
-/// 选中行数值在交互切换（悬停/点击/方向键）时 320ms ease-out 过渡；首显/重建/缺数即时。
+/// 选中日用量在点击或按键时渐变，悬停即时读数。只有 30 天全部覆盖才显示折叠总量。
 private final class DailyBriefSectionView: NSView {
     private let dateLabel: NSTextField
     private let valueLabel: KimiAnimatedTokenLabel
+    private let unitLabel = PanelUI.label("Token", size: 10, color: .secondaryLabelColor, wrapping: false)
     private let canvas = DailyBarChartCanvas()
+    private let comparisonMessage = PanelUI.label("", size: 11, color: .secondaryLabelColor)
+    private var fixedComparison: ComparisonRowView?
+    private var compactTicks: NSStackView?
+    private let rangeText: String
+    private var topReadoutLayout: (row: NSStackView, scope: NSTextField)?
 
-    init(model: UsagePanelModel.BriefSection, expanded: Bool, selectedIndex: Int?,
-         target: AnyObject, action: Selector, onSelect: @escaping (Int) -> Void) {
-        dateLabel = PanelUI.label("", size: 11, color: .secondaryLabelColor, wrapping: false)
-        valueLabel = KimiAnimatedTokenLabel { "\(Fmt.tokens($0)) Token" }
-        valueLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+    init(model: UsagePanelModel.BriefSection, expanded: Bool, selectedIndex: Int?, baselineLabel: String?,
+         target: AnyObject, action: Selector, onSelect: @escaping (Int, String) -> Void,
+         onBaseline: @escaping (String?) -> Void, compact: Bool = false, moonDetails: Bool = false,
+         seaLead: Bool = false, scanning: Bool = false) {
+        let amounts = model.days.map(\.displayAmount)
+        let values = amounts.compactMap { $0 }
+        let complete = model.days.count == 30 && values.count == 30 && model.days.allSatisfy(\.scanComplete)
+        // 概览保留日期轴和缺失读数，未覆盖的日期不画零值柱。
+        let showChart = expanded && (!values.isEmpty || (compact && !model.days.isEmpty))
+        let topReadout = (compact || seaLead) && showChart
+        rangeText = complete ? "近 30 天" : values.isEmpty ? "数据不足" : "统计不完整"
+        dateLabel = PanelUI.label("", size: topReadout ? 13 : 10, weight: topReadout ? .medium : .regular,
+                                  color: topReadout ? .labelColor : .secondaryLabelColor, wrapping: false,
+                                  monospacedDigits: true)
+        valueLabel = KimiAnimatedTokenLabel(valueColor: topReadout ? .labelColor : PanelAccent.codex.color,
+                                            missingText: compact ? "—" : "数据不足", format: Fmt.tokens)
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: topReadout ? 19 : 18, weight: .semibold)
         valueLabel.identifier = NSUserInterfaceItemIdentifier("kimi-brief-value")
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        comparisonMessage.identifier = NSUserInterfaceItemIdentifier("daily-comparison-message")
+        if compact || moonDetails {
+            comparisonMessage.allowsExpansionToolTips = true
+            comparisonMessage.maximumNumberOfLines = 1
+            comparisonMessage.cell?.lineBreakMode = .byTruncatingTail
+            comparisonMessage.textColor = PanelAccent.codex.color
+        }
+        comparisonMessage.alignment = moonDetails || compact ? .left : .center
+        comparisonMessage.heightAnchor.constraint(equalToConstant: compact ? 16 : moonDetails ? 18 : 30).isActive = true
         let root = PanelUI.stack(spacing: 6)
-        let toggle = PanelUI.disclosureToggle(expanded: expanded, section: "用量简析",
-                                              target: target, action: action)
-        let header = PanelUI.cardHeader(icon: "chart.bar.fill", title: "用量简析", trailing: [toggle])
-        PanelUI.addFullWidth(header, to: root)
+        if topReadout {
+            // 概览和首个明细区共用读数与坐标；展开时只在行尾追加折叠控件。
+            root.edgeInsets = NSEdgeInsets(top: 13, left: 0, bottom: 0, right: 0)
+            let readout = makeTopReadout(showRange: complete || values.isEmpty)
+            let header = compact ? readout : KimiSectionHeading.make(title: KimiPanelCardID.brief.title,
+                icon: "chart.bar.fill", expanded: true, target: target, action: action,
+                moonDetails: true, leadingContent: readout)
+            PanelUI.addFullWidth(header, to: root)
+            root.setCustomSpacing(2, after: header)
+        } else if !compact {
+            let summary = complete ? "30 天 · \(Fmt.tokens(values.reduce(0, +)))" : "数据不足"
+            var readout: NSStackView?
+            if moonDetails && expanded {
+                let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
+                row.identifier = NSUserInterfaceItemIdentifier("kimi-moon-daily-reading")
+                dateLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+                dateLabel.stringValue = rangeText
+                dateLabel.alignment = .right
+                valueLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+                row.addArrangedSubview(dateLabel)
+                row.addArrangedSubview(valueLabel)
+                valueLabel.isHidden = true
+                readout = row
+            }
+            let header = KimiSectionHeading.make(title: KimiPanelCardID.brief.title, icon: "chart.bar.fill",
+                expanded: expanded, target: target, action: action, accessory: readout, summary: summary,
+                moonDetails: moonDetails,
+                preview: moonDetails && !expanded && complete ? .trend(Array(amounts.suffix(12))) : nil)
+            PanelUI.addFullWidth(header, to: root)
+        }
 
-        if expanded {
-            // 选中行：日期左 / 数值右；canvas 选中变化时原地更新，不重建面板（GLM 同款）
+        if showChart && !moonDetails && !compact {
             let selectionRow = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 6)
-            selectionRow.addArrangedSubview(dateLabel)
-            selectionRow.addArrangedSubview(PanelUI.spacer())
             selectionRow.addArrangedSubview(valueLabel)
+            selectionRow.addArrangedSubview(unitLabel)
+            selectionRow.addArrangedSubview(PanelUI.spacer())
+            selectionRow.addArrangedSubview(dateLabel)
             PanelUI.addFullWidth(selectionRow, to: root)
             root.setCustomSpacing(2, after: selectionRow)
+        }
 
-            if model.days.isEmpty {
-                dateLabel.stringValue = "暂不可用"
-                valueLabel.stringValue = ""
-                canvas.isHidden = true
-            } else {
-                canvas.configure(days: model.days, initialIndex: selectedIndex ?? model.days.count - 1)
-                canvas.focusRingType = .default
-                canvas.onSelect = { [weak self] index in
-                    self?.syncSelection(index, animated: true)
-                    onSelect(index)
-                }
-                canvas.setAccessibilityLabel("近 30 天每日用量柱状图，可用左右方向键选择日期")
-                // 有意不设 setAccessibilityElement(true)：避免 Full Keyboard Access 的 Tab 遍历
-                // 跳过本视图；VoiceOver 用户经选中行两个文本标签获取选中日信息（GLM 实测结论）
-                canvas.heightAnchor.constraint(equalToConstant: 62).isActive = true
-                PanelUI.addFullWidth(canvas, to: root)
+        if showChart {
+            canvas.configure(days: model.days, initialIndex: selectedIndex ?? model.days.count - 1,
+                             baselineLabel: baselineLabel, compact: compact, moonDetails: moonDetails,
+                             seaLead: seaLead)
+            canvas.focusRingType = .default
+            canvas.onSelect = { [weak self] index in
+                guard let self, self.canvas.dayList.indices.contains(index) else { return }
+                let label = self.canvas.dayList[index].label
+                let source = self.canvas.selectionSource
+                self.syncSelection(index, animated: source == .keyboard || source == .click)
+                // 月相移过柱子只更新当前读数，避免下次刷新误把鼠标路过的日期当作固定选择。
+                if !self.canvas.isMoon || source == .initial || source == .keyboard { onSelect(index, label) }
+            }
+            canvas.onBaselineChange = { [weak self] label in
+                guard let self else { return }
+                let i = self.canvas.selectedIndex
+                self.syncSelection(i)
+                if self.canvas.isMoon, let label, self.canvas.dayList[i].label == label { onSelect(i, label) }
+                onBaseline(label)
+            }
+            canvas.setAccessibilityElement(true)
+            canvas.setAccessibilityRole(.group)
+            canvas.setAccessibilityLabel("近 30 天每日用量柱状图，左右方向键选日，空格固定或取消基准，Esc 取消比较")
+            canvas.heightAnchor.constraint(equalToConstant: topReadout ? 49 : moonDetails ? 43 : 50).isActive = true
+            PanelUI.addFullWidth(canvas, to: root)
+            if values.isEmpty {
+                let message = PanelUI.label(scanning ? "正在统计本机用量…" : "暂无可用的每日记录",
+                                            size: 11, color: .secondaryLabelColor)
+                canvas.addSubview(message)
+                NSLayoutConstraint.activate([
+                    message.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
+                    message.centerYAnchor.constraint(equalTo: canvas.centerYAnchor)
+                ])
             }
 
-            // 日期刻度：首/中/末（与柱图两端对齐，GLM 同款）
             let ticks = PanelUI.stack(orientation: .horizontal, spacing: 0)
             ticks.distribution = .fillEqually
-            if let first = model.days.first, let mid = model.days.indices.contains(model.days.count / 2) ? model.days[model.days.count / 2] : nil, let last = model.days.last {
+            if let first = model.days.first,
+               let mid = model.days.indices.contains(model.days.count / 2) ? model.days[model.days.count / 2] : nil,
+               let last = model.days.last {
                 for (tick, alignment) in [(first.label, NSTextAlignment.left),
                                           (mid.label, NSTextAlignment.center),
-                                          (last.label, NSTextAlignment.right)] {
-                    let label = PanelUI.label(tick, size: 10, color: .secondaryLabelColor,
+                                          (canvas.isMoon && last.isToday ? "今天" : last.label, NSTextAlignment.right)] {
+                    let label = PanelUI.label(tick, size: canvas.isMoon ? 11 : 10, color: .secondaryLabelColor,
                         wrapping: false, monospacedDigits: true)
                     label.alignment = alignment
                     ticks.addArrangedSubview(label)
                 }
             }
             PanelUI.addFullWidth(ticks, to: root)
-            root.setCustomSpacing(6, after: ticks)
+            if topReadout { ticks.heightAnchor.constraint(equalToConstant: 16).isActive = true }
+            root.setCustomSpacing(topReadout ? 8 : 6, after: ticks)
 
-            PanelUI.addFullWidth(ComparisonRowView(day: model.day, week: model.week), to: root)
+            PanelUI.addFullWidth(comparisonMessage, to: root)
+            if compact {
+                // 比较时占用原来的日期轴位置，固定或解除不会改变面板高度。
+                compactTicks = ticks
+            } else {
+                let fixed = ComparisonRowView(day: model.day, week: model.week, moonDetails: moonDetails)
+                fixed.identifier = NSUserInterfaceItemIdentifier("daily-comparison-baseline")
+                fixedComparison = fixed
+                PanelUI.addFullWidth(fixed, to: root)
+            }
+            syncSelection(canvas.selectedIndex)
+        } else if expanded && model.notices.isEmpty {
+            PanelUI.addFullWidth(PanelUI.label("暂无可用的每日记录", size: 11, color: .secondaryLabelColor), to: root)
+        }
+        if expanded {
             for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
-            if !model.days.isEmpty { syncSelection(canvas.selectedIndex) }
         }
         addSubview(root)
         PanelUI.pin(root, to: self)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// 由 canvas 在选中变化时调用（含键盘/悬停）；直接改本块标签，不重建面板、不发请求。
-    /// 日期即时切换；数值仅在交互路径（animated: true）走 320ms 过渡，首显/重建即时到位。
-    private func syncSelection(_ index: Int, animated: Bool = false) {
-        guard days(indices: index) else { return }
-        let day = canvas.dayList[index]
-        dateLabel.stringValue = canvas.selectionDateText(day)
-        valueLabel.setTokens(day.covered && day.total.isFinite && day.total >= 0 ? day.total : nil,
-                             animated: animated)
+    private func makeTopReadout(showRange: Bool) -> NSStackView {
+        let row = PanelUI.stack(orientation: .horizontal, alignment: .firstBaseline, spacing: 5)
+        row.identifier = NSUserInterfaceItemIdentifier("kimi-moon-daily-reading")
+        row.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        row.setHuggingPriority(.init(1), for: .horizontal)
+        dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        unitLabel.font = .systemFont(ofSize: 11)
+        let scope = PanelUI.label(showRange ? "本机 · 近 30 天" : "统计不完整",
+                                  size: 11.5, color: .secondaryLabelColor, wrapping: false)
+        scope.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        scope.allowsExpansionToolTips = true
+        [dateLabel, valueLabel, unitLabel, PanelUI.spacer(), scope].forEach { row.addArrangedSubview($0) }
+        row.setCustomSpacing(2, after: valueLabel)
+        topReadoutLayout = (row, scope)
+        return row
     }
-    private func days(indices index: Int) -> Bool { canvas.dayList.indices.contains(index) }
+
+    override func layout() {
+        super.layout()
+        fitTopReadout()
+    }
+
+    /// NSStackView 会先截断文字再尝试移除单位。按四个标签的完整宽度判断，
+    /// 不依赖已经被压缩的实际 frame，保证 Token 要么完整显示，要么整段让位。
+    private func fitTopReadout() {
+        guard let (row, scope) = topReadoutLayout,
+              canvas.dayList.indices.contains(canvas.selectedIndex) else { return }
+        let labels = [dateLabel, valueLabel, unitLabel, scope]
+        let textWidth = labels.reduce(CGFloat.zero) { $0 + ceil($1.intrinsicContentSize.width) }
+        let gaps = 3 * row.spacing + row.customSpacing(after: valueLabel)
+        let hidden = canvas.dayList[canvas.selectedIndex].displayAmount == nil
+            || row.bounds.width < textWidth + gaps + 2
+        if unitLabel.isHidden != hidden { unitLabel.isHidden = hidden }
+    }
+
+    private func syncSelection(_ index: Int, animated: Bool = false) {
+        guard canvas.dayList.indices.contains(index) else { return }
+        let day = canvas.dayList[index]
+        if canvas.hasTopReadout {
+            dateLabel.stringValue = day.isToday ? "今日用量" : "\(day.label) 用量"
+        } else if canvas.moonDetails {
+            let idle = day.isToday && canvas.selectionSource == .initial && canvas.baselineLabel == nil
+            let dayText = day.isToday ? "今天" : day.label
+            dateLabel.stringValue = idle ? rangeText : dayText + (day.scanComplete ? " ·" : "（不完整）·")
+            valueLabel.isHidden = idle
+        } else {
+            dateLabel.stringValue = canvas.selectionDateText(day)
+        }
+        valueLabel.setTokens(day.displayAmount, animated: animated)
+        if canvas.hasTopReadout { fitTopReadout() }
+        else { unitLabel.isHidden = day.displayAmount == nil }
+        let comparison = canvas.comparisonText
+        comparisonMessage.stringValue = comparison ?? ""
+        comparisonMessage.setAccessibilityValue(comparison)
+        comparisonMessage.isHidden = comparison == nil
+        compactTicks?.isHidden = comparison != nil
+        fixedComparison?.isHidden = comparison != nil
+    }
 }
 
-/// 固定对比条：架构对齐 GLMUsage GLMComparisonStrip——30pt 圆角条、两项均分、中缝竖线，
-/// 数值为同色系 soft chip（涨跌胶囊）；方向语义色沿用 Kimi 体系（增深蓝 / 减绿 / 持平与数据不足灰）。
-/// 窄面板说明文字 + 胶囊放不下时每半边转两行、条高 30 → 44，数字不截断；比较口径与 AX 原样。
+/// 固定环比行：不加底色。窄面板说明和数值放不下时，每半边转两行。
 private final class ComparisonRowView: NSView {
     private struct Entry {
         let caption: NSTextField
-        let chip: KimiDeltaChip
+        let chip: NSView
         let content: NSStackView
     }
     private var entries: [Entry] = []
     private var stripHeight: NSLayoutConstraint!
-    private var rowHeight: NSLayoutConstraint!
-    private var dividerHeights: [NSLayoutConstraint] = []
     private var isTwoRows = false
+    private let rowHeight: CGFloat
 
-    init(day: UsagePanelModel.BriefComparison, week: UsagePanelModel.BriefComparison) {
+    init(day: UsagePanelModel.BriefComparison, week: UsagePanelModel.BriefComparison,
+         moonDetails: Bool = false) {
+        rowHeight = moonDetails ? 18 : 30
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        layer?.cornerRadius = 7
-        stripHeight = heightAnchor.constraint(equalToConstant: 30)
+        stripHeight = heightAnchor.constraint(equalToConstant: rowHeight)
         stripHeight.isActive = true
         let row = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 0)
         row.distribution = .fillEqually
-        row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
-        rowHeight = row.heightAnchor.constraint(equalToConstant: 30)
-        NSLayoutConstraint.activate([
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
-            rowHeight,
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
-        ])
+        PanelUI.pin(row, to: self)
         let items = [(day, "今日（未结束）与前一日比较"), (week, "最近 7 日（含今日）与此前 7 日比较")]
         for (index, item) in items.enumerated() {
-            if index > 0 {
-                // GLM 同款：裸 NSBox 分隔线（PanelUI.separator 自带 height=1 会与 16pt 约束冲突塌陷）
-                let divider = NSBox()
-                divider.boxType = .separator
-                divider.translatesAutoresizingMaskIntoConstraints = false
-                row.addArrangedSubview(divider)
-                divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-                let dividerHeight = divider.heightAnchor.constraint(equalToConstant: 16)
-                dividerHeight.isActive = true
-                dividerHeights.append(dividerHeight)
-            }
             let half = NSView()
             half.translatesAutoresizingMaskIntoConstraints = false
-            half.toolTip = "\(item.1) · \(item.0.detail)"
             half.setAccessibilityLabel("\(item.0.label) \(item.0.text)，\(item.0.detail)")
             let content = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 5)
             content.translatesAutoresizingMaskIntoConstraints = false
-            let caption = PanelUI.label(item.0.label, size: 10, color: .secondaryLabelColor, wrapping: false)
-            let valueColor = NSColor(name: nil) { appearance in
-                switch item.0.direction {
-                case .up: return PanelAccent.codex.color
-                case .down: return RemainingColorTier.green.color(for: appearance)
-                case .flat: return .secondaryLabelColor
-                }
+            let caption = PanelUI.label(item.0.label, size: moonDetails ? 11.5 : 11, color: .secondaryLabelColor, wrapping: false)
+            if moonDetails { caption.toolTip = item.0.detail }
+            else { half.toolTip = "\(item.1) · \(item.0.detail)" }
+            let chip: NSView
+            let alignment: NSLayoutConstraint
+            if moonDetails {
+                let number = PanelUI.label(item.0.text, size: 12, weight: .medium, wrapping: false,
+                                           monospacedDigits: true)
+                number.setContentCompressionResistancePriority(.required, for: .horizontal)
+                number.setAccessibilityElement(false)
+                chip = number
+                alignment = index == 0 ? content.leadingAnchor.constraint(equalTo: half.leadingAnchor)
+                    : content.trailingAnchor.constraint(equalTo: half.trailingAnchor)
+            } else {
+                let chipFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+                chip = KimiDeltaChip(text: item.0.text, font: chipFont, foreground: .labelColor)
+                alignment = content.centerXAnchor.constraint(equalTo: half.centerXAnchor)
             }
-            // 涨跌胶囊：同色系低透明底 + 原方向色文字；等宽数字与截断保护移入胶囊内 label
-            let chipFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-            let chip = KimiDeltaChip(text: item.0.text, font: chipFont, foreground: valueColor)
             content.addArrangedSubview(caption)
             content.addArrangedSubview(chip)
             half.addSubview(content)
             NSLayoutConstraint.activate([
-                content.centerXAnchor.constraint(equalTo: half.centerXAnchor),
+                alignment,
                 content.centerYAnchor.constraint(equalTo: half.centerYAnchor),
                 content.widthAnchor.constraint(lessThanOrEqualTo: half.widthAnchor)
             ])
             row.addArrangedSubview(half)
+            half.heightAnchor.constraint(equalTo: row.heightAnchor).isActive = true
             entries.append(Entry(caption: caption, chip: chip, content: content))
         }
     }
@@ -5921,8 +7620,7 @@ private final class ComparisonRowView: NSView {
     override func layout() {
         super.layout()
         guard bounds.width > 0, !entries.isEmpty else { return }
-        let available = bounds.width - 8 - CGFloat(max(0, entries.count - 1))
-        let halfWidth = max(0, available / CGFloat(entries.count))
+        let halfWidth = bounds.width / CGFloat(entries.count)
         let next = entries.contains { entry in
             KimiDeltaChip.requiresTwoRows(halfWidth: halfWidth,
                 captionWidth: entry.caption.intrinsicContentSize.width,
@@ -5935,53 +7633,34 @@ private final class ComparisonRowView: NSView {
             entry.content.alignment = next ? .centerX : .centerY
             entry.content.spacing = next ? 2 : 5
         }
-        stripHeight.constant = next ? 44 : 30
-        rowHeight.constant = next ? 44 : 30
-        dividerHeights.forEach { $0.constant = next ? 30 : 16 }
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
-        }
-    }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        stripHeight.constant = next ? 44 : rowHeight
     }
 }
 
-/// 工具明细：list.bullet 深蓝图标、默认折叠、标题行内深蓝周期按钮、行=名称+占比条+总量。
+/// 工具明细：收起时显示所选周期占比最高的工具，展开后显示分段控件和明细。
 private final class ToolBreakdownView: NSView {
     init(model: UsagePanelModel.ToolsSection, periodIndex: Int, expanded: Bool,
-         target: AnyObject, periodAction: Selector, toggleAction: Selector) {
+         target: AnyObject, periodAction: Selector, toggleAction: Selector, moonDetails: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 5)
-        let periodNames = ["今日", "7 天", "30 天"]
-        let periods = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 2)
-        for (index, name) in periodNames.enumerated() {
-            let button = ToolPeriodButton(title: name)
-            button.tag = index
-            button.selected = index == periodIndex
-            button.target = target
-            button.action = periodAction
-            button.setAccessibilityLabel("工具明细周期：\(name)")
-            periods.addArrangedSubview(button)
-        }
-        let toggle = PanelUI.disclosureToggle(expanded: expanded, section: "工具明细",
-                                              target: target, action: toggleAction)
-        let header = PanelUI.cardHeader(icon: "list.bullet", title: "工具明细",
-                                        trailing: [periods, toggle])
+        let rows = model.periods.indices.contains(periodIndex) ? model.periods[periodIndex] : []
+        let summary = model.scanComplete
+            ? rows.first.map { "\($0.name) \($0.shareText)" } ?? "暂无用量" : "统计不完整"
+        // share 与同一周期的用量成正比。只在数据完整时画摘要，不解析已舍入的总量字符串。
+        let preview: MoonSectionPreview? = moonDetails && !expanded && model.scanComplete && !rows.isEmpty
+            && rows.allSatisfy { $0.share > 0 && $0.share <= 1 }
+            ? .tools(rows.map(\.share)) : nil
+        let header = KimiPeriodSelector.heading(.tools, icon: "list.bullet", periodIndex: periodIndex,
+            expanded: expanded, summary: summary, target: target, periodAction: periodAction, toggleAction: toggleAction,
+            moonDetails: moonDetails, preview: preview)
         PanelUI.addFullWidth(header, to: root)
         if expanded {
-            let rows = model.periods.indices.contains(periodIndex) ? model.periods[periodIndex] : []
-            if rows.isEmpty {
+            if rows.isEmpty && model.scanComplete {
                 PanelUI.addFullWidth(PanelUI.label("本周期暂无用量", size: 11, color: .secondaryLabelColor), to: root)
             }
             for (index, row) in rows.enumerated() {
-                let view = ToolRowView(row: row)
+                let view = ToolRowView(row: row, moonDetails: moonDetails)
                 PanelUI.addFullWidth(view, to: root)
                 if index == rows.count - 1 { root.setCustomSpacing(4, after: view) }
             }
@@ -5993,101 +7672,150 @@ private final class ToolBreakdownView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// 紧凑周期按钮：选中浅色系深蓝底白字、深色系浅蓝底深色字（Codex 同款语义、Kimi 深蓝）。
-private final class ToolPeriodButton: NSButton {
-    var selected = false { didSet { refreshStyle() } }
+/// 工具和缓存共用同一组周期。隐藏卡体时不构建分段按钮，摘要读取当前周期，切换不触发折叠。
+final class KimiPeriodSelector: NSStackView {
+    private static let names = ["今日", "7 天", "30 天"]
 
-    init(title: String) {
+    static func heading(_ card: KimiPanelCardID, icon: String, periodIndex: Int, expanded: Bool, summary: String,
+                        target: AnyObject, periodAction: Selector, toggleAction: Selector,
+                        moonDetails: Bool, preview: MoonSectionPreview?) -> NSStackView {
+        let selector = expanded ? KimiPeriodSelector(card: card, periodIndex: periodIndex,
+            target: target, action: periodAction, moonDetails: moonDetails) : nil
+        let text = names.indices.contains(periodIndex) ? "\(names[periodIndex]) · \(summary)" : nil
+        return KimiSectionHeading.make(title: card.title, icon: icon, expanded: expanded,
+            target: target, action: toggleAction, accessory: selector, summary: text,
+            moonDetails: moonDetails, preview: preview)
+    }
+
+    private let moonDetails: Bool
+
+    private init(card: KimiPanelCardID, periodIndex: Int, target: AnyObject, action: Selector, moonDetails: Bool) {
+        self.moonDetails = moonDetails
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 1
+        edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+        heightAnchor.constraint(equalToConstant: 24).isActive = true
+        for (index, name) in Self.names.enumerated() {
+            let button = ToolPeriodButton(name: name, selected: index == periodIndex, moonDetails: moonDetails)
+            button.tag = index
+            button.target = target
+            button.action = action
+            button.identifier = NSUserInterfaceItemIdentifier("kimi-period-\(card.rawValue)-\(index)")
+            button.setAccessibilityLabel("\(card.title)周期：\(name)")
+            addArrangedSubview(button)
+        }
+    }
+    required init?(coder: NSCoder) { nil }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let tint = moonDetails ? PanelAccent.codex.color : NSColor.labelColor
+            layer?.backgroundColor = tint.withAlphaComponent(moonDetails ? 0.085 : 0.065).cgColor
+        }
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+private final class ToolPeriodButton: NSButton {
+    private let selectedPeriod: Bool
+    private let moonDetails: Bool
+    private var hovered = false { didSet { refreshBackground() } }
+    private var tracking: NSTrackingArea?
+
+    init(name: String, selected: Bool, moonDetails: Bool) {
+        selectedPeriod = selected
+        self.moonDetails = moonDetails
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         isBordered = false
         wantsLayer = true
         layer?.cornerRadius = 5
-        font = .systemFont(ofSize: 10, weight: .medium)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.labelColor])
-        heightAnchor.constraint(equalToConstant: 18).isActive = true
-        widthAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
-        // 初始化即刷新：未选中按钮原本没有背景色（didSet 在 false→false 时不触发），
-        // 这里统一补上 0.14 浅蓝底，与选中后取消的样式一致
-        refreshStyle()
+        layer?.cornerCurve = .continuous
+        attributedTitle = NSAttributedString(string: name, attributes: [
+            .font: NSFont.systemFont(ofSize: moonDetails ? 11 : 10, weight: selected ? .semibold : .regular),
+            .foregroundColor: selected ? PanelAccent.codex.color : KimiPanelMaterial.secondary
+        ])
+        heightAnchor.constraint(equalToConstant: 20).isActive = true
+        widthAnchor.constraint(equalToConstant: moonDetails ? 41 : 38).isActive = true
+        setAccessibilityRole(.radioButton)
+        setAccessibilityValue(selected ? 1 : 0)
+        refreshBackground()
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    required init?(coder: NSCoder) { nil }
 
-    /// 选中状态同步暴露给辅助技术（VoiceOver 读出 已选中/未选中）
-    private func syncAccessibilitySelection() {
-        setAccessibilityValue(selected ? "已选中" : "未选中")
-    }
-
-    private func refreshStyle() {
-        let title = attributedTitle.string
-        let isSelected = selected
-        let textColor = NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            if isSelected {
-                return dark ? NSColor(red: 0.06, green: 0.11, blue: 0.19, alpha: 1) : .white
-            }
-            return PanelAccent.codex.color
-        }
-        attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium), .foregroundColor: textColor])
-        // 动态 NSColor 转 CGColor 必须在 effectiveAppearance 下解析，
-        // 否则外观切换时会拿到错误外观的底色
+    // 只刷新底色，标题与按下反馈仍由 NSButton 绘制。
+    private func refreshBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = (isSelected
-                ? PanelAccent.codex.color
-                : PanelAccent.codex.color.withAlphaComponent(0.14)).cgColor
+            if selectedPeriod {
+                let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let selectedDark = moonDetails ? NSColor(srgbRed: 0.21, green: 0.28, blue: 0.38, alpha: 1)
+                                               : NSColor(white: 0.32, alpha: 1)
+                layer?.backgroundColor = (dark ? selectedDark : .white).cgColor
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.1).cgColor
+                layer?.borderWidth = 0.5
+            } else {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(hovered ? 0.08 : 0).cgColor
+            }
         }
-        syncAccessibilitySelection()
-        needsDisplay = true
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        refreshStyle()
+        refreshBackground()
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 || event.keyCode == 36 { performClick(nil) } else { super.keyDown(with: event) }
     }
 }
 
-/// 缓存命中卡：标题行内周期按钮（今日 / 近 7 天 / 近 30 天，默认近 7 天，in-memory）与独立板块折叠箭头。
-/// 板块默认展开；折叠只隐藏明细，保留来源行展开态。v2 行结构：「整体」汇总行置顶不可展开
-/// → 来源行（chevron 点击展开/收起该源模型行，交互对齐「用量情况」bucket 行）
+/// 缓存命中卡：收起时显示整体命中率，展开后显示周期按钮。无缓存证据的来源不假造 0%。
+/// 板块默认收起；折叠只隐藏明细，保留来源行展开态。v2 行结构：「整体」汇总行置顶不可展开
+/// → 来源行（chevron 点击展开/收起该源模型行，交互对齐「本机用量」周期行）
 /// → 展开的嵌套模型行（缩进次要样式）；零用量源不显示行；
 /// 无独立刷新按钮（跟随面板全局刷新）；无独立读取失败态（失败来源无贡献即无行，
 /// 见装配层同退语义）。
 private final class CacheSectionView: NSView {
     init(model: UsagePanelModel.CacheSection, periodIndex: Int, expanded: Bool,
          expandedSources: Set<String>, target: AnyObject, periodAction: Selector,
-         sourceAction: Selector, toggleAction: Selector, toggleAllAction: Selector) {
+         sourceAction: Selector, toggleAction: Selector, toggleAllAction: Selector, moonDetails: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 5)
-        // 标签与「工具明细」逐字同款短标签（v2.1）：长标签「近 7 天 / 近 30 天」会在
-        // 330pt 卡头把 pill 组挤到标题第二行；窗口口径不变（默认 index 1 = 近 7 天）。
-        let periodNames = ["今日", "7 天", "30 天"]
-        let periods = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 2)
-        for (index, name) in periodNames.enumerated() {
-            let button = ToolPeriodButton(title: name)
-            button.tag = index
-            button.selected = index == periodIndex
-            button.target = target
-            button.action = periodAction
-            button.setAccessibilityLabel("缓存命中周期：\(name)")
-            periods.addArrangedSubview(button)
-        }
-        let toggle = PanelUI.disclosureToggle(expanded: expanded, section: "缓存命中",
-                                              target: target, action: toggleAction)
-        let header = PanelUI.cardHeader(icon: "arrow.triangle.2.circlepath", title: "缓存命中",
-                                        trailing: [periods, toggle])
+        let period = model.periods.indices.contains(periodIndex) ? model.periods[periodIndex] : nil
+        let summary = model.scanComplete
+            ? period?.overall?.hitText.replacingOccurrences(of: " 命中", with: "") ?? "暂无数据" : "统计不完整"
+        let preview: MoonSectionPreview? = moonDetails && !expanded && model.scanComplete
+            ? period?.overall?.hitRatio.map { .cache($0) } : nil
+        let header = KimiPeriodSelector.heading(.cache, icon: "arrow.triangle.2.circlepath", periodIndex: periodIndex,
+            expanded: expanded, summary: summary, target: target, periodAction: periodAction, toggleAction: toggleAction,
+            moonDetails: moonDetails, preview: preview)
         PanelUI.addFullWidth(header, to: root)
         if expanded {
-            let period = model.periods.indices.contains(periodIndex) ? model.periods[periodIndex] : nil
             if let overall = period?.overall {
                 // 全量折叠按钮（v2.2.1）：仅当前周期存在来源行时显示，紧随「整体」标题
                 let sources = period?.sources ?? []
                 let allExpanded = !sources.isEmpty && sources.allSatisfy { expandedSources.contains($0.id) }
                 let overallRow = CacheRowView(row: overall, allExpanded: allExpanded, hasSources: !sources.isEmpty,
-                                              target: target, toggleAllAction: toggleAllAction)
+                                              target: target, toggleAllAction: toggleAllAction, moonDetails: moonDetails)
                 PanelUI.addFullWidth(overallRow, to: root)
                 // 层级呼吸感（v2.1）：整体行与来源组之间 4pt（对齐工具明细末行 4pt 节奏，
                 // 与来源行间默认 5pt 区分开）；展开组尾行与下一来源行之间 2pt（嵌套行属于
@@ -6096,12 +7824,13 @@ private final class CacheSectionView: NSView {
                 var lastRow: NSView = overallRow
                 for source in period?.sources ?? [] {
                     let expanded = expandedSources.contains(source.id)
-                    let row = CacheSourceRowView(row: source, expanded: expanded, target: target, action: sourceAction)
+                    let row = CacheSourceRowView(row: source, expanded: expanded, target: target, action: sourceAction,
+                                                 moonDetails: moonDetails)
                     PanelUI.addFullWidth(row, to: root)
                     lastRow = row
                     if expanded {
                         for modelRow in source.models {
-                            let detail = CacheModelRowView(row: modelRow)
+                            let detail = CacheModelRowView(row: modelRow, moonDetails: moonDetails)
                             PanelUI.addFullWidth(detail, to: root)
                             lastRow = detail
                         }
@@ -6109,9 +7838,12 @@ private final class CacheSectionView: NSView {
                     }
                 }
                 root.setCustomSpacing(4, after: lastRow)
-            } else {
-                // 空态复用工具明细文案：窗口内没有任何 Kimi 用量
-                PanelUI.addFullWidth(PanelUI.label("本周期暂无用量", size: 11, color: .secondaryLabelColor), to: root)
+            } else if model.scanComplete {
+                PanelUI.addFullWidth(PanelUI.label("本周期暂无缓存数据", size: 11, color: .secondaryLabelColor), to: root)
+            }
+            if !model.scanComplete {
+                PanelUI.addFullWidth(PanelUI.label("本机统计不完整，命中率仅含可核对的记录。", size: 11,
+                    color: RemainingColorTier.orange.color()), to: root)
             }
         }
         addSubview(root)
@@ -6121,7 +7853,7 @@ private final class CacheSectionView: NSView {
 }
 
 /// 缓存卡数值两列（v2.1）：三行类型（整体/来源/嵌套模型）共用同一套列宽常量，
-/// 跨行「命中」「输入」列缘垂直对齐（对齐用量情况等宽列的列感）。
+/// 跨行「命中」「输入」列缘垂直对齐。
 /// hit 列宽 = 「100% 命中」11pt monospacedDigits 自然宽度 57pt + 余量（嵌套行 10pt 在
 /// 同列内右对齐，列缘不变）；input 列宽 = 「输入999.99M」11pt 自然宽度 72pt + 余量；
 /// 两列间 8pt gap 由行内 stack spacing 提供（与名称列间距同值）。
@@ -6131,6 +7863,24 @@ private enum CacheDetailColumns {
     static let hitWidth: CGFloat = 62
     static let inputWidth: CGFloat = 78
     static let columnGap: CGFloat = 8   // 行内 stack spacing，不另设约束
+
+    /// 月相在名称与数值之间的原留白绘制命中率，右侧两列仍共用原列缘。
+    /// 未知值不画空轨道，真实 0% 有轨道而没有填充。
+    static func addMeterSpace(to stack: NSStackView, moonDetails: Bool, ratio: Double?) {
+        let spacer = PanelUI.spacer()
+        stack.addArrangedSubview(spacer)
+        guard moonDetails, let ratio else { return }
+        let bar = ShareBarView(ratio: CGFloat(ratio), color: PanelAccent.codex.color, moonDetails: true)
+        stack.setCustomSpacing(0, after: spacer)
+        stack.addArrangedSubview(bar)
+        stack.setCustomSpacing(4, after: bar)
+        // 预留名称（含展开箭头）和列间距，在窄屏先收缩标尺。
+        let reserve = hitWidth + inputWidth + columnGap + 88
+        let width = bar.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -reserve)
+        width.priority = .defaultHigh
+        width.isActive = true
+    }
+
     /// 两列数值 label：hit 右对齐固定列、input 右对齐固定列（trailing 贴行尾）。
     /// identifier 供 preview 守门断言列缘对齐（kimi-cache-hit / kimi-cache-input）。
     static func labels(hit: String, input: String, size: CGFloat) -> (NSTextField, NSTextField) {
@@ -6158,10 +7908,13 @@ private enum CacheDetailColumns {
         let symbol = NSImage(systemSymbolName: "chevron.up.chevron.down",
                              accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
-        let button = NSButton(image: symbol ?? NSImage(), target: nil, action: nil)
+        let button = KimiDisclosureButton()
+        button.image = symbol
+        button.imagePosition = .imageOnly
         button.isBordered = false
         button.contentTintColor = .secondaryLabelColor
         button.identifier = NSUserInterfaceItemIdentifier("kimi-cache-toggle-all")
+        button.setAccessibilityExpanded(allExpanded)
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: 20).isActive = true
         button.heightAnchor.constraint(equalToConstant: 18).isActive = true
@@ -6179,15 +7932,15 @@ private enum CacheDetailColumns {
 private final class CacheRowView: NSView {
     /// allExpanded/hasSources/target/toggleAllAction 仅整体行传入；来源行不用本类。
     init(row: UsagePanelModel.CacheRow, allExpanded: Bool? = nil, hasSources: Bool = false,
-         target: AnyObject? = nil, toggleAllAction: Selector? = nil) {
+         target: AnyObject? = nil, toggleAllAction: Selector? = nil, moonDetails: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         identifier = NSUserInterfaceItemIdentifier("kimi-cache-overall-row")
         let main = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let name = PanelUI.label(row.name, size: 11,
+        let name = PanelUI.label(row.name, size: moonDetails ? 12 : 11,
                                  weight: row.isOverall ? .semibold : .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
-        name.toolTip = row.name
+        name.setPanelTextHelp(row.name, moon: moonDetails)
         main.addArrangedSubview(name)
         if let allExpanded, hasSources, let target, let toggleAllAction {
             // 全量折叠按钮紧随「整体」（4pt 贴合，用户指定跟随形态）
@@ -6196,8 +7949,10 @@ private final class CacheRowView: NSView {
                                                                        target: target,
                                                                        action: toggleAllAction))
         }
-        main.addArrangedSubview(PanelUI.spacer())
+        CacheDetailColumns.addMeterSpace(to: main, moonDetails: moonDetails, ratio: row.hitRatio)
         let (hit, input) = CacheDetailColumns.labels(hit: row.hitText, input: row.inputText, size: 11)
+        hit.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        hit.textColor = moonDetails ? PanelAccent.codex.color : .labelColor
         main.addArrangedSubview(hit)
         main.addArrangedSubview(input)
         addSubview(main)
@@ -6207,7 +7962,7 @@ private final class CacheRowView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// 缓存命中来源行（v2）：NSButton 承载整行点击区域，交互与悬停样式对齐「用量情况」
+/// 缓存命中来源行（v2）：NSButton 承载整行点击区域，交互与悬停样式对齐「本机用量」
 /// bucket 行（TokenBucketRow）：labelColor 0.08 悬停高亮、圆角 5、空格/回车触发、
 /// hitTest 整行命中；折叠箭头「› / ⌄」沿用 bucket 行同款字形前缀（面板重建切换，无旋转动画）。
 private final class CacheSourceRowView: NSButton {
@@ -6220,20 +7975,25 @@ private final class CacheSourceRowView: NSButton {
     override var wantsUpdateLayer: Bool { true }
 
     init(row: UsagePanelModel.CacheSourceRow, expanded: Bool,
-         target: AnyObject, action: Selector) {
+         target: AnyObject, action: Selector, moonDetails: Bool = false) {
         sourceID = row.id
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        identifier = NSUserInterfaceItemIdentifier("kimi-cache-source-row")
+        identifier = NSUserInterfaceItemIdentifier("kimi-cache-source-\(sourceID)")
+        setAccessibilityExpanded(expanded)
         // 折叠箭头 ›/⌄ 嵌入行首文字（与 TokenBucketRow 同款），展开态由重建切换
         let content = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let name = PanelUI.label((expanded ? "⌄ " : "› ") + row.name, size: 11,
+        let name = PanelUI.label((expanded ? "⌄ " : "› ") + row.name, size: moonDetails ? 11.5 : 11,
                                  weight: .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
-        name.toolTip = row.name
+        name.setPanelTextHelp(row.name, moon: moonDetails)
         content.addArrangedSubview(name)
-        content.addArrangedSubview(PanelUI.spacer())
+        CacheDetailColumns.addMeterSpace(to: content, moonDetails: moonDetails, ratio: row.hitRatio)
         let (hit, input) = CacheDetailColumns.labels(hit: row.hitText, input: row.inputText, size: 11)
+        if moonDetails, row.hitRatio != nil {
+            hit.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            hit.textColor = .labelColor
+        }
         content.addArrangedSubview(hit)
         content.addArrangedSubview(input)
         title = ""
@@ -6249,7 +8009,7 @@ private final class CacheSourceRowView: NSButton {
             content.trailingAnchor.constraint(equalTo: trailingAnchor),
             content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
         ])
-        toolTip = expanded ? "收起模型明细" : "展开模型明细"
+        if !moonDetails { toolTip = expanded ? "收起模型明细" : "展开模型明细" }
         setAccessibilityLabel("\(row.name)，\(row.hitText)，\(row.inputText)，\(expanded ? "收起" : "展开")模型明细")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -6287,13 +8047,13 @@ private final class CacheSourceRowView: NSButton {
     }
 }
 
-/// 展开的嵌套模型行（v2）：次要样式，字体层级对齐用量情况展开明细行
+/// 展开的嵌套模型行（v2）：次要样式，字体层级对齐本机用量展开明细行
 ///（TokenDetailRow modelDetail：名称 9pt / 数字 10pt secondary regular、上下 2pt 内边距），
 /// 数字 monospacedDigits 右对齐；同模型跨源各自显示该源数字。
 /// 缩进只作用名称列（10pt ≈「› 」字形前缀宽度）；数值两列与整体/来源行共用同一列缘
 ///（CacheDetailColumns 常量），不随缩进平移（v2.1 三行类型列缘对齐）。
 private final class CacheModelRowView: NSView {
-    init(row: UsagePanelModel.CacheRow) {
+    init(row: UsagePanelModel.CacheRow, moonDetails: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         identifier = NSUserInterfaceItemIdentifier("kimi-cache-model-row")
@@ -6303,9 +8063,9 @@ private final class CacheModelRowView: NSView {
         indent.widthAnchor.constraint(equalToConstant: 10).isActive = true
         content.addArrangedSubview(indent)
         content.setCustomSpacing(0, after: indent)
-        let name = PanelUI.label(row.name, size: 9, color: .secondaryLabelColor, wrapping: false)
+        let name = PanelUI.label(row.name, size: moonDetails ? 10.5 : 9, color: .secondaryLabelColor, wrapping: false)
         name.lineBreakMode = .byTruncatingMiddle
-        name.toolTip = row.name
+        name.setPanelTextHelp(row.name, moon: moonDetails)
         content.addArrangedSubview(name)
         content.addArrangedSubview(PanelUI.spacer())
         let (hit, input) = CacheDetailColumns.labels(hit: row.hitText, input: row.inputText, size: 10)
@@ -6327,26 +8087,33 @@ private final class CacheModelRowView: NSView {
 private final class ShareBarView: NSView {
     private let fill = CALayer()
     private let color: NSColor
+    private let moonDetails: Bool
     var ratio: CGFloat = 0 { didSet { needsLayout = true } }
 
-    init(ratio: CGFloat, color: NSColor) {
+    init(ratio: CGFloat, color: NSColor, moonDetails: Bool = false) {
         self.ratio = ratio
         self.color = color
+        self.moonDetails = moonDetails
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.cornerRadius = 3
+        layer?.cornerRadius = moonDetails ? 2.5 : 3
         layer?.masksToBounds = true
         layer?.addSublayer(fill)
-        heightAnchor.constraint(equalToConstant: 6).isActive = true
-        widthAnchor.constraint(equalToConstant: 72).isActive = true
+        heightAnchor.constraint(equalToConstant: moonDetails ? 5 : 6).isActive = true
+        if moonDetails {
+            setAccessibilityElement(false)
+            fill.cornerRadius = 2.5
+            fill.masksToBounds = true
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+            let track = moonDetails ? color : NSColor.labelColor
+            self.layer?.backgroundColor = track.withAlphaComponent(moonDetails ? 0.14 : 0.12).cgColor
             self.fill.backgroundColor = self.color.withAlphaComponent(0.8).cgColor
         }
     }
@@ -6363,44 +8130,55 @@ private final class ShareBarView: NSView {
     }
 }
 
-/// 工具行：名称 + 占比条 + 总量；固定列宽保证跨行对齐（占比条 72 ｜ % 34 ｜ 总量 64）。
-/// 卡片内宽比旧面板少 20pt，占比条让出 12pt，避免默认宽度下 Claude Code 被截断。
+/// 占比条随行宽缩放，各行数字列对齐，窄面板也为 Power Tools 等名称留足空间。
 /// 状态/输入/输出/占比入悬停与 VoiceOver（v0.4 规格）。
 private final class ToolRowView: NSView {
-    init(row: UsagePanelModel.ToolRow) {
+    init(row: UsagePanelModel.ToolRow, moonDetails: Bool = false) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let main = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let name = PanelUI.label(row.name, size: 11, weight: .medium, wrapping: false)
+        let main = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
+        let name = PanelUI.label(row.name, size: moonDetails ? 11.5 : 11, weight: .medium, wrapping: false)
         name.lineBreakMode = .byTruncatingTail
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // 名称截断时悬停可读全称（行级详情 tooltip 保留在整行上）
-        name.toolTip = row.name
+        // 月相仅在工具名称上补充精确用量、读写状态和输入输出，不覆盖整行。
+        name.toolTip = moonDetails ? row.supplementalDetail : row.name + "\n" + row.detail
         main.addArrangedSubview(name)
         main.addArrangedSubview(PanelUI.spacer())
-        let bar = ShareBarView(ratio: CGFloat(row.share), color: row.id.shareColor)
+        let bar = ShareBarView(ratio: CGFloat(row.share), color: moonDetails ? PanelAccent.codex.color : row.id.shareColor,
+                               moonDetails: moonDetails)
         main.addArrangedSubview(bar)
-        let shareLabel = PanelUI.label(row.shareText, size: 10, color: .secondaryLabelColor,
+        if moonDetails {
+            // 工具行保留 90pt 名称区，剩余宽度分给标尺，长名称仍可悬停查看全名。
+            bar.widthAnchor.constraint(equalTo: main.widthAnchor, constant: -204).isActive = true
+            main.heightAnchor.constraint(greaterThanOrEqualToConstant: 21).isActive = true
+        } else {
+            bar.widthAnchor.constraint(equalTo: main.widthAnchor, multiplier: 0.16).isActive = true
+        }
+        let shareLabel = PanelUI.label(row.shareText, size: moonDetails ? 11 : 10,
+            weight: moonDetails ? .semibold : .regular, color: moonDetails ? .labelColor : .secondaryLabelColor,
             wrapping: false, monospacedDigits: true)
         shareLabel.alignment = .right
         shareLabel.setContentHuggingPriority(.required, for: .horizontal)
         shareLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         shareLabel.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        main.addArrangedSubview(shareLabel)
-        let total = PanelUI.label(row.total, size: 11, weight: .semibold, wrapping: false, monospacedDigits: true)
+        if !moonDetails { main.addArrangedSubview(shareLabel) }
+        let total = PanelUI.label(row.total, size: 11, weight: moonDetails ? .regular : .semibold,
+                                  color: moonDetails ? .secondaryLabelColor : .labelColor,
+                                  wrapping: false, monospacedDigits: true)
         total.alignment = .right
         total.setContentHuggingPriority(.required, for: .horizontal)
         total.setContentCompressionResistancePriority(.required, for: .horizontal)
         total.widthAnchor.constraint(equalToConstant: 64).isActive = true
         main.addArrangedSubview(total)
+        if moonDetails { main.addArrangedSubview(shareLabel) }
         addSubview(main)
         PanelUI.pin(main, to: self)
-        toolTip = row.detail
+        if !moonDetails { toolTip = row.detail }
         setAccessibilityLabel("\(row.name)，\(row.detail)")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
-/// 底栏单行（2026-11-22）：`[版本胶囊][更新圆点] ←spacer→ [HH:mm 更新] [↻ 数据刷新]`。
+/// 底栏单行（2026-11-22）：`[版本胶囊][更新圆点] ←spacer→ [7 天额度 HH:mm] [↻ 刷新]`。
 /// 版本胶囊 pillNeutral 直连 requestUpdateCheck、刷新胶囊 accentSubtle 直连 model.refreshItem
 /// 的 target/action（均不经 performAction——胶囊按钮不走 makeActionButton，其 cell.wraps=true
 /// 会破坏单行居中）；icon+文字用 NSTextAttachment 合成单一 attributedTitle（template 附件随
@@ -6412,7 +8190,7 @@ private final class PanelFooterView: NSView {
     /// thin space（≈2.4pt，icon-文字间距 ≤ 6pt）+ 文本，前景 accent 12pt medium。
     /// 在飞态标题「刷新中…」由调用方传入（isEnabled 同步置 false）。
     static func refreshAttributedTitle(inFlight: Bool) -> NSAttributedString {
-        let text = inFlight ? "刷新中…" : "数据刷新"
+        let text = inFlight ? "刷新中…" : "刷新"
         let attributed = NSMutableAttributedString()
         let attachment = NSTextAttachment()
         attachment.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "数据刷新")?
@@ -6437,72 +8215,63 @@ private final class PanelFooterView: NSView {
         return attributed
     }
 
-    init(model: UsagePanelModel, updateMessage: String?, target: UsagePanelController) {
+    init(model: UsagePanelModel, updateMessage: String?, refreshReceipt: String?, target: UsagePanelController) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: 8)
         let meta = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 8)
 
-        // 版本胶囊（左，pillNeutral 常驻 6%/hover 12%）：短版本号 + monospaced digits
-        let shortVersion = model.version.hasPrefix("版本 ")
-            ? String(model.version.dropFirst("版本 ".count)) : model.version
-        let version = PanelActionButton()
-        version.style = .pillNeutral
-        version.target = target
-        version.action = #selector(UsagePanelController.requestUpdateCheck)
-        version.isBordered = false
-        version.setButtonType(.momentaryChange)
-        (version.cell as? NSButtonCell)?.highlightsBy = []
-        version.cell?.wraps = false   // 单行硬保证：wrap 布局会把内部 title field 撑出边界、破坏单行居中
-        version.wantsLayer = true
-        version.layer?.cornerRadius = 12
-        version.alignment = .center
-        // attributedTitle 不吃 button.alignment：富文本按字符串自身段落属性排版（缺省左对齐），
-        // 显式居中段落才能保证胶囊左右 padding 对称
-        let versionParagraph = NSMutableParagraphStyle()
-        versionParagraph.alignment = .center
-        version.attributedTitle = NSAttributedString(string: shortVersion, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: NSColor.labelColor,
-            .paragraphStyle: versionParagraph])
-        version.toolTip = "\(BuildInfo.version) · 点击检查更新"
-        version.setAccessibilityLabel("\(model.version)，点击检查更新")
-        version.identifier = NSUserInterfaceItemIdentifier("PanelRole.footer.version")
-        version.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        version.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(version.attributedTitle.size().width) + 24).isActive = true
-        // 更新圆点：钉挂胶囊右上（top/trailing −2，可越界 2pt），有可用更新才显示；
-        // 纯展示不截获点击（PanelActionButton.hitTest 承接整个胶囊区域）
-        let dot = PanelAccentDotView()
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3
-        dot.layer?.masksToBounds = true
-        dot.isHidden = model.updateItem == nil
-        version.addSubview(dot)
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 6),
-            dot.heightAnchor.constraint(equalToConstant: 6),
-            dot.topAnchor.constraint(equalTo: version.topAnchor, constant: -2),
-            dot.trailingAnchor.constraint(equalTo: version.trailingAnchor, constant: -2)])
-        meta.addArrangedSubview(version)
+        if target.canToggleMoonDetails {
+            let more = PanelActionButton()
+            more.title = target.showingMoonSummary ? "查看明细" : "收起明细"
+            more.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            more.image = NSImage(systemSymbolName: target.showingMoonSummary ? "chevron.down" : "chevron.up",
+                                 accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+            more.contentTintColor = MoonDetailSection.ink
+            more.attributedTitle = NSAttributedString(string: more.title, attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: MoonDetailSection.ink])
+            more.imagePosition = .imageTrailing
+            more.isBordered = false
+            more.setButtonType(.momentaryChange)
+            more.identifier = .init("PanelRole.footer.details")
+            more.setAccessibilityExpanded(!target.showingMoonSummary)
+            more.target = target
+            more.action = #selector(UsagePanelController.toggleMoonDetails)
+            more.widthAnchor.constraint(equalToConstant: 74).isActive = true
+            more.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            meta.addArrangedSubview(more)
+        } else if !target.usesMoon {
+            meta.addArrangedSubview(PanelActionButton.versionButton(model: model, target: target, moon: false))
+        }
         meta.addArrangedSubview(PanelUI.spacer())
 
-        // 更新时间（右二）：7 天额度失败 → 红字「刷新失败」，tooltip 保留完整错误行
-        // （含「最后成功」原文，时间口径不跳变）；成功 → 「HH:mm 更新」；无数据 → 「—」
+        // 这个时间只代表 7 天额度，月度额度和本机扫描的更新频率不同。
         let updatedAt: NSTextField
-        if let errorLine = model.sevenDayErrorLine {
-            updatedAt = PanelUI.label("刷新失败", size: 11, color: .systemRed, wrapping: false)
-            updatedAt.toolTip = errorLine
+        if model.loginRequired {
+            updatedAt = PanelUI.label("未登录", size: 11, color: .secondaryLabelColor, wrapping: false)
+        } else if let errorLine = model.sevenDayErrorLine {
+            updatedAt = PanelUI.label("7 天未更新", size: 11, color: RemainingColorTier.orange.color(), wrapping: false)
+            if !target.showsMoonFailureDetails { updatedAt.toolTip = errorLine }
+            else { updatedAt.setAccessibilityHelp(errorLine) }
+        } else if let refreshReceipt {
+            updatedAt = PanelUI.label(refreshReceipt, size: 11, color: .secondaryLabelColor, wrapping: false)
+            updatedAt.setAccessibilityLabel(refreshReceipt)
+            updatedAt.setPanelTextHelp(refreshReceipt, moon: target.usesMoon)
+            updatedAt.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         } else if !model.quotaLastOKText.isEmpty {
-            updatedAt = PanelUI.label("\(model.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor, wrapping: false)
+            updatedAt = PanelUI.label("7 天额度 \(model.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor, wrapping: false)
+            let lastUpdate = "7 天额度最后成功更新于 \(model.quotaLastOKText)"
+            updatedAt.setPanelTextHelp(lastUpdate, moon: target.usesMoon)
+            updatedAt.setAccessibilityLabel(lastUpdate)
         } else {
             updatedAt = PanelUI.label("—", size: 11, color: .secondaryLabelColor, wrapping: false)
         }
         updatedAt.identifier = NSUserInterfaceItemIdentifier("PanelRole.footer.updatedAt")
         meta.addArrangedSubview(updatedAt)
 
-        // 数据刷新胶囊（右一，accentSubtle 18%/hover 28%）：⌘R 快捷键从 item 带过来；
-        // 仅手动刷新在飞时「刷新中…」并禁点（自动 10s 轮询不置位）；失败信号由更新时间红字承担
+        // 数据刷新胶囊（右一，accentSubtle 13%/hover 22%）：⌘R 快捷键从 item 带过来；
+        // 手动刷新立即禁点，超过延迟才显示「刷新中…」；自动轮询不置位。
         let refresh = PanelActionButton()
         refresh.style = .accentSubtle
         refresh.target = model.refreshItem.target
@@ -6512,15 +8281,26 @@ private final class PanelFooterView: NSView {
         (refresh.cell as? NSButtonCell)?.highlightsBy = []
         refresh.cell?.wraps = false   // 单行硬保证：同版本胶囊
         refresh.wantsLayer = true
-        refresh.layer?.cornerRadius = 6
         refresh.alignment = .center
-        refresh.attributedTitle = Self.refreshAttributedTitle(inFlight: model.refreshInFlight)
+        refresh.attributedTitle = Self.refreshAttributedTitle(inFlight: model.refreshBusyVisible)
+        if target.usesMoon && !model.refreshBusyVisible {
+            refresh.style = .plain
+            refresh.title = ""
+            refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+            refresh.imagePosition = .imageOnly
+            refresh.contentTintColor = KimiPanelMaterial.secondary
+        }
+        // 点击当帧即禁用；文案则由延迟 busy 位控制，快速完成不显示“刷新中…”。
+        refresh.setAccessibilityLabel(model.refreshBusyVisible ? "刷新中" : "刷新额度和本机用量")
+        refresh.toolTip = "刷新额度和本机用量（⌘R）"
         refresh.isEnabled = !model.refreshInFlight
         refresh.keyEquivalent = model.refreshItem.keyEquivalent
         refresh.keyEquivalentModifierMask = model.refreshItem.keyEquivalentModifierMask
         refresh.identifier = NSUserInterfaceItemIdentifier("PanelRole.footer.refresh")
         refresh.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        refresh.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(refresh.attributedTitle.size().width) + 24).isActive = true
+        let refreshWidth = target.usesMoon && !model.refreshBusyVisible ? 28 : ceil(refresh.attributedTitle.size().width) + 24
+        refresh.widthAnchor.constraint(greaterThanOrEqualToConstant: refreshWidth).isActive = true
         meta.addArrangedSubview(refresh)
 
         root.addArrangedSubview(meta)
@@ -6693,8 +8473,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 完成（RefreshGate.queuedManual），在飞窗口跨多个闸门周期，无法从闸门 busy 位直接
     // 派生（自动轮询同样持有闸门，会误伤「自动不置位」约束），故显式跟踪；
     // manualRefreshReset 为 20s 兜底，网络悬挂时强制清位，按钮不永久卡死。
-    private var manualRefreshInFlight = false
+    private var manualRefreshState = KimiManualRefreshState()
+    private var manualRefreshInFlight: Bool { manualRefreshState.isActive }
+    private var manualRefreshBusyVisible: Bool { manualRefreshState.showsBusy }
     private var manualRefreshReset: DispatchWorkItem?
+    private var manualRefreshBusyDelay: DispatchWorkItem?
     // 数据过期阈值：额度 10 分钟、token 统计 30 分钟——超过该时长未成功刷新即在 UI 标 ⚠️
     private let quotaStaleAfter: TimeInterval = 600
     private let tokensStaleAfter: TimeInterval = 1800
@@ -6712,6 +8495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController.quitItemHandler = { [weak self] in self?.onQuit() }
         panelController.onQuitRequest = { [weak self] in self?.onQuit() }
         if visualPreview { configureVisualPreview(); return }
+        panelController.loadDesign(.load())
+        AnonymousStats.activeAtLaunch()
         autoInstallLoginItemIfNeeded()
         setupQuotaHistory()
         rebuildMenu()
@@ -6810,23 +8595,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         performRefresh(includeSlow: includeSlow, cred: cred, generation: accountScope.generation)
     }
 
-    /// 手动刷新在飞位翻转：置位即重建面板呈现「刷新中…」，重入时先 cancel 旧兜底再重新武装；
-    /// 20s 兜底到点若仍在飞则强制清位（网络悬挂不死锁按钮）。自动 10s 轮询永不置位。
+    /// 请求受理与忙碌提示分离。自动轮询后的排队手动轮共用同一受理状态。
     private func setManualRefreshInFlight(_ active: Bool) {
-        manualRefreshReset?.cancel()
-        manualRefreshReset = nil
-        let changed = manualRefreshInFlight != active
-        manualRefreshInFlight = active
         if active {
+            guard manualRefreshState.begin() else { return }
+            let busy = DispatchWorkItem { [weak self] in
+                guard let self, self.manualRefreshState.delayElapsed() else { return }
+                self.rebuildMenu()
+            }
+            manualRefreshBusyDelay = busy
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: busy)
             let reset = DispatchWorkItem { [weak self] in
                 guard let self, self.manualRefreshInFlight else { return }
-                self.manualRefreshInFlight = false
-                self.updateUI()
+                self.panelController.invalidateRefreshFeedback()
+                self.setManualRefreshInFlight(false)
             }
             manualRefreshReset = reset
             DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: reset)
+        } else {
+            guard manualRefreshInFlight else { return }
+            manualRefreshBusyDelay?.cancel()
+            manualRefreshBusyDelay = nil
+            manualRefreshReset?.cancel()
+            manualRefreshReset = nil
+            _ = manualRefreshState.finish()
         }
-        if changed { updateUI() }
+        rebuildMenu()
     }
 
     // 本轮所有来源都汇合到一份结果；merged 的每个字段（主线程直写与网络回调）
@@ -7004,8 +8798,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.panelPresentedByHover = false
             self?.panelHoverController?.panelDidClose()
         }
-        // ⚙ 菜单开关：勾选态读偏好，翻转走宿主（控制器为准，生产落盘）
-        panelController.hoverPanelMenuStateProvider = { PanelHoverPreference.load() }
+        // 菜单与翻转动作读取同一运行态，预览也能验证父子联动而不改真实偏好。
+        panelController.hoverPanelMenuStateProvider = { [weak hover] in hover?.isEnabled ?? PanelHoverPreference.load() }
         panelController.hoverPanelToggleHandler = { [weak self] in self?.toggleHoverPanel() }
         // ⚙ 菜单自启项：勾选态与 plist 真值同源（preview 一律未勾选），
         // 翻转走 onToggleLogin（plist 真值 + opt-out 记忆）；launchctl 操作绝不进测试进程
@@ -7032,6 +8826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // hover 打开且未固定：首次点击转常开（pin，Status Trio 语义，防误关），不关闭
             if panelPresentedByHover {
                 panelPresentedByHover = false
+                panelController.pinPreview(restoreReading: true)
                 panelHoverController?.cancelPending()
                 return
             }
@@ -7046,6 +8841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openPanel(byHover: Bool) {
         guard let button = statusItem.button else { return }
         panelPresentedByHover = byHover
+        panelController.presentedByHover = byHover
         if !visualPreview {
             refresh()
             checkForUpdate()
@@ -7077,8 +8873,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isStale(cliTokensLastSuccessAt, hasData: usage.scanCompleted, after: tokensStaleAfter)
     }
 
-    // 菜单栏显示：5H / 7D 两行堆叠（显示余额）；额度过期时两行加 ⚠️ 前缀
-    // （5H/7D 同属服务端额度组，整组标注；token 组无菜单栏行，仅在下拉菜单标注）
+    // 菜单栏显示：5H / 7D 两行堆叠（显示余额）；数据过期或 reset 已到时加统一 ⚠ 前缀。
+    // reset 已到的窗口显示 --，不沿用旧百分比；token 组无菜单栏行，仅在下拉菜单标注。
     private func attachBarAppearanceObserver() {
         statusItemAppearanceObs = statusItem.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { self?.renderBarIfThemeChanged() }
@@ -7119,13 +8915,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func renderBar() {
-        func line(_ label: String, used: Double?, stale: Bool) -> StackImage.Line {
-            let ratio = UsageNumber.remaining(used)
-            return StackImage.Line(label: stale ? "⚠️ " + label : label, value: Fmt.pct(ratio),
-                                   remaining: ratio.map { Int(($0 * 100).rounded(.toNearestOrEven)) })
-        }
-        let line1 = line("5H", used: usage.fiveHourUsed, stale: fiveHourStale)
-        let line2 = line("7D", used: usage.sevenDayUsed, stale: sevenDayStale)
+        let now = Date()
+        let fiveHourResetElapsed = StackImage.resetElapsed(usage.fiveHourReset, now: now)
+        let sevenDayResetElapsed = StackImage.resetElapsed(usage.sevenDayReset, now: now)
+        let line1 = StackImage.Line.quota(label: "5H", used: usage.fiveHourUsed,
+            stale: fiveHourStale, reset: usage.fiveHourReset, now: now)
+        let line2 = StackImage.Line.quota(label: "7D", used: usage.sevenDayUsed,
+            stale: sevenDayStale, reset: usage.sevenDayReset, now: now)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(appearance)
         barThemeDark = dark
@@ -7143,10 +8939,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.toolTip = (statusItem.button?.toolTip ?? "")
                 + " · \(UpdateProgressController.shared.statusLine)"
         }
-        // VoiceOver 读出两组额度剩余与过期状态；toolTip 不是 accessibility label，必须显式设置
+        // VoiceOver 读出两组额度剩余与过期状态；toolTip 不是 accessibility label，必须显式设置。
+        // 已到 reset 的窗口明确播报旧比例失效，不把 "--" 误读成新的零额度。
         var spokenParts = ["Kimi 用量",
-                           "5 小时剩余 \(line1.value)",
-                           "7 天剩余 \(line2.value)"]
+            fiveHourResetElapsed ? "5 小时已到重置时间，旧剩余比例已失效" : "5 小时剩余 \(line1.value)",
+            sevenDayResetElapsed ? "7 天已到重置时间，旧剩余比例已失效" : "7 天剩余 \(line2.value)"]
         if fiveHourStale { spokenParts.append("5 小时额度数据已过期") }
         if sevenDayStale { spokenParts.append("7 天额度数据已过期") }
         if UpdateProgressController.shared.isActive { spokenParts.append(UpdateProgressController.shared.statusLine) }
@@ -7243,15 +9040,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildMenu() {
+        // 本帧统一时间快照：三条匀速参考与 brief / tools / cache 共用，避免跨窗口或跨午夜错位。
+        let now = Date()
         func notice(_ text: String, _ level: UsagePanelModel.NoticeLevel = .info) -> UsagePanelModel.Notice {
             UsagePanelModel.Notice(text: text, level: level)
         }
-        func quota(_ title: String, _ used: Double?, _ reset: Date?, _ error: String?, _ last: Date?, _ stale: Bool) -> UsagePanelModel.Quota {
+        func quota(_ title: String, _ used: Double?, _ reset: Date?, _ error: String?, _ last: Date?,
+                   _ stale: Bool, duration: TimeInterval) -> UsagePanelModel.Quota {
             var notices: [UsagePanelModel.Notice] = []
             if stale { notices.append(notice("⚠ 已过期 · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")", .warning)) }
-            if let error = error { notices.append(notice("刷新失败：\(error) · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")", .error)) }
+            let elapsed = StackImage.resetElapsed(reset, now: now)
+            if let error {
+                let shortText = last.map { "上次成功 \(Fmt.dayTime($0))" } ?? "暂未读取"
+                notices.append(.init(text: "刷新失败：\(error) · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")",
+                                     level: .error, shortText: elapsed ? nil : shortText))
+            }
+            let remaining = elapsed ? nil : UsageNumber.remaining(used)
+            // 展示层保留既有钳制语义；匀速参考必须严格拒绝非法 used，不能借钳制伪造 0%/100%。
+            let paceRemaining = used.flatMap { value in
+                value.isFinite && (0...1).contains(value) ? 1 - value : nil
+            }
+            let pace = QuotaPace.make(remainingRatio: paceRemaining, reset: reset, now: now,
+                                      duration: duration, error: error, stale: stale)
             return .init(title: title, resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
-                         remainingRatio: UsageNumber.remaining(used), notices: notices)
+                         remainingRatio: remaining, pace: pace, windowDuration: duration,
+                         resetPresentation: QuotaOverview.resetPresentation(reset, now: now,
+                                                                            fresh: !stale && error == nil),
+                         notices: notices)
         }
         func section(_ values: [TokenStat?], notices: [UsagePanelModel.Notice]) -> UsagePanelModel.TokenSection {
             let names = ["今日", "近 7 天", "近 30 天"]
@@ -7264,15 +9079,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         .map { UsagePanelModel.TokenModel(name: TokenAggregator.modelDisplayName($0.key), total: Fmt.tokens($0.value.total),
                             input: Fmt.tokens($0.value.input), output: Fmt.tokens($0.value.output)) })
             }
-            return .init(title: "用量情况", accent: .codex, buckets: rows, notices: notices)
+            return .init(title: "本机用量", accent: .codex, buckets: rows, notices: notices)
         }
         func item(_ title: String, _ selector: Selector, key: String = "") -> NSMenuItem {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: key); item.target = self; return item
         }
         let update = UpdateChecker.shared.available ? item("⬆ 新版本可用，点击更新", #selector(onUpdateApp)) : nil
-        // 本帧统一时间快照：避免跨午夜时 brief / tools / cache 各自取 Date() 造成日界错位。
-        let now = Date()
-        // v1.5 用量洞察：用量情况（合并 Work + API 客户端）+ 用量简析 + 工具明细，同一扫描快照
+        // v1.5 用量洞察：本机用量（合并 Work + API 客户端）+ 每日趋势 · 本机 + 工具明细，同一扫描快照
         // 覆盖口径：首轮扫描未完成时一切缺失日都不可证实，日图显示缺口、比较显示数据不足
         let coverageOK = DailyCoverage.missingDayCovered(scanCompleted: usage.scanCompleted,
                                                          workError: usage.workTokensError,
@@ -7301,15 +9114,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let comparison = TokenAggregator.comparisons(daily: usage.daily,
                 staleTokensInWindow: TokenAggregator.staleTokensInWindow(tools: usage.tools, now: now),
                 now: now, coverageProven: coverageOK, scanCompleted: usage.scanCompleted)
+            let scanComplete = coverageOK && !tokenSectionsKey.workStale && !tokenSectionsKey.cliStale
             func briefDay(_ offset: Int) -> UsagePanelModel.BriefDay {
                 let key = TokenAggregator.dayKey(offset, from: now)
                 let label = TokenAggregator.dayLabel(key)
                 if let value = usage.daily[key] {
                     return UsagePanelModel.BriefDay(label: label, total: value[0] + value[1], input: value[0],
-                                                    output: value[1], covered: true, isToday: offset == 0)
+                                                    output: value[1], covered: true, isToday: offset == 0, scanComplete: scanComplete)
                 }
                 // 覆盖可证实时缺键 = 真实 0；否则缺失占位，不补零伪装趋势
-                return UsagePanelModel.BriefDay(label: label, total: 0, input: 0, output: 0, covered: coverageOK, isToday: offset == 0)
+                return UsagePanelModel.BriefDay(label: label, total: 0, input: 0, output: 0, covered: coverageOK, isToday: offset == 0, scanComplete: scanComplete)
             }
             // 比较条架构与文案对齐 GLMUsage：日环比/7日环比、%+.1f%% 中性数值、新增带数值
             func comparisonItem(_ label: String, _ value: TokenAggregator.Comparison.Value,
@@ -7364,22 +9178,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if !tool.installed { status = "标准路径未发现" }
                         else if !tool.ok { status = "部分记录 · 缓存" }
                         else { status = tool.modelDays.isEmpty ? "可读取 · 无记录" : "可读取 · 近似归日" }
-                    case .work, .cli, .proma, .claude, .zcode:
+                    case .work, .cli, .proma, .claude, .zcode, .godwit, .powerTools, .nowledge:
                         if !tool.installed { status = "标准路径未发现" }
                         else if !tool.ok { status = "部分记录 · 缓存" }
                         else if tool.modelDays.isEmpty { status = "可读取 · 无记录" }
                         else { status = "可读取" }
                     }
-                    let detail = "\(status) · 输入 \(Fmt.tokens(stat.input)) · 输出 \(Fmt.tokens(stat.output)) · 占比 \(shareText)"
+                    let exactTotal = stat.total.formatted(.number.precision(.fractionLength(0)))
+                    var breakdown = "输入 \(stat.input.formatted(.number.precision(.fractionLength(0)))) · 输出 \(stat.output.formatted(.number.precision(.fractionLength(0))))"
+                    if tool.id == .nowledge {
+                        let missing = tool.unreportedCalls(now: now)[index]
+                        if missing > 0 { breakdown += "\n内置任务有 \(missing) 次调用缺少模型或用量，未计入 Token。" }
+                    }
                     return UsagePanelModel.ToolRow(id: tool.id, name: tool.id.displayName, total: Fmt.tokens(stat.total),
-                        share: share.isFinite ? share : 0, shareText: shareText, status: status, detail: detail)
+                        share: share.isFinite ? share : 0, shareText: shareText, status: status,
+                        exactTotal: exactTotal, breakdown: breakdown)
                 }
             }
-            toolsSection = UsagePanelModel.ToolsSection(periods: [toolRows(0), toolRows(1), toolRows(2)], notices: [])
-            // 缓存命中卡：分母复用现有聚合的各模型窗口 input（与「用量情况」同源），分子为平行缓存明细；
-            // 六源各自成对（v2 来源行结构），zcode 缓存读取失败 → 该源 (input, cache) 已在装配层
+            var toolNotices: [UsagePanelModel.Notice] = []
+            for tool in usage.tools where tool.installed {
+                if !tool.ok && (tool.id == .godwit || tool.id == .powerTools || tool.id == .nowledge) {
+                    toolNotices.append(notice("\(tool.id.displayName) 读取失败，统计可能不完整", .warning))
+                }
+                if tool.id == .powerTools {
+                    toolNotices.append(notice("Power Tools 仅统计直连 API 的外部代理。翻译、预测和提示词增强未计入。"))
+                }
+            }
+            let toolsComplete = scanComplete && !usage.tools.contains { $0.installed && !$0.ok }
+            if !toolsComplete && !toolNotices.contains(where: { $0.level == .warning }) {
+                toolNotices.insert(notice("本机统计不完整，占比按已读取的用量计算。", .warning), at: 0)
+            }
+            toolsSection = UsagePanelModel.ToolsSection(scanComplete: toolsComplete, periods: [toolRows(0), toolRows(1), toolRows(2)], notices: toolNotices)
+            // 缓存命中卡：分母复用现有聚合的各模型窗口 input（与「本机用量」同源），分子为平行缓存明细；
+            // 各源分别配对（v2 来源行结构），zcode 缓存读取失败 → 该源 (input, cache) 已在装配层
             // 同退，此处不再感知来源失败面。
-            cacheSection = UsagePanelModel.CacheSection.building(sources: usage.cache?.sources ?? [], now: now)
+            var cache = UsagePanelModel.CacheSection.building(sources: usage.cache?.sources ?? [], now: now)
+            cache.scanComplete = scanComplete
+            cacheSection = cache
             cachedTokenSections = (tokenSectionsKey, usageSection, brief, toolsSection, cacheSection)
         }
         // 头部账号行：昵称（打码手机号）；账号无手机号时回退昵称，两者皆缺则隐藏该行
@@ -7396,34 +9231,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             default: return nil
             }
         }()
+        // 配置暂不可读不能推断用户退出。仅明确缺少两种凭据时显示登录引导。
+        let signedOut = visualPreview ? CommandLine.arguments.contains("--visual-preview-login")
+            : !retryAccountOnRead && accountScope.credentials.map { $0.codeApiKey == nil && $0.webToken == nil } == true
         panelController.update(model: UsagePanelModel(updateItem: update,
             title: "Kimi 用量", planName: usage.planName, accountLine: accountLine,
-            quotas: [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError, lastFiveHourSuccessAt, fiveHourStale),
-                     quota("7 天", usage.sevenDayUsed, usage.sevenDayReset, usage.sevenDayError, lastSevenDaySuccessAt, sevenDayStale),
-                     quota("月度", usage.monthUsed, usage.monthReset, usage.monthError, lastMonthSuccessAt, monthStale)],
+            quotas: [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError,
+                           lastFiveHourSuccessAt, fiveHourStale, duration: QuotaPace.fiveHourDuration),
+                     quota("7 天", usage.sevenDayUsed, usage.sevenDayReset, usage.sevenDayError,
+                           lastSevenDaySuccessAt, sevenDayStale, duration: QuotaPace.sevenDayDuration),
+                     quota("月度", usage.monthUsed, usage.monthReset, usage.monthError,
+                           lastMonthSuccessAt, monthStale, duration: QuotaPace.monthDuration)],
             usage: usageSection,
             brief: brief,
             tools: toolsSection,
             cache: cacheSection,
             history: historySnapshot,
+            // 预览的历史快照日期固定，只有额度行使用当前时钟。真实历史在接口未更新时也必须停止显示旧余额。
+            historyResetElapsed: StackImage.resetElapsed(usage.sevenDayReset, now: now)
+                || (!panelController.previewSuppressesPersistence
+                    && StackImage.resetElapsed(historySnapshot.current?.expectedResetAt, now: now)),
             notices: [], version: "版本 \(BuildInfo.version.split(separator: "-").first.map(String.init) ?? BuildInfo.version)",
             refreshItem: item("立即刷新", #selector(onRefresh), key: "r"),
             // 底栏单行化：成功时间（HH:mm，空串=无数据）、手动刷新在飞位、7 天额度失败行
             // （格式与上方 quota notice 完全同源：失败原因 + 最后成功时间，口径不跳变）
             quotaLastOKText: lastSevenDaySuccessAt.map { Fmt.time($0) } ?? "",
             refreshInFlight: manualRefreshInFlight,
+            refreshBusyVisible: manualRefreshBusyVisible,
             sevenDayErrorLine: usage.sevenDayError.map {
                 "刷新失败：\($0) · 最后成功 \(lastSevenDaySuccessAt.map { Fmt.dayTime($0) } ?? "--")"
-            }))
+            }, loginRequired: signedOut, scanningLocalUsage: !usage.scanCompleted))
     }
 
     private func configureVisualPreview() {
         let args = CommandLine.arguments
         // 所有 --visual-preview* 路径统一禁止持久化：预览运行真实二进制，样式选择只影响本次渲染。
         panelController.previewSuppressesPersistence = true
+        if args.contains("--visual-preview-moon") || args.contains("--visual-preview-moon-test") {
+            panelController.loadDesign(.moon, details: args.contains("--visual-preview-details"))
+        }
+        panelController.previewOverrideHoverPrivacy()
         // 卡片布局预览基线一律默认布局：忽略生产 UserDefaults 里可能存在的自定义顺序/显隐（GLM 同款），
         // 保证预览矩阵确定性；下述专用旗标再在其上覆盖状态。
-        panelController.previewOverridePanelLayout(.default)
+        var layout = KimiPanelLayout.default
+        if args.contains("--visual-preview-moon") && args.contains(where: { $0.hasPrefix("--visual-preview-quota-") }) {
+            layout.setExpanded(true, for: .history)
+        }
+        if args.contains("--visual-preview-folded") {
+            for card in KimiPanelLayout.collapsible { layout.setExpanded(false, for: card) }
+        }
+        if args.contains("--visual-preview-cache") { layout.setExpanded(true, for: .cache) }
+        panelController.previewOverridePanelLayout(layout)
         if args.contains("--visual-preview-card-settings") {
             // 渲染原位卡片设置页（显隐/排序编辑器）
             panelController.showCardSettings()
@@ -7468,6 +9326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // 预览始终显式给定 reduce 语义（未传旗标即 false），绝不读取真实无障碍状态——
         // 否则开启「降低透明度」的机器会让矩阵 classic/liquid 静默变 solid。
+        panelController.previewIncreaseContrastOverride = args.contains("--visual-preview-increase-contrast")
         panelController.previewReduceTransparencyOverride = args.contains("--visual-preview-reduce-transparency")
         // 健康预览使用当前时间，避免固定历史时间被现有过期规则标成 stale；异常分支仍由 states 显式注入。
         let now = Date()
@@ -7481,8 +9340,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usage.fiveHourUsed = 0; usage.sevenDayUsed = 0; usage.monthUsed = 0
         }
         usage.planName = "Allegretto"
-        usage.accountName = "Junxiao"; usage.accountPhone = "185****5369"
+        usage.accountName = "示例用户"; usage.accountPhone = "100****0000"
         usage.fiveHourReset = now.addingTimeInterval(18000); usage.sevenDayReset = now.addingTimeInterval(604800); usage.monthReset = now.addingTimeInterval(2592000)
+        if args.contains("--visual-preview-moon-sample") {
+            usage.fiveHourUsed = 0.36
+            usage.sevenDayUsed = 0.21
+            usage.fiveHourReset = now.addingTimeInterval(0.38 * QuotaPace.fiveHourDuration)
+            let weekReset = now.addingTimeInterval(0.64 * QuotaPace.sevenDayDuration)
+            usage.sevenDayReset = weekReset
+            if args.contains("--visual-preview-moon"), !args.contains(where: { $0.hasPrefix("--visual-preview-quota-") }) {
+                historySnapshot = .previewTightFixture(reset: weekReset, currentUsed: 21)
+            }
+            usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
+        }
+        if args.contains("--visual-preview-tight") {
+            usage.fiveHourUsed = 0.21; usage.sevenDayUsed = 0.90
+            usage.fiveHourReset = now.addingTimeInterval(0.94 * QuotaPace.fiveHourDuration)
+            let reset = now.addingTimeInterval(0.38 * QuotaPace.sevenDayDuration)
+            usage.sevenDayReset = reset
+            historySnapshot = .previewTightFixture(reset: reset)
+            usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
+        }
+        // 匀速参考固定夹具：5h 高于参考、7d 持平、月度低于参考。月度从「正源失败 + 有效 code 备援」
+        // 经既有 MonthFallbackPolicy 合并，验证 monthResetFallback 与正源走同一绘制入口。
+        if args.contains("--visual-preview-quota-pace") {
+            usage.fiveHourUsed = 0.25; usage.fiveHourReset = now.addingTimeInterval(4_500)
+            usage.sevenDayUsed = 0.5; usage.sevenDayReset = now.addingTimeInterval(302_400)
+            usage.monthUsed = nil; usage.monthUsedFallback = 0.75
+            usage.monthReset = nil; usage.monthResetFallback = now.addingTimeInterval(1_944_000)
+            usage.monthError = "fixture monthly primary unavailable"
+            lastMonthSuccessAt = MonthFallbackPolicy.resolve(&usage, previousSuccessAt: lastMonthSuccessAt, at: now)
+        }
+        // 两个合法端点 + 原始 <1%：0% 参考来自极短正剩余时间的量化，不伪造 reset<=now。
+        if args.contains("--visual-preview-quota-pace-endpoints") {
+            usage.fiveHourUsed = 0; usage.fiveHourReset = now.addingTimeInterval(1)
+            usage.sevenDayUsed = 1; usage.sevenDayReset = now.addingTimeInterval(QuotaPace.sevenDayDuration)
+            usage.monthUsed = 0.997; usage.monthReset = now.addingTimeInterval(QuotaPace.monthDuration / 2)
+        }
+        // 缺 reset / 过期 / 错误分别落在三行，全部无线且隐藏图例，其余额度与错误文案照常展示。
+        if args.contains("--visual-preview-quota-pace-degraded") {
+            usage.fiveHourReset = nil
+            lastSevenDaySuccessAt = now.addingTimeInterval(-3_600)
+            usage.monthError = "fixture monthly offline"
+        }
+        if args.contains("--visual-preview-quota-gap") {
+            usage.fiveHourUsed = 0.21; usage.fiveHourReset = now.addingTimeInterval(0.94 * QuotaPace.fiveHourDuration)
+            usage.sevenDayUsed = 0.31; usage.sevenDayReset = now.addingTimeInterval(0.62 * QuotaPace.sevenDayDuration)
+        }
+        if args.contains("--visual-preview-quota-compact") {
+            usage.fiveHourUsed = 0.55
+            usage.fiveHourReset = now.addingTimeInterval(17_982)
+            usage.monthUsed = 0.533
+        }
+        if args.contains("--visual-preview-quota-elapsed") {
+            usage.fiveHourReset = now.addingTimeInterval(-1)
+            usage.sevenDayReset = now.addingTimeInterval(900)
+            usage.monthReset = now.addingTimeInterval(2_400)
+        }
         if args.contains("--visual-preview-empty") {
             lastFiveHourSuccessAt = nil; lastSevenDaySuccessAt = nil; lastMonthSuccessAt = nil
             workTokensLastSuccessAt = nil; cliTokensLastSuccessAt = nil
@@ -7524,7 +9438,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 TokenAggregator.ToolStats(id: .proma, modelDays: previewAPIDays(0.24), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .claude, modelDays: previewAPIDays(0.18), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .zcode, modelDays: previewAPIDays(0.1), installed: true, ok: true),
-                TokenAggregator.ToolStats(id: .hermes, modelDays: previewAPIDays(0.12), installed: true, ok: true)
+                TokenAggregator.ToolStats(id: .hermes, modelDays: previewAPIDays(0.08), installed: true, ok: true),
+                TokenAggregator.ToolStats(id: .godwit, modelDays: previewAPIDays(0.02), installed: true, ok: true),
+                TokenAggregator.ToolStats(id: .nowledge, modelDays: previewAPIDays(0.01), installed: true, ok: true),
+                TokenAggregator.ToolStats(id: .powerTools, modelDays: previewAPIDays(0.01), installed: true, ok: true)
             ]
             var allDays: TokenAggregator.ModelDays = [:]
             for tool in usage.tools {
@@ -7533,7 +9450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usage.daily = TokenAggregator.dailyTotals(allDays)
             usage.mergedDays = allDays
             // 缓存命中卡固定 fixture（模式对齐上方 preview*Days，不读真实库/会话）：
-            // v2 六源各自成对、整体数学与 v1 一致——k3.1-pro 恒 98% 命中（Kimi Work 40M/日 +
+            // v2 各源分别配对、整体数学与 v1 一致——k3.1-pro 恒 98% 命中（Kimi Work 40M/日 +
             // Kimi CLI 24M/日），kimi-for-coding 无缓存证据显示「—」（Hermes）；
             // Proma / Claude / ZCode 零用量不出行。样本日跨今日 / 近 7 天 / 近 30 天三窗口，
             // 默认「近 7 天」= day 0 与 day -3 两天：来源行 input 降序 Work(80M) > CLI(48M) > Hermes(1.4M)。
@@ -7577,6 +9494,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usage.fiveHourError = message; usage.sevenDayUsed = nil; usage.sevenDayError = "凭证已过期"; usage.monthError = "月度接口不可用"
             usage.workTokensError = message; usage.cliTokensError = "会话目录不可读"
         }
+        if args.contains("--visual-preview-login") || args.contains("--visual-preview-unavailable") {
+            usage.clearAccountData()
+            lastFiveHourSuccessAt = nil; lastSevenDaySuccessAt = nil; lastMonthSuccessAt = nil
+            historySnapshot = .previewEmptyFixture
+            let reason = args.contains("--visual-preview-login") ? "请登录 Kimi 桌面端" : "网络连接失败"
+            usage.fiveHourError = reason; usage.sevenDayError = reason; usage.monthError = reason
+        }
         tokenSnapshotVersion += 1
         rebuildMenu(); renderBar()
         if args.contains("--visual-preview-update-notes") || args.contains("--visual-preview-update-notes-long") {
@@ -7592,6 +9516,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.panelController.toggle(anchoredTo: button)
+            if args.contains("--visual-preview-moon-test") {
+                guard self.panelController.verifyMoonForPreview() else { exit(1) }
+                print("KimiUsage moon test: PASS")
+                exit(0)
+            }
             if args.contains("--visual-preview-hover-test") {
                 // 必须用 Timer 而非 dispatch 调度：本块处于 didFinishLaunching 的主队列 drain
                 // 链中，测试内的 RunLoop.run(until:) 嵌套运行不会服务被外层 dispatch 块占住
@@ -7607,6 +9536,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.runPreviewBackgroundMenuTest()
                 return
             }
+            if args.contains("--visual-preview-panel-test") {
+                guard self.panelController.verifyReadingForPreview() else { exit(1) }
+                print("KimiUsage panel test: PASS")
+                exit(0)
+            }
             if args.contains("--visual-preview-card-settings-test") {
                 guard self.panelController.runCardSettingsTestForPreview() else { exit(1) }
                 print("KimiUsage card settings test: PASS")
@@ -7618,26 +9552,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if args.contains("--visual-preview-models") { self.panelController.expandAllTokenBucketsForPreview() }
             if args.contains("--visual-preview-tools") { self.panelController.expandToolsForPreview() }
             if args.contains("--visual-preview-test") {
-                guard self.panelController.verifyPreviewInteractions(expectScroll: args.contains("--visual-preview-long")) else {
-                    fputs("KimiUsage visual interaction test: FAIL\n", stderr); exit(1)
-                }
-                if args.contains("--visual-preview-quota-history") {
-                    // 额度周期回顾交互：必须在通用交互（折叠/滚动/外点）之后、关开往返之前跑。
-                    guard self.panelController.verifyQuotaHistoryInteractionsForPreview() else {
-                        fputs("KimiUsage quota history interaction test: FAIL\n", stderr); exit(1)
+                // 周期跨重置回归会等待主队列的真实异步布局。和 hover 回归一样，脱离外层 dispatch。
+                let testTimer = Timer(timeInterval: 0.05, repeats: false) { _ in
+                    guard self.panelController.verifyPreviewInteractions(expectScroll: args.contains("--visual-preview-long")) else {
+                        fputs("KimiUsage visual interaction test: FAIL\n", stderr); exit(1)
                     }
-                    print("KimiUsage quota history interaction test: PASS")
+                    if args.contains("--visual-preview-quota-history") {
+                        // 额度周期回顾交互：必须在通用交互（折叠/滚动/外点）之后、关开往返之前跑。
+                        guard self.panelController.verifyQuotaHistoryInteractionsForPreview() else {
+                            fputs("KimiUsage quota history interaction test: FAIL\n", stderr); exit(1)
+                        }
+                        print("KimiUsage quota history interaction test: PASS")
+                    }
+                    button.performClick(nil)
+                    guard !self.panelController.isOpen else { fputs("toggle close failed\n", stderr); exit(1) }
+                    button.performClick(nil)
+                    guard self.panelController.isOpen else { fputs("toggle open failed\n", stderr); exit(1) }
+                    print("KimiUsage visual interaction test: PASS")
+                    exit(0)
                 }
-                button.performClick(nil)
-                guard !self.panelController.isOpen else { fputs("toggle close failed\n", stderr); exit(1) }
-                button.performClick(nil)
-                guard self.panelController.isOpen else { fputs("toggle open failed\n", stderr); exit(1) }
-                print("KimiUsage visual interaction test: PASS")
-                exit(0)
+                RunLoop.main.add(testTimer, forMode: .common)
+                return
             }
             if args.contains("--visual-preview-quota-geometry") {
                 guard self.panelController.verifyQuotaHistoryGeometryForPreview() else { exit(1) }
                 print("KimiUsage quota history geometry test: PASS")
+                exit(0)
+            }
+            if args.contains("--visual-preview-quota-pace-geometry") {
+                // 连续子进程回归时，transient Popover 偶发被真实桌面焦点变化提前收起；
+                // 仅在预览守门里经同一 toggle 路径补开一次，生产路径不受影响。
+                if !self.panelController.isOpen { self.panelController.toggle(anchoredTo: button) }
+                guard self.panelController.verifyQuotaPaceGeometryForPreview() else { exit(1) }
+                print("KimiUsage quota pace geometry test: PASS width=\(self.panelController.previewWindowInfoForTest?.frame.width ?? 0)")
                 exit(0)
             }
             if let arg = args.first(where: { $0.hasPrefix("--visual-preview-popover-test=") }) {
@@ -7661,8 +9608,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let prefix = "--visual-preview-output="
             if let arg = args.first(where: { $0.hasPrefix(prefix) }) {
                 let path = String(arg.dropFirst(prefix.count))
+                if args.contains("--visual-preview-quota-gap") {
+                    self.panelController.previewQuotaGap(index: args.contains("--visual-preview-quota-gap-surplus") ? 1 : 0)
+                }
+                // 先滚动再等窗口合成；同一轮滚动并截图会截到上一帧的顶部内容。
+                if args.contains("--visual-preview-scroll-end") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        _ = self.panelController.scrollToEndForPreview()
+                    }
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    if args.contains("--visual-preview-scroll-end") { _ = self.panelController.scrollToEndForPreview() }
                     if self.previewBackdropWindow == nil {
                         exit(self.panelController.savePreviewImage(to: path) ? 0 : 1)
                     }
@@ -7782,16 +9737,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fputs("KimiUsage background menu test: FAIL: \(message)\n", stderr)
             exit(1)
         }
-        guard panelController.keyWindowForPreview() != nil,
-              let headerButton = panelController.headerSettingsButtonForTest else {
+        guard panelController.keyWindowForPreview() != nil else {
             fail("header panel settings button not found")
         }
         let defaultsKey = PanelBackgroundStyle.defaultsKey
         let storedBefore = UserDefaults.standard.string(forKey: defaultsKey)
-        // 统一菜单（分组结构）：0=外观与布局（组头）1=卡片显示与排序… 2=背景样式（子菜单）
-        // 3=分隔线 4=通用设置（组头）5=悬停自动展开 6=开机自启 7=分隔线 8=退出 KimiUsage；
-        // 子菜单顺序固定 0=纯色 1=液态玻璃 2=经典毛玻璃
-        let plan: [(index: Int, style: PanelBackgroundStyle)] = [(1, .liquidGlass), (2, .classicMaterial)]
+        let originalDesign = UserDefaults.standard.string(forKey: KimiPanelDesign.key)
+        // 每次从当前页眉重新打开原生菜单，验证切换后新按钮仍接线、背景选择不丢。
+        let plan: [(design: KimiPanelDesign, style: PanelBackgroundStyle)] = [
+            (.classic, .liquidGlass), (.moon, .liquidGlass), (.moon, .classicMaterial), (.classic, .classicMaterial)
+        ]
         var step = 0
         func scheduleSelection() -> NSObjectProtocol {
             // 只在真实菜单开始跟踪时派发动作，避免合成点击比固定延迟更早结束。
@@ -7799,23 +9754,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                    object: nil, queue: nil) { [weak self] notification in
                 guard let self, let menu = self.panelController.activePanelMenu,
                       notification.object as? NSMenu === menu else { return }
-                guard menu.items.count == 9,
+                let current = self.panelController.design
+                guard menu.items.count == (current == .moon ? 12 : 11),
                       menu.items[0].title == "外观与布局", !menu.items[0].isEnabled,
-                      menu.items[1].title == "卡片显示与排序…",
-                      menu.items[2].title.hasPrefix("背景样式（"), let submenu = menu.items[2].submenu,
-                      menu.items[4].title == "通用设置", !menu.items[4].isEnabled,
-                      menu.items[5].title == "悬停自动展开", menu.items[6].title == "开机自启",
-                      menu.items[7].title.isEmpty, menu.items[8].title == "退出 KimiUsage" else {
-                    fputs("KimiUsage background menu test: FAIL: panel menu structure changed\n", stderr)
-                    exit(1)
+                      menu.items[1].title == "面板样式\t\(current.title)", let designs = menu.items[1].submenu,
+                      designs.items.filter({ $0.state == .on }).map(\.title) == [current.title],
+                      menu.items[2].title.hasPrefix("背景样式\t"), let submenu = menu.items[2].submenu,
+                      submenu.items.filter({ $0.state == .on }).count == 1,
+                      menu.items[3].title == "卡片显示与排序…",
+                      menu.items[5].title == "通用设置", !menu.items[5].isEnabled,
+                      menu.items[6].title == "悬停自动展开", menu.items[7].title == "悬停时隐藏账号信息",
+                      menu.items[8].title == "开机自启", menu.items.last?.title == "退出 KimiUsage" else {
+                    fail("panel menu structure changed")
                 }
-                submenu.performActionForItem(at: plan[step].index)
+                let goal = plan[step]
+                let choices = goal.design == current ? submenu : designs
+                let desired = goal.design == current ? goal.style.rawValue : goal.design.rawValue
+                guard let index = choices.items.firstIndex(where: { $0.representedObject as? String == desired }) else {
+                    fail("missing submenu item")
+                }
+                choices.performActionForItem(at: index)
                 let cancel = Timer(timeInterval: 0.05, repeats: false) { _ in menu.cancelTracking() }
                 RunLoop.main.add(cancel, forMode: .common)
             }
         }
         func verify(_ style: PanelBackgroundStyle) {
-            guard panelController.storedBackgroundStyle == style else {
+            guard panelController.storedBackgroundStyle == style, panelController.design == plan[step].design else {
                 fail("menu selection was not applied (\(style.rawValue))")
             }
             guard panelController.isOpen else {
@@ -7828,10 +9792,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func next() {
             guard step < plan.count else {
                 let storedAfter = UserDefaults.standard.string(forKey: defaultsKey)
-                guard storedAfter == storedBefore else { fail("preview wrote real UserDefaults") }
-                print("KimiUsage background menu test: PASS liquidGlass+classicMaterial selected, popover kept open, monitors restored, real defaults untouched")
+                guard storedAfter == storedBefore, UserDefaults.standard.string(forKey: KimiPanelDesign.key) == originalDesign
+                    else { fail("preview wrote real UserDefaults") }
+                print("KimiUsage background menu test: PASS classic → moon → classic, liquidGlass + classicMaterial, monitors restored, real defaults untouched")
                 exit(0)
             }
+            guard let headerButton = panelController.headerSettingsButtonForTest else { fail("settings button missing") }
             let observer = scheduleSelection()
             let watchdog = Timer(timeInterval: 10, repeats: false) { [weak self] _ in
                 self?.panelController.activePanelMenu?.cancelTracking()
@@ -7887,7 +9853,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !panelController.isOpen else { fail("dwell 0.1s must not open") }
         wait(0.5)
         expectShown(true, "dwell-opens")
-        guard panelPresentedByHover else { fail("hover-open must mark presentedByHover") }
+        guard panelPresentedByHover, panelController.displayedAccountLineForTest == "当前账号" else {
+            fail("hover-open must hide the account")
+        }
 
         // 2. 图标→面板跨桥区：先排 hide 后被面板 enter 取消，保持打开
         pointAt(panelRect.midX, panelRect.midY)
@@ -7926,6 +9894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hover.iconExited()
         wait(0.6)
         expectShown(true, "pinned-survives-icon-exit")
+        guard panelController.displayedAccountLineForTest == "示例用户（100****0000）" else { fail("pin did not restore account") }
 
         // 6. pin 后再点 → 关闭
         togglePanel()
@@ -7963,19 +9932,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         togglePanel()
         expectShown(false, "close-after-panel-pin")
 
-        // 8. ⚙ 设置菜单开关：运行时即时生效（preview 不落盘，断言只验证翻转本身）。
+        // 8. 经菜单真实动作切换悬停，检查隐私项跟随启用，且不丢失独立勾选值。
         //    第二次翻转 setEnabled(true) 会装回真实图标 tracking：步末必须再次断离，
         //    否则第 9 步的合成驻留会被真实光标划过菜单栏触发 iconExited 取消而假 FAIL。
-        let menu = panelController.makePanelSettingsMenu()
-        let hoverItem = menu.items.first { $0.title == "悬停自动展开" }
-        guard let hoverItem else { fail("settings menu missing hover item") }
-        let expectedState: NSControl.StateValue = PanelHoverPreference.load() ? .on : .off
-        guard hoverItem.state == expectedState else { fail("menu item state mismatch") }
-        let wasEnabled = panelHoverController?.isEnabled == true
-        toggleHoverPanel()
-        guard panelHoverController?.isEnabled == !wasEnabled else { fail("toggle must flip runtime state") }
-        toggleHoverPanel()
-        guard panelHoverController?.isEnabled == wasEnabled else { fail("second toggle must restore") }
+        func checkedMenu(_ enabled: Bool, privacy: NSControl.StateValue) -> NSMenu {
+            let menu = panelController.makePanelSettingsMenu()
+            guard hover.isEnabled == enabled,
+                  menu.items[6].state == (enabled ? .on : .off),
+                  menu.items[7].isEnabled == enabled, menu.items[7].state == privacy else {
+                fail("hover/privacy states inconsistent")
+            }
+            return menu
+        }
+        for state in [NSControl.StateValue.on, .off] {
+            checkedMenu(true, privacy: state).performActionForItem(at: 6)
+            checkedMenu(false, privacy: state).performActionForItem(at: 7)
+            checkedMenu(false, privacy: state).performActionForItem(at: 6)
+            checkedMenu(true, privacy: state).performActionForItem(at: 7)
+        }
+        _ = checkedMenu(true, privacy: .on)
         hover.detachTrackingForTesting()
         print("KIMI_HOVER_TEST settings-toggle: ok")
 
@@ -7999,7 +9974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var replies: [Reply] = []
         var completions = 0
         var requests: [URLRequest] = []
-        let checker = UpdateChecker { request, reply in requests.append(request); replies.append(reply) }
+        let checker = UpdateChecker(localVersion: "v1.0.0") { request, reply in requests.append(request); replies.append(reply) }
         func fail(_ message: String) { fputs("KimiUsage update test: FAIL: \(message)\n", stderr); exit(1) }
         func response(_ status: Int, etag: String? = nil) -> HTTPURLResponse {
             HTTPURLResponse(url: UpdateCheck.apiURL, statusCode: status, httpVersion: nil,
@@ -8070,7 +10045,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.performClick(nil)
         guard panelController.isOpen else { return fail("reopen after Escape") }
         send("r", 15)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+        send("r", 15)
+        guard previewRefreshCount == 1, manualRefreshInFlight, !manualRefreshBusyVisible else { return fail("immediate refresh lock") }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard self.manualRefreshBusyVisible else { return fail("delayed refresh label") }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let changed = CommandLine.arguments.contains("--visual-preview-refresh-change")
+            guard !self.manualRefreshInFlight, self.panelController.footerContainerForTest.subviews.contains(where: {
+                self.panelController.containsReceiptForPreview($0, changed ? "5h/7d 已变" : "额度无变化")
+            }) else { return fail("refresh receipt (open=\(self.panelController.isOpen), busy=\(self.manualRefreshInFlight))") }
+            if changed {
+                let cards = self.panelController.arrangedContentViewsForTest
+                let rows: [(title: String, value: NSTextField)]
+                if self.panelController.usesMoon {
+                    rows = cards.compactMap { $0 as? MoonQuotaSection }
+                        .flatMap { $0.readings.map { ($0.quota.title, $0.valueLabel) } }
+                } else {
+                    rows = cards.compactMap { $0 as? QuotaSectionView }
+                        .flatMap { $0.contentStack.arrangedSubviews.compactMap { $0 as? QuotaWindowView } }
+                        .map { ($0.title, $0.remainingLabel) }
+                }
+                let highlights = rows.filter { $0.value.layer?.animation(forKey: "panel.refresh") != nil }
+                let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    || CommandLine.arguments.contains("--visual-preview-reduce-motion")
+                guard rows.count == 3, highlights.map({ $0.title }) == (reduce ? [] : ["5 小时", "7 天"])
+                    else { return fail("changed quota highlights") }
+            }
             // 刷新不再收起面板（与点击「立即刷新」同路径），随后手动走关闭→重开→⌘Q
             guard self.previewRefreshCount == 1, self.panelController.isOpen else { return fail("Command-R") }
             button.performClick(nil)
@@ -8307,11 +10308,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onRefresh() {
+        guard !manualRefreshInFlight else { return }
         if visualPreview {
             previewRefreshCount += 1
             // 离线预览「刷新中…」按钮态：仅内存置位 0.3s（不触网、不写盘），自愈恢复
             setManualRefreshInFlight(true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                if CommandLine.arguments.contains("--visual-preview-refresh-change") {
+                    self?.usage.fiveHourUsed = 0.32
+                    self?.usage.sevenDayUsed = 0.68
+                }
                 self?.setManualRefreshInFlight(false)
             }
         } else { refresh(manual: true) }
@@ -8566,15 +10572,57 @@ enum KimiOfflineRegression {
         try expect(notices.count == 1 && notices[0].text.contains("API 客户端")
                    && notices[0].text.contains("已过期") && notices[0].text.contains("最后成功 --"),
                    "API-only failure showed a healthy Work timestamp")
-        for ratio in [0.0, 0.003, 0.007, 0.01, 1.0] {
+        let tight = StackImage.Line.quota(label: "7D", used: 0.802, stale: false, reset: nil, now: now)
+        try expect(tight.value == "<20%" && RemainingColorTier(remaining: tight.remaining) == .red
+                   && Fmt.quotaPct(1 - 0.8) == "20%" && Fmt.pct(0.198) == "20%", "20% quota boundary or tool share")
+        for ratio in [0.0, 0.003, 0.007, 0.01, 0.198, 1.0] {
             let view = QuotaWindowView(model: .init(title: "5 小时", resetText: "--", remainingRatio: ratio, notices: []))
             func texts(_ node: NSView) -> [String] {
                 if let label = node as? NSTextField { return [label.stringValue] }
                 return node.subviews.flatMap(texts)
             }
-            try expect(texts(view).contains(Fmt.pct(ratio)), "quota label and menu bar disagree")
+            try expect(texts(view).contains(Fmt.quotaPct(ratio)), "quota label and menu bar disagree")
         }
         try expect(Fmt.pct(0.003) == "<1%" && Fmt.pct(0) == "0%", "low and exhausted quotas indistinguishable")
+
+        // 匀速参考：三窗口固定周期、0.001 量化、异常无线与原始 <1% 差值。
+        let paceNow = Date(timeIntervalSince1970: 1_800_000_000)
+        try expect(QuotaPace.make(remainingRatio: 0.75, reset: paceNow.addingTimeInterval(4_500),
+                                  now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 0.25,
+                   "5h pace must use the fixed five-hour duration")
+        try expect(QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(302_400),
+                                  now: paceNow, duration: QuotaPace.sevenDayDuration)?.referenceRatio == 0.5,
+                   "7d pace must use the fixed seven-day duration")
+        try expect(QuotaPace.make(remainingRatio: 0.25, reset: paceNow.addingTimeInterval(1_944_000),
+                                  now: paceNow, duration: QuotaPace.monthDuration)?.referenceRatio == 0.75,
+                   "month pace must use fixed 30 days")
+        try expect(QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(0.1),
+                                  now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 0
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(18_000),
+                                     now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 1,
+                   "legal pace endpoints were lost")
+        for invalid in [Double.nan, .infinity, -0.1, 1.1] {
+            try expect(QuotaPace.make(remainingRatio: invalid, reset: paceNow.addingTimeInterval(100),
+                                      now: paceNow, duration: 1_000) == nil,
+                       "invalid remaining ratio must not be clamped into a pace")
+        }
+        try expect(QuotaPace.make(remainingRatio: nil, reset: paceNow.addingTimeInterval(100),
+                                  now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: nil,
+                                     now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow,
+                                     now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(1_001),
+                                     now: paceNow, duration: 1_000) == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(100),
+                                     now: paceNow, duration: 1_000, error: "offline") == nil
+                   && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(100),
+                                     now: paceNow, duration: 1_000, stale: true) == nil,
+                   "missing/expired/error/stale pace inputs must degrade to no marker")
+        let lowPaceDetail = QuotaPace(referenceRatio: 0).detail(
+            remainingRatio: 0.003, remainingText: Fmt.pct(0.003), referenceText: Fmt.pct(0))
+        try expect(lowPaceDetail == "剩余 <1%，匀速参考 0%，比参考多 0.3 个百分点",
+                   "<1% display must not turn the raw remaining ratio into zero")
 
         let day = TokenAggregator.dayString(from: now)
         let inconsistent = TokenAggregator.CacheSnapshot.SourcePair(id: .cli,
@@ -8598,7 +10646,8 @@ enum KimiOfflineRegression {
                    && recovered.zcodeModelDays == nil && recovered.zcodeDays?["day"] == [2,3],
                    "incomplete scan pairs not isolated")
         let code = Fetcher.parseCodeUsagePayload(["usages": ["limit_5h": ["used_ratio": 0.5],
-                                                            "limit_month_total": ["used_ratio": 0.4]]])
+                                                            "limit_month_total": ["used_ratio": 0.4,
+                                "reset_time": Fmt.iso8601.string(from: now.addingTimeInterval(1_944_000))]]])
         for codeFirst in [true, false] {
             for success in [true, false] {
                 var merged = UsageData()
@@ -8610,10 +10659,335 @@ enum KimiOfflineRegression {
                            && merged.monthUsed == (success ? 0.6 : 0.4) && merged.monthError == nil
                            && (merged.monthUsedFallback == nil) == success, "quota merge depends on response order")
                 try expect(!merged.hasCompleteQuota, "missing 7-day quota was reported as CLI success")
+                let monthlyPace = QuotaPace.make(remainingRatio: UsageNumber.remaining(merged.monthUsed),
+                    reset: merged.monthReset, now: now, duration: QuotaPace.monthDuration,
+                    error: merged.monthError, stale: false)
+                try expect(monthlyPace?.referenceRatio == (success ? nil : 0.75),
+                           "valid monthly fallback reset did not feed the pace marker")
                 merged.sevenDayError = nil; merged.sevenDayUsed = 0.2
                 try expect(merged.hasCompleteQuota, "valid monthly fallback was reported as CLI failure")
             }
         }
+    }
+
+    /// Codex 第一阶段 parity：结构圆点、Double allowance/差值、原位交互、reset 与菜单栏失效。
+    /// 全部使用显式假数据和离屏 AppKit 视图，不读取真实时钟、凭据、网络或扫描缓存。
+    private static func verifyCodexParity() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func model(_ title: String = "5 小时", remaining: Double,
+                   duration: TimeInterval = QuotaPace.fiveHourDuration,
+                   reference: Double? = nil, reset: Date? = nil,
+                   muted: Bool = false) -> UsagePanelModel.Quota {
+            UsagePanelModel.Quota(title: title,
+                resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
+                remainingRatio: remaining,
+                pace: reference.map { QuotaPace(referenceRatio: $0) },
+                windowDuration: duration,
+                resetPresentation: QuotaOverview.resetPresentation(reset, now: now),
+                notices: muted ? [.init(text: "数据已过期", level: .warning)] : [])
+        }
+
+        func hasContrast(_ color: CGColor?, white: Bool) -> Bool {
+            guard let color, let rgb = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return false }
+            return rgb.alphaComponent > 0 && rgb.alphaComponent < 1
+                && (rgb.redComponent > 0.5) == white
+        }
+
+        func checkDots(duration: TimeInterval, count: Int, remaining: Double = 0.4,
+                       pace: Double? = nil, width: CGFloat = 300,
+                       collision: Int? = nil, muted: Bool = false) throws {
+            let quota = model(remaining: remaining, duration: duration, reference: pace, muted: muted)
+            let bar = QuotaProgressView(remainingRatio: quota.remainingRatio, pace: quota.pace,
+                divisions: quota.divisions, muted: muted, comparison: quota.comparison)
+            bar.frame = NSRect(x: 0, y: 0, width: width, height: QuotaProgressView.canvasHeight)
+            bar.layout()
+            try expect(bar.gapFrameForTest == nil, "idle comparison line must be hidden")
+            bar.setRowHovered(true)
+            if let marker = bar.markerFrameForTest, let diff = quota.comparison?.difference, diff != 0, !muted {
+                guard let line = bar.gapFrameForTest else { throw Failure(description: "missing comparison line") }
+                let end = bar.fillFrameForTest.maxX
+                try expect(abs(line.minX - min(end, marker.midX)) < 0.001
+                           && abs(line.maxX - max(end, marker.midX)) < 0.001
+                           && line.height == 2 && bar.trackFrameForTest.minY - line.maxY == 3
+                           && bar.bounds.contains(line), "comparison line must span fill edge to marker center below the track")
+            } else {
+                try expect(bar.gapFrameForTest == nil, "equal or degraded row drew a comparison line")
+            }
+            bar.setRowHovered(false)
+            try expect(bar.gapFrameForTest == nil, "comparison line remained after exit")
+            let dots = bar.dotLayersForTest
+            try expect(dots.count == count && (bar.markerFrameForTest != nil) == (pace != nil),
+                       "structural dots wrongly depend on pace or have wrong count")
+            try expect(abs(bar.fillFrameForTest.width - width * CGFloat(remaining)) < 0.001,
+                       "dot fixture lost the raw Double fill")
+            for (index, dot) in dots.enumerated() {
+                let expectedX = width * CGFloat(index + 1) / CGFloat(count + 1)
+                let expectedOverlay = max(0, min(QuotaProgressView.dotDiameter,
+                                                 bar.fillFrameForTest.maxX - dot.base.frame.minX))
+                try expect(abs(dot.base.frame.midX - expectedX) < 0.001
+                           && abs(dot.base.frame.width - QuotaProgressView.dotDiameter) < 0.001
+                           && abs(dot.base.frame.midY - QuotaProgressView.trackHeight / 2) < 0.001
+                           && abs(dot.overlay.frame.width - expectedOverlay) < 0.001
+                           && dot.base.isHidden == (collision == index),
+                           "dot position/fill overlay/marker collision wrong at index \(index)")
+            }
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                bar.appearance = NSAppearance(named: name)
+                bar.updateLayer()
+                guard let first = dots.first else { continue }
+                let dark = name == .darkAqua
+                try expect(hasContrast(first.base.backgroundColor, white: dark)
+                           && hasContrast(first.overlay.backgroundColor, white: !dark),
+                           "dot contrast failed for \(name.rawValue), muted=\(muted)")
+                if muted {
+                    guard let fillCG = bar.fillColorForTest,
+                          let fill = NSColor(cgColor: fillCG)?.usingColorSpace(.sRGB) else {
+                        throw Failure(description: "muted fill did not resolve")
+                    }
+                    try expect(abs(fill.redComponent - fill.greenComponent) < 0.02
+                               && abs(fill.greenComponent - fill.blueComponent) < 0.02,
+                               "stale/error fill is not gray")
+                }
+            }
+        }
+
+        // 5h/7d/30d 为 5/7/4 等分；无 pace 时结构刻度仍在，碰撞时参考线优先。
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0.2)
+        try checkDots(duration: QuotaPace.sevenDayDuration, count: 6)
+        try checkDots(duration: QuotaPace.monthDuration, count: 3, remaining: 0.25)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, pace: 0.2, collision: 0)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, pace: 0.25)
+        try checkDots(duration: QuotaPace.monthDuration, count: 3, remaining: 0.25,
+                      pace: 0.25, collision: 0)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 1)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0.79, pace: 0.94, width: 248)
+        try checkDots(duration: QuotaPace.sevenDayDuration, count: 6, remaining: 1, pace: 0)
+        try checkDots(duration: QuotaPace.monthDuration, count: 3, remaining: 0, pace: 1)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0.003, pace: 0.5)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0.79, pace: 0.94, muted: true)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0.003)
+        try checkDots(duration: QuotaPace.fiveHourDuration, count: 4, remaining: 0.2, muted: true)
+        try expect(Fmt.pct(0.003) == "<1%", "raw <1% quota display regressed")
+
+        let invalidBar = QuotaProgressView(remainingRatio: .nan, pace: nil,
+                                           divisions: 5, muted: true, comparison: nil)
+        invalidBar.frame = NSRect(x: 0, y: 0, width: 300, height: QuotaProgressView.canvasHeight)
+        invalidBar.layout()
+        try expect(invalidBar.fillFrameForTest.width == 0 && invalidBar.dotLayersForTest.count == 4
+                   && !invalidBar.acceptsFirstResponder,
+                   "abnormal quota did not keep structural dots while degrading fill/interaction")
+
+        // 三窗口 allowance 与原始 Double 差值，包括 <1% 和微小非零方向。
+        let five = model(remaining: 0.94, reference: 0.55,
+                         reset: now.addingTimeInterval(9_900))
+        let seven = model("7 天", remaining: 0.96,
+                          duration: QuotaPace.sevenDayDuration, reference: 0.96)
+        let month = model("月度", remaining: 0.5,
+                          duration: QuotaPace.monthDuration, reference: 0.65)
+        try expect(five.comparison?.detail == "匀速折合 4 小时 42 分 · 比参考多 39 个百分点"
+                   && seven.comparison?.detail == "匀速折合 6 天 17 小时 · 与参考持平"
+                   && month.comparison?.detail == "匀速折合 15 天 · 比参考少 15 个百分点",
+                   "three-window allowance or comparison used the wrong duration")
+        let low = model(remaining: 0.003, reference: 0)
+        let tiny = model(remaining: 0.0001, reference: 0)
+        try expect(low.comparison?.detail == "匀速折合 不足 1 分钟 · 比参考多 0.3 个百分点"
+                   && tiny.comparison?.detail == "匀速折合 不足 1 分钟 · 比参考多 <0.1 个百分点"
+                   && low.comparison.map({ abs($0.difference - 0.3) < 0.000_001 }) == true,
+                   "comparison degraded the original Double/<1% semantics")
+
+        // 默认 reset 与原位 hover/Tab 说明；hover+focus 叠加时只有两者都退出才恢复。
+        let row = QuotaWindowView(model: five)
+        let reset = row.resetLabelForTest
+        try expect(reset.stringValue == five.resetDisplayText
+                   && reset.toolTip == five.allowanceHelp
+                   && reset.accessibilityLabel() == five.resetOriginalText
+                   && reset.toolTip?.contains(five.resetOriginalText) == true
+                   && row.progress.acceptsFirstResponder,
+                   "default reset/tooltip/VoiceOver or focus eligibility missing")
+        row.progress.setRowHovered(true)
+        try expect(row.progress.showsComparison && reset.stringValue == five.comparison?.detail
+                   && reset.accessibilityLabel() == five.allowanceHelp,
+                   "hover did not replace reset in place")
+        row.progress.setRowHovered(false)
+        try expect(!row.progress.showsComparison && row.progress.gapFrameForTest == nil && reset.stringValue == five.resetDisplayText,
+                   "mouse exit did not restore reset")
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 44),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 44))
+        window.contentView = container
+        container.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            row.topAnchor.constraint(equalTo: container.topAnchor),
+            row.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        container.layoutSubtreeIfNeeded()
+        try expect(window.makeFirstResponder(row.progress)
+                   && row.progress.gapFrameForTest != nil && row.progress.showsComparison
+                   && [five.comparison?.detail, five.comparison?.compactDetail].contains(reset.stringValue),
+                   "Tab focus did not expose the comparison")
+        row.progress.setRowHovered(true)
+        _ = window.makeFirstResponder(nil)
+        try expect(row.progress.showsComparison,
+                   "losing focus must not clear the still-hovered comparison")
+        row.progress.setRowHovered(false)
+        try expect(!row.progress.showsComparison && row.progress.gapFrameForTest == nil && reset.stringValue == five.resetDisplayText,
+                   "hover/focus exit did not restore reset")
+        row.progress.setRowHovered(true)
+        container.layoutSubtreeIfNeeded()
+        try expect(reset.frame.width + 0.5 >= reset.intrinsicContentSize.width,
+                   "300pt in-place comparison is truncated: \(reset.stringValue)")
+        row.progress.setRowHovered(false)
+        _ = window.makeFirstResponder(nil)
+        window.close()
+
+        var degraded = five
+        degraded.notices = [.init(text: "数据已过期", level: .warning)]
+        let degradedRow = QuotaWindowView(model: degraded)
+        degradedRow.progress.setRowHovered(true)
+        try expect(degraded.comparison == nil && !degradedRow.progress.acceptsFirstResponder
+                   && !degradedRow.progress.showsComparison
+                   && degradedRow.resetLabelForTest.stringValue == degraded.resetDisplayText
+                   && degradedRow.progress.dotLayersForTest.count == 4,
+                   "degraded row fabricated comparison or lost structural dots")
+
+        let tight = model("7 天", remaining: 0.10, duration: QuotaPace.sevenDayDuration,
+                          reference: 0.38, reset: now.addingTimeInterval(229_824))
+        let tightRow = QuotaWindowView(model: tight)
+        tightRow.progress.setRowHovered(true)
+        try expect(tightRow.warningLabel?.stringValue == tight.comparison?.detail
+                   && tightRow.warningLabel?.stringValue.contains("少 28 个百分点") == true
+                   && tightRow.resetLabelForTest.stringValue == tight.resetDisplayText
+                   && tightRow.progress.showsComparison,
+                   "tight quota must show a warning without replacing the reset time")
+
+        var elapsed = five
+        elapsed.pace = nil
+        elapsed.resetPresentation = QuotaOverview.resetPresentation(now, now: now)
+        let elapsedRow = QuotaWindowView(model: elapsed)
+        try expect(elapsed.comparison == nil && elapsedRow.resetLabelForTest.stringValue == "等待重置确认"
+                   && elapsedRow.resetLabelForTest.accessibilityLabel() == "等待重置确认，原定 \(elapsed.resetOriginalText)"
+                   && elapsedRow.resetLabelForTest.toolTip == elapsed.resetOriginalText,
+                   "elapsed reset lost its explicit state or original time")
+
+        // 菜单栏：到期使旧百分比失效，文本警告不带 emoji variation selector，宽度仍随实际内容计算。
+        let normal = StackImage.Line.quota(label: "5H", used: 0.25, stale: false,
+                                           reset: now.addingTimeInterval(1), now: now)
+        let lowLine = StackImage.Line.quota(label: "5H", used: 0.997, stale: false,
+                                            reset: now.addingTimeInterval(1), now: now)
+        let expired5 = StackImage.Line.quota(label: "5H", used: 0.25, stale: false,
+                                             reset: now, now: now)
+        let expired7 = StackImage.Line.quota(label: "7D", used: 0.5, stale: true,
+                                             reset: now.addingTimeInterval(-1), now: now)
+        try expect(normal == StackImage.Line(label: "5H", value: "75%", remaining: 75)
+                   && lowLine.value == "<1%"
+                   && expired5 == StackImage.Line(label: "⚠ 5H", value: "--", remaining: nil)
+                   && expired7 == StackImage.Line(label: "⚠ 7D", value: "--", remaining: nil)
+                   && !expired5.label.contains("⚠️"),
+                   "menu bar elapsed/stale/<1% presentation mismatch")
+
+        func inkProfile(_ image: NSImage) -> (count: Int, top: Int, bottom: Int)? {
+            guard let data = image.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: data) else { return nil }
+            var count = 0, top = 0, bottom = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          color.alphaComponent > 0.8 else { continue }
+                    count += 1
+                    if y <= 2 { top += 1 }
+                    if y >= bitmap.pixelsHigh - 6 { bottom += 1 }
+                }
+            }
+            return (count, top, bottom)
+        }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let image = StackImage.make(line1: expired5, line2: expired7,
+                                        appearance: NSAppearance(named: name))
+            guard let profile = inkProfile(image) else {
+                throw Failure(description: "expired menu bar image missing")
+            }
+            try expect(abs(image.size.height - 21) < 0.01 && image.size.width > 0
+                       && profile.count > 50 && profile.top > 0 && profile.bottom > 0,
+                       "expired two-line menu bar pixels regressed for \(name.rawValue)")
+        }
+    }
+
+    private static func testClientUsage(root: URL, path: String, now: Date,
+                                        exec: (String) throws -> Void) throws {
+        typealias A = TokenAggregator
+        let today = A.dayString(from: now)
+        let cutoff = now.addingTimeInterval(-31 * 86400)
+        let seconds = Int64(now.timeIntervalSince1970)
+        try exec("CREATE TABLE runs (model TEXT, created_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)")
+        try exec("""
+            INSERT INTO runs VALUES
+            ('kimi/kimi-for-coding', \(seconds), 100, 5, 80),
+            ('kimi/k3.1-pro', \(seconds), 20, 2, 9),
+            ('kimi/gpt-5', \(seconds), 500, 1, 0),
+            (NULL, \(seconds), 1000, 1, 0),
+            ('kimi/k3', \(seconds - 40 * 86400), 1000, 1, 0),
+            ('kimi/k3', \(seconds + 86400), 1000, 1, 0)
+            """)
+        var state = A.ScanState()
+        func mail() -> A.ClientRead? {
+            A.clientRead(id: .godwit, installed: true, cutoffKey: A.dayString(from: cutoff),
+                         saved: &state.godwitModelDays) {
+                A.scanGodwit(path: path, cutoff: cutoff, now: now)
+            }
+        }
+        let first = mail()
+        try expect(first?.tool.modelDays[today]?["kimi-for-coding"] == [100, 5]
+            && first?.cache?[today]?["kimi-for-coding"] == [80, 0]
+            && first?.tool.windows(now: now).today.total == 127
+            && first?.tool.modelDays.count == 1, "Godwit filtering, normalization or cache double count")
+        try exec("UPDATE runs SET input_tokens = 110 WHERE model = 'kimi/kimi-for-coding'")
+        try expect(mail()?.tool.windows(now: now).today.total == 137
+            && mail()?.tool.windows(now: now).today.total == 137, "Godwit snapshots must replace, not append")
+        try exec("ALTER TABLE runs RENAME TO unavailable_runs")
+        let stale = mail()
+        try expect(stale?.tool.ok == false && stale?.cache == nil && stale?.tool.modelDays == state.godwitModelDays
+            && stale?.tool.windows(now: now).today.total == 137, "Godwit read failure lost snapshot or reused cache")
+
+        let power = root.appendingPathComponent(".gemini/antigravity/plugin_data/agy-powertools")
+        try FileManager.default.createDirectory(at: power, withIntermediateDirectories: true)
+        func plugin() -> A.ClientRead? {
+            A.readClients(home: root.path, state: &state, cutoff: cutoff, now: now).first { $0.tool.id == .powerTools }
+        }
+        let empty = plugin()
+        try expect(empty?.tool.ok == true && empty?.tool.modelDays.isEmpty == true,
+                   "Power Tools without workers must not cause scan failure")
+        let sessions = power.appendingPathComponent("external-workers/sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let turn = """
+            {"id":"turn_1","startedAt":\(seconds * 1000),"usage":{"inputTokens":100,"cachedInputTokens":75,"outputTokens":5},
+             "compactionUsage":{"inputTokens":8,"cachedInputTokens":3,"outputTokens":2}}
+            """
+        let worker = """
+            {"backend":"api","sessionId":"ext_1","model":"k3.1-pro","usage":{"inputTokens":100,"outputTokens":5},
+             "turns":[\(turn),\(turn)],"prompt":"not-for-scan-state"}
+            """
+        let file = sessions.appendingPathComponent("ext_1.json")
+        try Data(worker.utf8).write(to: file)
+        try Data(worker.utf8).write(to: sessions.appendingPathComponent("copy.json"))
+        let mirror = worker.replacingOccurrences(of: "ext_1", with: "ext_2").replacingOccurrences(of: "api", with: "claude")
+        try Data(mirror.utf8).write(to: sessions.appendingPathComponent("ext_2.json"))
+        let current = plugin()
+        try expect(current?.tool.modelDays[today]?["k3.1-pro"] == [108, 7]
+            && current?.cache?[today]?["k3.1-pro"] == [78, 0]
+            && plugin()?.tool.windows(now: now).today.total == 115, "Power Tools session/turn dedup or cache error")
+        let encoded = try ScanStateFile.encoded(state)
+        let decoded = try A.decodedState(encoded)
+        try expect(!String(decoding: encoded, as: UTF8.self).contains("not-for-scan-state")
+            && decoded.powerToolsModelDays == state.powerToolsModelDays
+            && decoded.godwitModelDays == state.godwitModelDays, "client snapshot round trip or privacy failure")
+        try Data("{".utf8).write(to: file)
+        let failed = plugin()
+        try expect(failed?.tool.ok == false && failed?.cache == nil && failed?.tool.windows(now: now).today.total == 115,
+                   "Power Tools bad snapshot must preserve prior usage")
     }
 
     static func run() -> Int32 {
@@ -8626,9 +11000,11 @@ enum KimiOfflineRegression {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = .current
             let resetDate = calendar.date(from: DateComponents(year: 2026, month: 11, day: 10, hour: 6, minute: 15))!
+            try testNowledgeUsage(root: root)
             try verifyQuotaAndScanBoundaries()
             try verifyJSONLLineEndings(in: root)
             try verifyJSONLTimeZones(in: root)
+            try verifyCodexParity()
             try expect(Fmt.resetDateTime(resetDate) == "11-10 周二 06:15", "reset weekday formatting changed")
             try expect(Fmt.dayTime(resetDate) == "11-10 06:15", "existing date formatting changed")
             try expect(Fmt.resetDateTime(nil).isEmpty, "missing reset date formatting changed")
@@ -8686,7 +11062,7 @@ enum KimiOfflineRegression {
             try expect(neutralInkCount(darkImage, white: true) > 0,
                        "dark appearance override did not draw light menu bar text")
 
-            // 10pt semibold 两行渲染：⚠️ 5H + 100% 等宽内容在浅色/深色都能渲染、宽度合理、无裁切
+            // 10pt semibold 两行渲染：⚠ 5H + 100% 等宽内容在浅色/深色都能渲染、宽度合理、无裁切
             func inkProfile(_ image: NSImage) -> (count: Int, top: Int, bottom: Int,
                                                    dark: Int, light: Int, labelDark: Int, labelLight: Int)? {
                 guard let data = image.tiffRepresentation,
@@ -8711,7 +11087,7 @@ enum KimiOfflineRegression {
                 }
                 return (count, top, bottom, dark, light, labelDark, labelLight)
             }
-            let warnLine = StackImage.Line(label: "⚠️ 5H", value: "100%", remaining: 100)
+            let warnLine = StackImage.Line(label: "⚠ 5H", value: "100%", remaining: 100)
             let plainLine = StackImage.Line(label: "7D", value: "100%", remaining: 100)
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
@@ -8719,8 +11095,8 @@ enum KimiOfflineRegression {
                 let narrowImage = StackImage.make(line1: plainLine, line2: plainLine, appearance: appearance)
                 try expect(abs(warnImage.size.height - 21) < 0.01,
                            "menu bar canvas height changed from 21pt for \(name.rawValue)")
-                try expect(warnImage.size.width >= 60 && warnImage.size.width <= 120,
-                           "⚠️ 5H + 100% menu bar width unreasonable: \(warnImage.size.width)")
+                try expect(warnImage.size.width >= 48 && warnImage.size.width <= 120,
+                           "⚠ 5H + 100% menu bar width unreasonable: \(warnImage.size.width)")
                 try expect(narrowImage.size.width < warnImage.size.width,
                            "⚠️ prefix did not widen the menu bar image for \(name.rawValue)")
                 guard let profile = inkProfile(warnImage) else {
@@ -8759,6 +11135,10 @@ enum KimiOfflineRegression {
             }
             // MARK: 面板背景样式（解析/持久化/菜单结构/旧系统降级/reduce 强制/切换不重建）
             // 内存 backend：绝不读写真实用户偏好；结束恢复生产存取与系统判定。
+            let endPrivacy = PanelHoverPrivacyPreference.beginMemoryOverride()
+            defer { endPrivacy() }
+            let endHoverBackend = PanelHoverPreference.beginMemoryOverride()
+            defer { endHoverBackend() }
             let endMemoryBackend = PanelBackgroundStyleStore.beginMemoryOverride()
             // 卡片布局同款内存 backend：self-test 从干净默认布局开始，
             // 不读真实用户已保存的 panelCardLayout（否则后续卡片顺序/几何断言会变成机器相关）。
@@ -8768,7 +11148,7 @@ enum KimiOfflineRegression {
             // 注入最小模型并补一次内容重建：让「切换不重建」断言有真实内容可对照（面板保持关闭）。
             styleController.update(model: UsagePanelModel(
                 updateItem: nil, title: "Kimi 用量", planName: nil, accountLine: nil, quotas: [],
-                usage: UsagePanelModel.TokenSection(title: "用量情况", accent: .codex, buckets: [], notices: []),
+                usage: UsagePanelModel.TokenSection(title: "本机用量", accent: .codex, buckets: [], notices: []),
                 brief: UsagePanelModel.BriefSection(days: [],
                     day: UsagePanelModel.BriefComparison(label: "较昨日", text: "数据不足",
                         direction: .flat, detail: ""),
@@ -8811,8 +11191,27 @@ enum KimiOfflineRegression {
                     try expect(item.action != nil && item.target != nil, "background menu item missing target/action")
                 }
             }
-            // solid 档（缺省）：纯色层可见且全不透明（取消 0.9 混合），effect 隐藏
-            try expect(!styleController.solid.isHidden && styleController.solid.opacity == 1 && styleController.effect.isHidden,
+            // 纯色卡片和底板都不透色，且明暗下都保持层次。玻璃在增强对比度时改回实色卡片。
+            func usesOpaqueCanvas() -> Bool {
+                styleController.solid.updateLayer()
+                return !styleController.solid.isHidden && styleController.solid.layer?.backgroundColor?.alpha == 1
+                    && styleController.effect.isHidden
+            }
+            for dark in [false, true] {
+                let colors = KimiPanelMaterial.solid.cardColors(dark: dark)
+                let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+                var canvas: CGColor?
+                appearance.performAsCurrentDrawingAppearance { canvas = KimiPanelMaterial.canvas.cgColor }
+                try expect(colors.count == 2 && colors.allSatisfy { $0.alpha == 1 && $0 != canvas }
+                           && colors.first == colors.last, "solid cards require a distinct opaque fill")
+                for style in [PanelBackgroundStyle.classicMaterial, .liquidGlass] {
+                    let glass = KimiPanelMaterial(style: style, increasedContrast: false).cardColors(dark: dark)
+                    let contrast = KimiPanelMaterial(style: style, increasedContrast: true).cardColors(dark: dark)
+                    try expect(glass.first != glass.last && glass.allSatisfy { $0.alpha > 0 && $0.alpha < 1 }
+                               && contrast.allSatisfy { $0.alpha == 1 }, "glass or high-contrast fill changed")
+                }
+            }
+            try expect(usesOpaqueCanvas(),
                        "solid style did not show opaque solid layer and hide effect")
 
             // 头部几何：面板设置按钮贴 header trailing（外层 row 弹性间隔撑开），
@@ -8822,7 +11221,7 @@ enum KimiOfflineRegression {
             func makeHeader(plan: String?, account: String? = nil) -> PanelHeaderView {
                 PanelHeaderView(model: UsagePanelModel(
                     updateItem: nil, title: "Kimi 用量", planName: plan, accountLine: account, quotas: [],
-                    usage: UsagePanelModel.TokenSection(title: "用量情况", accent: .codex, buckets: [], notices: []),
+                    usage: UsagePanelModel.TokenSection(title: "本机用量", accent: .codex, buckets: [], notices: []),
                     brief: UsagePanelModel.BriefSection(days: [],
                         day: UsagePanelModel.BriefComparison(label: "较昨日", text: "数据不足",
                             direction: .flat, detail: ""),
@@ -8888,7 +11287,9 @@ enum KimiOfflineRegression {
             try expect(legacyLiquidController.solid.isHidden && !legacyLiquidController.effect.isHidden,
                        "legacy system did not degrade stored liquid style to classic material")
             try expect(PanelBackgroundStyleStore.load() == .liquidGlass, "legacy degradation rewrote stored preference")
-            let legacyLiquidMenu = legacyLiquidController.makeBackgroundStyleMenu()
+            let legacyBackground = legacyLiquidController.makePanelSettingsMenu().items[2]
+            try expect(legacyBackground.title == "背景样式\t经典毛玻璃", "legacy background label did not match rendering")
+            guard let legacyLiquidMenu = legacyBackground.submenu else { throw Failure(description: "missing background submenu") }
             try expect(legacyLiquidMenu.items[1].state == .on && !legacyLiquidMenu.items[1].isEnabled,
                        "legacy menu did not reflect stored liquid style as checked but disabled")
 
@@ -8911,12 +11312,22 @@ enum KimiOfflineRegression {
                        && footerPills.contains { $0.identifier?.rawValue == "PanelRole.footer.refresh" }
                        && footerPills.allSatisfy { $0.alignment == .center },
                        "footer pills missing or title not centered inside hover background")
+            let faces = styleController.arrangedContentViewsForTest.compactMap { ($0 as? PanelCardView)?.surface }
+            try expect(faces.count == 6 && faces.allSatisfy { $0.material.style == .liquidGlass }, "material missed a card")
+            if #available(macOS 26.0, *) {
+                try expect(faces.allSatisfy { $0.subviews.contains { $0 is NSGlassEffectView } }, "native glass missing")
+            }
+            styleController.previewIncreaseContrastOverride = true
+            styleController.applyBackgroundStyle()
+            try expect(faces.allSatisfy { $0.material.increasedContrast }, "card contrast not updated")
+            styleController.previewIncreaseContrastOverride = false
             let contentBefore = styleController.arrangedContentViewsForTest.map(ObjectIdentifier.init)
             select(styleController, .classicMaterial)
             select(styleController, .solid)
+            try expect(faces.allSatisfy { $0.material == .solid && $0.subviews.isEmpty }, "solid fallback retained glass")
             let contentAfter = styleController.arrangedContentViewsForTest.map(ObjectIdentifier.init)
             try expect(contentBefore == contentAfter, "background style switch rebuilt panel content")
-            try expect(!styleController.solid.isHidden && styleController.solid.opacity == 1 && styleController.effect.isHidden,
+            try expect(usesOpaqueCanvas(),
                        "solid style re-apply did not restore opaque layer")
             let modernMenu = styleController.makeBackgroundStyleMenu()
             try menuProfile(modernMenu, stored: .solid, liquidTitle: "液态玻璃")
@@ -8930,7 +11341,7 @@ enum KimiOfflineRegression {
             try expect(!styleController.effect.isHidden, "classic style did not show effect layer")
             styleController.previewReduceTransparencyOverride = true
             styleController.applyBackgroundStyle()
-            try expect(!styleController.solid.isHidden && styleController.solid.opacity == 1 && styleController.effect.isHidden,
+            try expect(usesOpaqueCanvas(),
                        "reduce transparency did not force solid rendering")
             try expect(styleController.storedBackgroundStyle == .classicMaterial
                        && PanelBackgroundStyleStore.load() == .classicMaterial,
@@ -8966,7 +11377,7 @@ enum KimiOfflineRegression {
             func skipFixtureModel(total: String) -> UsagePanelModel {
                 UsagePanelModel(
                     updateItem: nil, title: "Kimi 用量", planName: nil, accountLine: nil, quotas: [],
-                    usage: UsagePanelModel.TokenSection(title: "用量情况", accent: .codex,
+                    usage: UsagePanelModel.TokenSection(title: "本机用量", accent: .codex,
                         buckets: [UsagePanelModel.TokenBucket(summaryLabel: "今日", detailLabel: "今日",
                             total: total, input: total, output: "0", models: [])],
                         notices: []),
@@ -9035,6 +11446,12 @@ enum KimiOfflineRegression {
                        "footer quit button must be removed (quit lives in ⚙ menu only)")
             skipController.update(model: inFlightVariant, panelIsOpen: false)
             _ = skipController.rebuildContentForTest(width: 330)
+            try expect(footerButtons(skipController).contains {
+                !$0.isEnabled && $0.attributedTitle.string.hasSuffix("刷新")
+            }, "refresh must lock before showing busy")
+            inFlightVariant.refreshBusyVisible = true
+            skipController.update(model: inFlightVariant, panelIsOpen: false)
+            _ = skipController.rebuildContentForTest(width: 330)
             let inFlightFooter = footerButtons(skipController)
             guard let inFlightRefresh = inFlightFooter.first(where: { $0.identifier?.rawValue == "PanelRole.footer.refresh" }) else {
                 throw Failure(description: "footer refresh pill missing in in-flight rebuild")
@@ -9072,6 +11489,14 @@ enum KimiOfflineRegression {
             try expect(currentItem.detailTitle.contains("当前轮次")
                        && currentItem.detailValue.contains("当前剩余 64%"),
                        "current status and remaining must remain in hover details")
+            let expired = QuotaCyclePresentation.items(from: .previewFixture, resetElapsed: true).last
+            try expect(currentItem.currentSummary == "本轮已用 36%" && currentItem.isCurrent
+                       && expired?.id == currentItem.id && expired?.isCurrent == false
+                       && expired?.currentSummary == "等待重置确认"
+                       && expired?.detailTitle.contains("等待重置确认") == true
+                       && expired?.detailValue.contains("当时剩余 64%") == true
+                       && expired?.accessibilityText.contains("当前剩余") == false,
+                       "elapsed cycles must keep the last observation without claiming current balance")
             try expect(QuotaCycleVisualMetrics.canvasHeight == 96
                        && QuotaCycleVisualMetrics.barAreaHeight == 66
                        && KimiPanelVisuals.slotWidth == 12
@@ -9094,10 +11519,11 @@ enum KimiOfflineRegression {
             let gapItem = previewItems.first { $0.detailTitle.contains("观测缺口") }
             try expect(gapItem?.detailValue.contains("剩余无法判定") == true,
                        "gap must not present a determinate remaining percentage")
-            func makeHistoryPanelModel(history: QuotaCycleSnapshot) -> UsagePanelModel {
+            func makeHistoryPanelModel(history: QuotaCycleSnapshot,
+                                       quotas: [UsagePanelModel.Quota] = []) -> UsagePanelModel {
                 UsagePanelModel(
-                    updateItem: nil, title: "Kimi 用量", planName: nil, accountLine: nil, quotas: [],
-                    usage: UsagePanelModel.TokenSection(title: "用量情况", accent: .codex, buckets: [], notices: []),
+                    updateItem: nil, title: "Kimi 用量", planName: nil, accountLine: nil, quotas: quotas,
+                    usage: UsagePanelModel.TokenSection(title: "本机用量", accent: .codex, buckets: [], notices: []),
                     brief: UsagePanelModel.BriefSection(days: [],
                         day: UsagePanelModel.BriefComparison(label: "较昨日", text: "数据不足",
                             direction: .flat, detail: ""),
@@ -9110,13 +11536,163 @@ enum KimiOfflineRegression {
                     notices: [], version: "版本 --",
                     refreshItem: NSMenuItem(title: "刷新", action: nil, keyEquivalent: ""))
             }
+
+            // MARK: 三窗口匀速参考（真实 AppKit 几何 / tooltip / VoiceOver / 330/300 / 深浅外观）
+            let paceGeometryNow = Date(timeIntervalSince1970: 1_800_000_000)
+            func paceQuota(_ title: String, remaining: Double, reset: Date?, duration: TimeInterval,
+                           error: String? = nil, stale: Bool = false) -> UsagePanelModel.Quota {
+                let pace = QuotaPace.make(remainingRatio: remaining, reset: reset, now: paceGeometryNow,
+                                          duration: duration, error: error, stale: stale)
+                return UsagePanelModel.Quota(title: title,
+                    resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
+                    remainingRatio: remaining, pace: pace, windowDuration: duration,
+                    resetPresentation: QuotaOverview.resetPresentation(reset, now: paceGeometryNow,
+                                                                       fresh: !stale && error == nil),
+                    notices: error.map { [UsagePanelModel.Notice(text: $0, level: .error)] } ?? [])
+            }
+            let paceRelations = [
+                paceQuota("5 小时", remaining: 0.75, reset: paceGeometryNow.addingTimeInterval(4_500),
+                          duration: QuotaPace.fiveHourDuration),
+                paceQuota("7 天", remaining: 0.5, reset: paceGeometryNow.addingTimeInterval(302_400),
+                          duration: QuotaPace.sevenDayDuration),
+                paceQuota("月度", remaining: 0.25, reset: paceGeometryNow.addingTimeInterval(1_944_000),
+                          duration: QuotaPace.monthDuration)
+            ]
+            let paceDegraded = [
+                paceQuota("5 小时", remaining: 0.75, reset: nil, duration: QuotaPace.fiveHourDuration),
+                paceQuota("7 天", remaining: 0.5, reset: paceGeometryNow.addingTimeInterval(302_400),
+                          duration: QuotaPace.sevenDayDuration, stale: true),
+                paceQuota("月度", remaining: 0.25, reset: paceGeometryNow.addingTimeInterval(1_944_000),
+                          duration: QuotaPace.monthDuration, error: "offline")
+            ]
+            let paceEndpoints = [
+                paceQuota("5 小时", remaining: 1, reset: paceGeometryNow.addingTimeInterval(0.1),
+                          duration: QuotaPace.fiveHourDuration),
+                paceQuota("7 天", remaining: 0, reset: paceGeometryNow.addingTimeInterval(604_800),
+                          duration: QuotaPace.sevenDayDuration),
+                paceQuota("月度", remaining: 0.003, reset: paceGeometryNow.addingTimeInterval(1_296_000),
+                          duration: QuotaPace.monthDuration)
+            ]
+            try expect(paceRelations[0].paceDetail?.contains("比参考多 50.0 个百分点") == true
+                       && paceRelations[1].paceDetail?.hasSuffix("持平") == true
+                       && paceRelations[2].paceDetail?.contains("比参考少 50.0 个百分点") == true,
+                       "three-window above/equal/below fixture details changed")
+            try expect(paceDegraded.allSatisfy { $0.pace == nil }, "degraded fixture unexpectedly drew a marker")
+            try expect(paceEndpoints[0].pace?.referenceRatio == 0
+                       && paceEndpoints[1].pace?.referenceRatio == 1
+                       && paceEndpoints[2].paceDetail?.contains("剩余 <1%") == true,
+                       "endpoint/<1% fixture did not preserve its intended values")
+
+            let paceController = UsagePanelController()
+            paceController.previewReduceTransparencyOverride = false
+            for (fixtureName, quotas) in [("relations", paceRelations), ("degraded", paceDegraded),
+                                           ("endpoints", paceEndpoints)] {
+                for width in [CGFloat(330), CGFloat(300)] {
+                    paceController.update(model: makeHistoryPanelModel(history: .inactive, quotas: quotas))
+                    let rows = paceController.rebuildContentForTest(width: width)
+                    guard let card = rows.compactMap({ $0 as? QuotaSectionView }).first else {
+                        throw Failure(description: "quota pace card missing at \(width)pt")
+                    }
+                    let fields = descendants(card).compactMap { $0 as? NSTextField }
+                    let legend = fields.first { $0.identifier?.rawValue == "QuotaHeader.paceLegend" }
+                    let hasLegend = legend != nil
+                    try expect(hasLegend == quotas.contains(where: { $0.pace != nil }),
+                               "pace legend visibility wrong for \(fixtureName) at \(width)pt")
+                    try expect(!fields.contains(where: { $0.stringValue == "重置时间" })
+                               && (legend == nil || legend?.toolTip == "参考线表示按剩余时间匀速使用时的剩余额度"),
+                               "obsolete reset column header or missing pace legend tooltip")
+                    let protectedTexts = Set(quotas.flatMap {
+                        [$0.title.replacingOccurrences(of: "窗口", with: ""), Fmt.quotaPct($0.remainingRatio), $0.resetDisplayText]
+                    })
+                    for field in fields where field.identifier?.rawValue == "QuotaHeader.paceLegend"
+                        || protectedTexts.contains(field.stringValue) {
+                        try expect(field.frame.width + 0.5 >= field.intrinsicContentSize.width,
+                                   "quota text truncated for \(fixtureName) at \(width)pt: \(field.stringValue)")
+                        if let quota = quotas.first(where: { $0.resetDisplayText == field.stringValue }) {
+                            let expected = quota.comparison == nil ? quota.resetOriginalText : quota.allowanceHelp
+                            try expect(field.toolTip == expected, "reset original-time/help tooltip missing")
+                        }
+                    }
+                    let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
+                    try expect(progressViews.count == 3,
+                               "quota pace must keep three two-line rows at \(width)pt")
+                    card.layoutSubtreeIfNeeded()
+                    for (index, progress) in progressViews.enumerated() {
+                        let quota = quotas[index]
+                        progress.layoutSubtreeIfNeeded()
+                        let frame = progress.convert(progress.bounds, to: card)
+                        try expect(abs(frame.minX - PanelCardView.contentInset) < 0.5
+                                   && abs(frame.width - (card.bounds.width - 2 * PanelCardView.contentInset)) < 0.5
+                                   && abs(progress.bounds.height - QuotaProgressView.canvasHeight) < 0.01
+                                   && abs(progress.trackFrameForTest.height - QuotaProgressView.trackHeight) < 0.01
+                                   && abs(progress.trackFrameForTest.midY - progress.bounds.midY) < 0.01,
+                                   "progress must be full-width with an 8pt track centered in 18pt: \(frame)")
+                        let expectedFill = progress.trackFrameForTest.width * CGFloat(quota.remainingRatio ?? 0)
+                        try expect(abs(progress.fillFrameForTest.width - expectedFill) < 0.01,
+                                   "fill must use the raw remaining ratio for \(fixtureName)")
+                        try expect(progress.hitTest(NSPoint(x: progress.bounds.midX,
+                                                            y: progress.bounds.midY)) == nil,
+                                   "decorative progress view intercepted mouse hit testing")
+                        if let pace = quota.pace {
+                            guard let marker = progress.markerFrameForTest else {
+                                throw Failure(description: "pace marker missing for \(fixtureName) row \(index)")
+                            }
+                            try expect(abs(marker.width - QuotaProgressView.markerWidth) < 0.01
+                                       && abs(marker.height - QuotaProgressView.markerHeight) < 0.01
+                                       && marker.minX >= -0.01 && marker.maxX <= progress.bounds.width + 0.01,
+                                       "marker clipped at \(fixtureName) row \(index), \(width)pt: \(marker)")
+                            let expectedX = (progress.bounds.width - marker.width) * CGFloat(pace.referenceRatio)
+                            try expect(abs(marker.minX - expectedX) < 0.01,
+                                       "marker position mismatch at \(fixtureName) row \(index)")
+                            let expectedHelp = quota.comparison == nil ? quota.paceDetail : quota.allowanceHelp
+                            let spoken = progress.accessibilityValue() as? String
+                            try expect(abs(progress.markerBorderWidthForTest - 1) < 0.01
+                                       && progress.toolTip == expectedHelp
+                                       && spoken?.contains(quota.paceDetail ?? "") == true
+                                       && (quota.comparison == nil
+                                           || (spoken?.contains(quota.comparison?.detail ?? "") == true
+                                               && spoken?.contains("匀速估算") == true)),
+                                       "marker border, tooltip or VoiceOver missing")
+                        } else {
+                            try expect(progress.markerFrameForTest == nil,
+                                       "invalid/degraded row must not draw a marker")
+                        }
+                    }
+                    // 强制两种外观解析动态色，验证 label 实芯与 windowBackground 1pt 边框的对比。
+                    for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+                        guard let appearance = NSAppearance(named: appearanceName),
+                              let progress = progressViews.first(where: { $0.markerFrameForTest != nil }) else { continue }
+                        progress.appearance = appearance
+                        progress.updateLayer()
+                        let colors = progress.markerColorsForTest
+                        guard let borderCG = colors.border, let backgroundCG = colors.background,
+                              let border = NSColor(cgColor: borderCG)?.usingColorSpace(.sRGB),
+                              let background = NSColor(cgColor: backgroundCG)?.usingColorSpace(.sRGB) else {
+                            throw Failure(description: "pace marker colors did not resolve")
+                        }
+                        func brightness(_ color: NSColor) -> CGFloat {
+                            (color.redComponent + color.greenComponent + color.blueComponent) / 3
+                        }
+                        try expect(abs(brightness(border) - brightness(background)) > 0.5,
+                                   "pace marker lacks contrast for \(appearanceName.rawValue)")
+                        if appearanceName == .aqua {
+                            try expect(brightness(background) < 0.5 && brightness(border) > 0.5,
+                                       "light appearance marker core/border colors are reversed")
+                        } else {
+                            try expect(brightness(background) > 0.5 && brightness(border) < 0.5,
+                                       "dark appearance marker core/border colors are reversed")
+                        }
+                    }
+                }
+            }
+
             let historyController = UsagePanelController()
             historyController.previewReduceTransparencyOverride = false
-            /// 各行 → 卡片标题（剩余额度 / 用量情况 / 用量简析 / 额度周期回顾 / 工具明细 / 缓存命中）
+            /// 各行 → 卡片标题（剩余额度 / 本机用量 / 每日趋势 · 本机 / 额度周期回顾 / 工具明细 / 缓存命中）
             func cardTitles(_ rows: [NSView]) -> [String] {
                 rows.map { row in
                     descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
-                        .first { ["剩余额度", "用量情况", "用量简析", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
+                        .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
                 }.compactMap { $0 }
             }
             func historyCard(in rows: [NSView]) throws -> NSView {
@@ -9131,7 +11707,7 @@ enum KimiOfflineRegression {
             for width in [CGFloat(330), CGFloat(300)] {
                 let rows = historyController.rebuildContentForTest(width: width)
                 let order = cardTitles(rows)
-                try expect(order == ["剩余额度", "用量情况", "用量简析", "额度周期回顾", "工具明细", "缓存命中"],
+                try expect(order == ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"],
                            "card order wrong at \(width)pt: \(order)")
                 let card = try historyCard(in: rows)
                 try expect(abs(card.frame.width - (width - 32)) < 0.5,
@@ -9274,6 +11850,23 @@ enum KimiOfflineRegression {
             try expect(KimiPanelLayout.default.order == KimiPanelCardID.allCases
                        && KimiPanelLayout.default.hidden.isEmpty,
                        "panel layout default order changed")
+            var seaLayout = KimiPanelLayout.default
+            seaLayout.setVisible(false, for: .tools)
+            seaLayout.setExpanded(false, for: .usage)
+            let savedSea = try seaLayout.encoded()
+            seaLayout = .decode(savedSea)
+            try expect(seaLayout.visibleOrder(moon: true) == [.quota, .brief, .usage, .history, .cache]
+                && seaLayout.visibleOrder == [.quota, .usage, .brief, .history, .cache],
+                "hide or fold should not change either design's initial order")
+            seaLayout.move(.usage, direction: .up, moon: true)
+            let manualOrder = try seaLayout.encoded()
+            seaLayout = .decode(manualOrder)
+            try expect(seaLayout.order(moon: true) == KimiPanelCardID.allCases && !seaLayout.isExpanded(.usage),
+                "manual order matching classic should survive reload in moon")
+            seaLayout.restoreDefaultArrangement()
+            try expect(seaLayout.visibleOrder(moon: true) == KimiPanelLayout.moonOrder
+                && seaLayout.order == KimiPanelCardID.allCases && !seaLayout.isExpanded(.usage),
+                "reset should recover both defaults without clearing disclosure states")
             var customLayout = KimiPanelLayout.default
             customLayout.setVisible(false, for: .tools)
             customLayout.move(.brief, direction: .up)
@@ -9284,11 +11877,21 @@ enum KimiOfflineRegression {
             let customLayoutJSON = try customLayout.encoded()
             try expect(KimiPanelLayout.decode(customLayoutJSON) == customLayout,
                        "panel layout JSON round trip changed")
+            var firstMoonLayout = KimiPanelLayout.decode(customLayoutJSON)
+            firstMoonLayout.setExpanded(true, for: .tools)
+            let afterTools = try firstMoonLayout.encoded()
+            try expect(KimiPanelLayout.decode(afterTools).useMoonHistoryDefault && firstMoonLayout.isExpanded(.history),
+                       "sorting and other disclosures must keep both designs' initial history state")
+            firstMoonLayout.setExpanded(true, for: .history)
+            let explicitlyOpened = try firstMoonLayout.encoded()
+            try expect(!KimiPanelLayout.decode(explicitlyOpened).useMoonHistoryDefault,
+                       "explicit history expansion should survive restart")
             try expect(KimiPanelLayout.decode(Data("bad".utf8)) == .default,
                        "invalid layout JSON did not fall back to default")
             let legacyLayoutJSON = #"{"order":["usage","quota","brief","usage","futureCard"],"hidden":["tools","futureCard"]}"#
                 .data(using: .utf8)!
             let migratedLayout = KimiPanelLayout.decode(legacyLayoutJSON)
+            try expect(!migratedLayout.useMoonHistoryDefault, "legacy history visibility must be preserved")
             // GLM 同款：缺失卡插在默认序中「紧随其后的第一张已知卡」之前；无后继则追加末尾
             try expect(migratedLayout.order == [.usage, .quota, .brief, .history, .tools, .cache],
                        "legacy layout migration must insert new cards by default-relative position: \(migratedLayout.order)")
@@ -9304,39 +11907,76 @@ enum KimiOfflineRegression {
                        "panel layout store round trip failed")
             try expect(KimiPanelLayoutStore.hasValueForTest, "panel layout store did not persist value")
 
-            // 统一 ⚙ 菜单结构（分组）：外观与布局（组头）+ 卡片设置 + 背景样式子菜单（父标题带
-            // 当前生效样式）+ 通用设置（组头）+ 悬停自动展开 + 开机自启 + 退出 KimiUsage（⌘Q）
-            // 悬停偏好启用内存 backend：菜单勾选态断言不读写真实偏好，缺省态（无存储值）确定为开
-            let endHoverBackend = PanelHoverPreference.beginMemoryOverride()
-            defer { endHoverBackend() }
+            // 统一 ⚙ 菜单：两个样式子菜单先于卡片设置，悬停隐私是自动展开的子项。
             _ = KimiPanelLayoutStore.beginMemoryOverride()   // 重置 backend：设置页会话从干净状态开始
             let settingsController = UsagePanelController()
+            try expect(KimiPanelDesign.parse(nil) == .moon && KimiPanelDesign.parse("future") == .classic &&
+                       KimiPanelDesign.parse("moon") == .moon && KimiPanelDesign.parse("classic") == .classic,
+                       "面板选择的缺省值或存储值有误")
+            // 旧版隐藏额度、折叠用量简析。概览始终显示日图，缺失日不能伪装成 0。
+            let legacyMoon = KimiPanelLayout.decode(Data(#"{"order":["usage","quota","brief"],"hidden":["quota"],"collapsed":["brief"]}"#.utf8))
+            let moonController = UsagePanelController()
+            moonController.previewSuppressesPersistence = true
+            moonController.previewOverridePanelLayout(legacyMoon)
+            moonController.loadDesign(.parse(nil))
+            var pending = makeHistoryPanelModel(history: .inactive)
+            pending.brief.days = (1...30).map { day in
+                UsagePanelModel.BriefDay(label: String(day), total: 0, input: 0, output: 0,
+                                         covered: false, isToday: day == 30, scanComplete: false)
+            }
+            for scanning in [true, false] {
+                pending.scanningLocalUsage = scanning
+                moonController.update(model: pending)
+                let summary = moonController.rebuildContentForTest(width: 300)
+                let fields = summary.flatMap(descendants).compactMap { $0 as? NSTextField }
+                let chart = summary.flatMap(descendants).compactMap { $0 as? DailyBarChartCanvas }.first
+                try expect(summary.count == 2 && chart?.compact == true && chart?.dayList.count == 30
+                           && fields.contains { $0.identifier?.rawValue == "kimi-brief-value" && $0.stringValue == "—" }
+                           && fields.contains { $0.stringValue == (scanning ? "正在统计本机用量…" : "暂无可用的每日记录") }
+                           && moonController.panelLayout == legacyMoon, "月相缺少趋势图、错误补零或覆盖旧布局")
+            }
             settingsController.previewReduceTransparencyOverride = false
             settingsController.previewSuppressesPersistence = true
             let panelMenu = settingsController.makePanelSettingsMenu()
-            try expect(panelMenu.items.map(\.title) == ["外观与布局", "卡片显示与排序…", "背景样式（纯色）", "",
-                                                        "通用设置", "悬停自动展开", "开机自启", "", "退出 KimiUsage"],
+            try expect(panelMenu.items.first(where: { $0.title.hasPrefix("面板样式") })?.submenu?.items.map(\.title)
+                       == ["经典", "月相 · 探索版"], "面板样式菜单缺少可选样式")
+            try expect(panelMenu.items.map(\.title) == ["外观与布局", "面板样式\t经典", "背景样式\t纯色", "卡片显示与排序…", "",
+                                                        "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 KimiUsage"],
                        "panel settings menu structure changed: \(panelMenu.items.map(\.title))")
             try expect(!panelMenu.items[0].isEnabled && panelMenu.items[0].action == nil
-                       && !panelMenu.items[4].isEnabled && panelMenu.items[4].action == nil,
+                       && !panelMenu.items[5].isEnabled && panelMenu.items[5].action == nil,
                        "group headers must be disabled with no action")
-            try expect(panelMenu.items[1].target != nil && panelMenu.items[1].action != nil
-                       && panelMenu.items[1].isEnabled,
+            try expect(panelMenu.items[3].target != nil && panelMenu.items[3].action != nil
+                       && panelMenu.items[3].isEnabled,
                        "card settings entry missing target/action or wrongly disabled")
             try expect(panelMenu.items[2].submenu?.items.count == PanelBackgroundStyle.allCases.count,
                        "background submenu lost styles")
-            try expect(panelMenu.items[5].target != nil && panelMenu.items[5].action != nil,
-                       "hover toggle missing target/action")
-            try expect(panelMenu.items[5].state == .on,
-                       "hover toggle must default to on (no stored value)")
+            let columns = panelMenu.items[1...2].compactMap { item -> NSTextTab? in
+                guard let text = item.attributedTitle, item.view == nil,
+                      let style = text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
+                      let tab = style.tabStops.first, tab.alignment == .right else { return nil }
+                return tab
+            }
+            try expect(columns.count == 2 && columns[0].location == columns[1].location,
+                       "style menu values are not right-aligned")
             try expect(panelMenu.items[6].target != nil && panelMenu.items[6].action != nil,
+                       "hover toggle missing target/action")
+            try expect(panelMenu.items[6].state == .on,
+                       "hover toggle must default to on (no stored value)")
+            try expect(panelMenu.items[7].indentationLevel == 1 && panelMenu.items[7].isEnabled
+                       && panelMenu.items[7].state == .on && !PanelHoverPrivacyPreference.hasValueForTest,
+                       "hover privacy must default to on")
+            panelMenu.performActionForItem(at: 7)
+            try expect(settingsController.makePanelSettingsMenu().items[7].state == .off && !PanelHoverPrivacyPreference.hasValueForTest,
+                       "preview privacy toggle must not persist")
+            try expect(panelMenu.items[8].target != nil && panelMenu.items[8].action != nil,
                        "login toggle missing target/action")
-            try expect(panelMenu.items[6].state == .off,
+            try expect(panelMenu.items[8].state == .off,
                        "login toggle must default to off (no provider on isolated controller)")
-            try expect(panelMenu.items[8].target === settingsController
-                       && panelMenu.items[8].action == #selector(UsagePanelController.quitFromMenu)
-                       && panelMenu.items[8].keyEquivalent == "q"
-                       && panelMenu.items[8].keyEquivalentModifierMask == .command,
+            try expect(panelMenu.items[10].target === settingsController
+                       && panelMenu.items[10].action == #selector(UsagePanelController.quitFromMenu)
+                       && panelMenu.items[10].keyEquivalent == "q"
+                       && panelMenu.items[10].keyEquivalentModifierMask == .command,
                        "menu quit item wiring/keyEquivalent changed")
 
             // 原位设置页（离线可断言部分）：编辑器结构、排序按钮、进出与布局应用。
@@ -9351,6 +11991,15 @@ enum KimiOfflineRegression {
             try expect(editor.layout.order == KimiPanelCardID.allCases, "editor rows must cover every card")
             func editorButton(in view: NSView, _ identifier: String) -> NSButton? {
                 descendants(view).first { $0.identifier?.rawValue == identifier } as? NSButton
+            }
+            let editorButtons = descendants(editor).compactMap { $0 as? NSButton }
+            try expect(!editorButtons.contains { $0.title == "返回" }
+                       && editorButtons.filter { $0.title == "完成" }.count == 1,
+                       "settings should have just one finish action")
+            for id in KimiPanelCardID.allCases {
+                let toggle = editorButton(in: editor, "CardToggle.\(id.rawValue)")
+                try expect(toggle?.title.isEmpty == true && toggle?.accessibilityLabel() == "显示\(id.title)",
+                           "visibility toggle must omit duplicate text but retain its spoken label")
             }
             // 首行上移、末行下移必须禁用
             guard let quotaUp = editorButton(in: editor, "CardMoveUp.quota") else {
@@ -9376,7 +12025,7 @@ enum KimiOfflineRegression {
             settingsController.finishCardSettings()
             try expect(!settingsController.showingCardSettings, "card settings did not close")
             let appliedOrder = cardTitles(settingsController.rebuildContentForTest(width: 330))
-            try expect(appliedOrder == ["剩余额度", "用量情况", "额度周期回顾", "用量简析", "工具明细", "缓存命中"],
+            try expect(appliedOrder == ["剩余额度", "本机用量", "额度周期回顾", "每日趋势 · 本机", "工具明细", "缓存命中"],
                        "finished layout must apply to content cards: \(appliedOrder)")
             settingsController.showCardSettings()
             guard let reopenedEditor = settingsController.cardSettingsEditorForTest else {
@@ -9402,7 +12051,7 @@ enum KimiOfflineRegression {
             settingsController.restoreDefaultCardLayout()
             try expect(settingsController.panelLayout == .default, "restore default changed other prefs")
             let restoredOrder = cardTitles(settingsController.rebuildContentForTest(width: 330))
-            try expect(restoredOrder == ["剩余额度", "用量情况", "用量简析", "额度周期回顾", "工具明细", "缓存命中"],
+            try expect(restoredOrder == ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"],
                        "restore default must reinstall every card in default order: \(restoredOrder)")
             settingsController.finishCardSettings()
 
@@ -10819,6 +13468,7 @@ enum KimiOfflineRegression {
             }
             try exec("CREATE TABLE model_usage (model_id TEXT, input_tokens INTEGER, output_tokens INTEGER, started_at INTEGER)")
             let usageNow = Date()
+            try testClientUsage(root: root, path: sqlitePath, now: usageNow, exec: exec)
             let nowSeconds = usageNow.timeIntervalSince1970
             let nowMS = Int64(nowSeconds * 1000)
             let oldMS = nowMS - Int64(40 * 86400 * 1000)
@@ -11464,7 +14114,7 @@ enum KimiOfflineRegression {
                        && (decodedPlist?["ProgramArguments"] as? [String]) == ["/tmp/fake-kimi-usage"],
                        "LaunchAgentFiles.writePlist output must decode as a valid property list")
 
-            print("KimiUsage --self-test: PASS (strict quota parsing, per-window partial success, Kimi Work/Kimi Code/Proma dedup, ZCode/Hermes sqlite accounting with uninstall cache retention, parallel cache-days aggregation for the cache hit card across Work/CLI/Proma/Claude/Hermes/ZCode with failure fallback, refresh gate/schedule, account scope switching/logout/read failure/own rotation/in-flight isolation, credential merge/permissions/failure, kimi account line parsing, cache no-op, update check release version compare/assets, status write dedup/heartbeat, first-scan daily coverage, menu bar 10pt pixel render, fetcher transport single-flight/401-retry-once, panel background style parse/persist/menu/degradation/reduce-force/no-rebuild, six-card layout registration/legacy migration/cache row building, quota history sample gate/coordinator scope/generation isolation/preview fixture, panel hover geometry/intent/click-outcome/preference/wiring, login item default-on decision/wiring, thread-safe dayString/ISO.parse, month fallback freshness, unchanged-file stale-day pruning, single-pass file partitioning, LaunchAgent parent-dir creation)")
+            print("KimiUsage --self-test: PASS (strict quota parsing, per-window partial success, Kimi Work/Kimi Code/Proma dedup, Godwit/Power Tools/Nowledge Mem snapshot accounting, ZCode/Hermes sqlite accounting with uninstall cache retention, parallel cache-days aggregation for the cache hit card across Work/CLI/Proma/Claude/Hermes/ZCode with failure fallback, refresh gate/schedule, account scope switching/logout/read failure/own rotation/in-flight isolation, credential merge/permissions/failure, kimi account line parsing, cache no-op, update check release version compare/assets, status write dedup/heartbeat, first-scan daily coverage, menu bar 10pt pixel render/reset-elapsed invalidation, quota structural dots/allowance/hover-focus/reset presentation, fetcher transport single-flight/401-retry-once, panel background style parse/persist/menu/degradation/reduce-force/no-rebuild, six-card layout registration/legacy migration/cache row building, quota history sample gate/coordinator scope/generation isolation/preview fixture, panel hover geometry/intent/click-outcome/preference/wiring, login item default-on decision/wiring, thread-safe dayString/ISO.parse, month fallback freshness, unchanged-file stale-day pruning, single-pass file partitioning, LaunchAgent parent-dir creation)")
             return 0
         } catch {
             fputs("KimiUsage --self-test: FAIL: \(error)\n", stderr)

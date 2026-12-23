@@ -127,6 +127,32 @@ enum PanelHoverPreference {
     }
 }
 
+/// 悬停预览账号脱敏偏好，默认开启。与悬停开关一样，自检可整体替换为内存后端；
+/// 所有预览进程由控制器禁止写盘，绝不把演示选择写进真实偏好。
+enum PanelHoverPrivacyPreference {
+    static let defaultsKey = "panel.hoverOpen.hideAccount"
+    private static var memoryBackend: [String: Bool]?
+
+    @discardableResult
+    static func beginMemoryOverride() -> () -> Void {
+        memoryBackend = [:]
+        return { memoryBackend = nil }
+    }
+
+    static var hasValueForTest: Bool { memoryBackend?[defaultsKey] != nil }
+
+    static func load() -> Bool {
+        if let backend = memoryBackend { return backend[defaultsKey] ?? true }
+        guard UserDefaults.standard.object(forKey: defaultsKey) != nil else { return true }
+        return UserDefaults.standard.bool(forKey: defaultsKey)
+    }
+
+    static func save(_ enabled: Bool) {
+        if memoryBackend != nil { memoryBackend?[defaultsKey] = enabled }
+        else { UserDefaults.standard.set(enabled, forKey: defaultsKey) }
+    }
+}
+
 // MARK: - 控制器
 
 /// NSTrackingArea 事件的 NSResponder 转发包装，图标与面板共用一份实现。

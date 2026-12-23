@@ -39,8 +39,21 @@ swiftc -O -target arm64-apple-macos13.0 -o "$DIR/KimiUsage-bin" \
   "$DIR/Sources/QuotaCycleCoordinator.swift" \
   "$DIR/Sources/QuotaCycleHistoryView.swift" \
   "$DIR/Sources/PanelCustomization.swift" \
+  "$DIR/Sources/PanelMaterial.swift" \
+  "$DIR/Sources/PanelPresentation.swift" \
+  "$DIR/Sources/PanelHeading.swift" \
+  "$DIR/Sources/MoonPhaseView.swift" \
+  "$DIR/Sources/MoonQuotaMeter.swift" \
+  "$DIR/Sources/MoonPanel.swift" \
+  "$DIR/Sources/MoonDetailSection.swift" \
+  "$DIR/Sources/MoonPanelPreview.swift" \
   "$DIR/Sources/KimiPanelVisuals.swift" \
+  "$DIR/Sources/ClientUsage.swift" \
+  "$DIR/Sources/NowledgeUsage.swift" \
+  "$DIR/Sources/QuotaOverview.swift" \
+  "$DIR/Sources/QuotaPace.swift" \
   "$DIR/Sources/PanelHover.swift" \
+  "$DIR/Sources/AnonymousStats.swift" \
   "$DIR/KimiUsage.swift" \
   "$DIR/main.swift"
 

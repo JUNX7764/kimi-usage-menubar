@@ -2016,8 +2016,8 @@ enum Fetcher {
         }
 
         var sawFiveHour = false
-        if let limits = obj["limits"] as? [[String: Any]] {
-            for entry in limits {
+        if let limits = obj["limits"] as? [Any] {
+            for case let entry as [String: Any] in limits {
                 guard let window = entry["window"] as? [String: Any],
                       let detail = entry["detail"] as? [String: Any] else { continue }
                 let dur = window["duration"] as? Int ?? 0
@@ -2084,8 +2084,8 @@ enum Fetcher {
     /// 本月总额度：Kimi 订阅接口（OMNI 余额）+ 套餐名（与 GLM/Codex 面板标题同款逻辑）
     static func parseMonthUsagePayload(_ obj: [String: Any]) -> UsageData {
         var result = UsageData()
-        if let balances = obj["balances"] as? [[String: Any]],
-           let balance = balances.first(where: { ($0["feature"] as? String) == "FEATURE_OMNI" }) {
+        if let balances = obj["balances"] as? [Any],
+           let balance = balances.lazy.compactMap({ $0 as? [String: Any] }).first(where: { ($0["feature"] as? String) == "FEATURE_OMNI" }) {
             result.monthUsed = UsageNumber.unitRatio(balance["amountUsedRatio"])
             result.monthReset = ISO.parse(balance["expireTime"] as? String)
             if result.monthUsed == nil { result.monthError = "invalid amountUsedRatio" }
@@ -12255,6 +12255,22 @@ enum KimiOfflineRegression {
                 HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
             }
             let rotatedBody = Data("{\"access_token\":\"rotated-access\",\"refresh_token\":\"rotated-refresh\"}".utf8)
+
+            // Exercise the same HTTP/JSON-to-quota path used by the panel and --once, without network.
+            do {
+                let code = Data(#"{"limits":[null,{"window":{"timeUnit":"TIME_UNIT_HOUR","duration":5},"detail":{"limit":100,"used":25}}],"usage":{"limit":100,"remaining":40}}"#.utf8)
+                let month = Data(#"{"balances":["unknown",{"feature":"FEATURE_OMNI","amountUsedRatio":"0.2"}]}"#.utf8)
+                Fetcher.transport = { request, completion in
+                    let url = request.url!
+                    completion(url.path.hasSuffix("/usages") ? code : month, httpResponse(url, 200), nil)
+                }
+                var quota = UsageData()
+                Fetcher.fetchCodeUsage(apiKey: "fixture") { quota.applyCodeUsage($0) }
+                Fetcher.fetchMonthUsage(webToken: "fixture") { quota.applyMonthUsage($0) }
+                try expect(quota.hasCompleteQuota && quota.fiveHourUsed == 0.25 &&
+                           quota.sevenDayUsed == 0.6 && quota.monthUsed == 0.2,
+                           "unrelated malformed quota rows lost valid windows: 5H=\(String(describing: quota.fiveHourUsed)), 7D=\(String(describing: quota.sevenDayUsed)), month=\(String(describing: quota.monthUsed))")
+            }
 
             // A) 并发 refreshWebToken 单飞：只发一次真实（模拟）请求，所有 waiter 拿到同一 token
             var refreshRequests = 0

@@ -63,7 +63,7 @@ Kimi 桌面端配置 → 内存认证状态 → Kimi 远程接口 → 新鲜度�
 
 本地 JSONL / JSON / SQLite → 只读扫描与来源去重 → `scan-state-v6.json` → 今日、近 7 日、近 30 日及模型明细。
 
-JSONL 增量扫描按「offset + scanRevision + mtime + inode」四重身份指纹判定跳过与重扫：macOS 13.3+（`fileIdentifier` 可得）同 inode 变大走追加增量快路，inode 变化或等长原地改写清零重扫；13.0-13.2 回退为 mtime 整体复位（替换必重扫，接受追加全量重扫），正确性两分支一致。自检经 gate override 在同一二进制内双分支执行锁定。`TokenAggregator` 对各文件与来源执行原地单趟聚合，并在汇总时裁剪窗口外过期日期（含未变化缓存文件与卸载后 Hermes 的 `rowCacheDays`）。
+JSONL 扫描以 LF 字节为完整行边界，支持 LF 与 CRLF 混排。文件缓存分别记录日键对应的时区 ID，时区变化或旧缓存缺少 ID 时重新归日；单文件读取失败保留原时区标记与上次快照，恢复后重试。同一时区内，增量扫描按「offset + scanRevision + mtime + inode」四重身份指纹判定跳过与重扫：macOS 13.3+（`fileIdentifier` 可得）同 inode 变大走追加增量快路，inode 变化或等长原地改写清零重扫；13.0-13.2 回退为 mtime 整体复位（替换必重扫，接受追加全量重扫），正确性两分支一致。自检经 gate override 在同一二进制内双分支执行锁定。`TokenAggregator` 对各文件与来源执行原地单趟聚合，并在汇总时裁剪窗口外过期日期（含未变化缓存文件与卸载后 Hermes 的 `rowCacheDays`）。
 
 `Sources/ClientUsage.swift` 每轮替换 Godwit 和 Power Tools 的用量快照，这两个来源仅持久化按日模型总量。Godwit 单条只读 SQL 同时取用量和缓存，不叠加会话累计。Power Tools 先按直连 API 后端、会话文件名和 Kimi 模型筛选，再解码各轮用量并按轮次 ID 去重。无关会话缺少用量不影响统计；命中的会话缺少必要计数时仍按读取失败处理，保留上次用量。没有外部代理目录属于正常情况，面板注明未覆盖的功能。两个来源的缓存分子、分母只在当轮读取成功时一起加入。
 

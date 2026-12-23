@@ -10883,8 +10883,21 @@ enum KimiOfflineRegression {
         try Data(worker.utf8).write(to: sessions.appendingPathComponent("copy.json"))
         let mirror = worker.replacingOccurrences(of: "ext_1", with: "ext_2").replacingOccurrences(of: "api", with: "claude")
         try Data(mirror.utf8).write(to: sessions.appendingPathComponent("ext_2.json"))
+        // 非直连后端、其他模型和会话副本的 turns 不一定有 Kimi 用量；不能拖垮有效会话。
+        let unrelated = [
+            ("bridge", "claude", "bridge", "k3.1-pro"),
+            ("other", "api", "other", "kimi/gpt-5"),
+            ("backup", "api", "ext_1", "k3.1-pro")
+        ]
+        for (name, backend, id, model) in unrelated {
+            let row = """
+                {"backend":"\(backend)","sessionId":"\(id)","model":"\(model)",
+                 "turns":[{"id":"incomplete","startedAt":\(seconds * 1000)}]}
+                """
+            try Data(row.utf8).write(to: sessions.appendingPathComponent(name + ".json"))
+        }
         let current = plugin()
-        try expect(current?.tool.modelDays[today]?["k3.1-pro"] == [108, 7]
+        try expect(current?.tool.ok == true && current?.tool.modelDays[today]?["k3.1-pro"] == [108, 7]
             && current?.cache?[today]?["k3.1-pro"] == [78, 0]
             && plugin()?.tool.windows(now: now).today.total == 115, "Power Tools session/turn dedup or cache error")
         let encoded = try ScanStateFile.encoded(state)
@@ -10892,6 +10905,16 @@ enum KimiOfflineRegression {
         try expect(!String(decoding: encoded, as: UTF8.self).contains("not-for-scan-state")
             && decoded.powerToolsModelDays == state.powerToolsModelDays
             && decoded.godwitModelDays == state.godwitModelDays, "client snapshot round trip or privacy failure")
+        // 属于 Kimi 的直连会话缺用量仍须报错、保留历史且不拼接过期缓存。
+        let missingUsage = """
+            {"backend":"api","sessionId":"ext_1","model":"k3.1-pro",
+             "turns":[{"id":"turn_1","startedAt":\(seconds * 1000)}]}
+            """
+        try Data(missingUsage.utf8).write(to: file)
+        let incomplete = plugin()
+        try expect(incomplete?.tool.ok == false && incomplete?.cache == nil
+            && incomplete?.tool.windows(now: now).today.total == 115,
+            "Power Tools missing Kimi usage must not be treated as an unrelated session")
         try Data("{".utf8).write(to: file)
         let failed = plugin()
         try expect(failed?.tool.ok == false && failed?.cache == nil && failed?.tool.windows(now: now).today.total == 115,

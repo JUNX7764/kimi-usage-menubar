@@ -79,12 +79,15 @@ case "presentation":
     check(!refresh.finish() && !refresh.delayElapsed(), "fast refresh must not flash")
     check(refresh.begin() && refresh.delayElapsed() && !refresh.delayElapsed() && refresh.finish(), "delayed busy")
     typealias Result = KimiPanelRefreshResult
-    let before = [Result.Window(title: "5 小时", remaining: "<1%")]
-    let after = [Result.Window(title: "5 小时", remaining: "0%")]
-    check(Result.comparing(before, after)?.text == "5 小时 <1% → 0%" && Result.comparing(after, after)?.text == "额度无变化", "receipt")
-    check(Result.comparing(before, [.init(title: "5 小时", remaining: "0%", valid: false)]) == nil, "no receipt on stale")
-    let week = Result.Window(title: "7 天", remaining: "45%")
-    let multiple = Result.comparing(before + [week], after + [.init(title: "7 天", remaining: "44%")])
+    func compare(_ a: [Result.Window], _ b: [Result.Window]) -> Result? {
+        Result.comparing(a, b) { $0 > 0 && $0 < 0.01 ? "<1%" : String(format: "%.0f%%", $0 * 100) }
+    }
+    let before = [Result.Window(title: "5 小时", remaining: 0.008)]
+    let after = [Result.Window(title: "5 小时", remaining: 0)]
+    check(compare(before, after)?.text == "5 小时 <1% → 0%" && compare(after, after)?.text == "额度无变化", "receipt")
+    check(compare(before, [.init(title: "5 小时", remaining: 0, valid: false)]) == nil, "no receipt on stale")
+    let week = Result.Window(title: "7 天", remaining: 0.45)
+    let multiple = compare(before + [week], after + [.init(title: "7 天", remaining: 0.44)])
     check(multiple?.text == "5h/7d 已变" && multiple?.changedWindows == ["5 小时", "7 天"],
           "multiple changed windows must be named")
     print("PASS: presentation")

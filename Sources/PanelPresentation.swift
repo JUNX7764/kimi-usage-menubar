@@ -88,10 +88,10 @@ struct KimiManualRefreshState {
 struct KimiPanelRefreshResult: Equatable {
     struct Window: Equatable {
         let title: String
-        let remaining: String?
+        let remaining: Double?
         let valid: Bool
 
-        init(title: String, remaining: String?, valid: Bool = true) {
+        init(title: String, remaining: Double?, valid: Bool = true) {
             self.title = title
             self.remaining = remaining
             self.valid = valid
@@ -101,13 +101,17 @@ struct KimiPanelRefreshResult: Equatable {
     let text: String
     let changedWindows: [String]
 
-    static func comparing(_ before: [Window], _ after: [Window]) -> Self? {
+    static func comparing(_ before: [Window], _ after: [Window], format: (Double) -> String) -> Self? {
         guard !before.isEmpty, before.map(\.title) == after.map(\.title),
               before.allSatisfy({ $0.valid && $0.remaining != nil }),
               after.allSatisfy({ $0.valid && $0.remaining != nil }) else { return nil }
         let changes = zip(before, after).compactMap { old, new -> (title: String, detail: String)? in
-            guard let a = old.remaining, let b = new.remaining, a != b else { return nil }
-            return (new.title, "\(new.title) \(a) → \(b)")
+            guard let from = old.remaining, let to = new.remaining else { return nil }
+            let a = format(from), b = format(to)
+            if a != b { return (new.title, "\(new.title) \(a) → \(b)") }
+            // Ignore floating-point noise, not real changes hidden by whole-percentage labels.
+            guard abs(to - from) > 8 * Double.ulpOfOne else { return nil }
+            return (new.title, "\(new.title)余量\(to > from ? "增加" : "减少")")
         }
         guard let first = changes.first else { return Self(text: "额度无变化", changedWindows: []) }
         let titles = changes.map(\.title)

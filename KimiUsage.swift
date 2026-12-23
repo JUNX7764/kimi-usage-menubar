@@ -3102,7 +3102,7 @@ extension UsagePanelModel {
         quotas.map { quota in
             KimiPanelRefreshResult.Window(
                 title: quota.title,
-                remaining: quota.remainingRatio.map(Fmt.quotaPct),
+                remaining: quota.remainingRatio,
                 valid: quota.remainingRatio != nil && quota.notices.isEmpty
                     && quota.resetPresentation?.phase != .elapsed)
         }
@@ -3110,7 +3110,7 @@ extension UsagePanelModel {
 
     func refreshResult(from before: [Quota]) -> KimiPanelRefreshResult? {
         guard refreshFailures.isEmpty else { return nil }
-        return KimiPanelRefreshResult.comparing(Self.refreshWindows(before), Self.refreshWindows(quotas))
+        return KimiPanelRefreshResult.comparing(Self.refreshWindows(before), Self.refreshWindows(quotas), format: Fmt.quotaPct)
     }
 }
 
@@ -10297,7 +10297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 if CommandLine.arguments.contains("--visual-preview-refresh-change") {
                     self?.usage.fiveHourUsed = 0.32
-                    self?.usage.sevenDayUsed = 0.68
+                    self?.usage.sevenDayUsed = 0.671 // 33% before and after; must still highlight the week
                 }
                 self?.setManualRefreshInFlight(false)
             }
@@ -10594,6 +10594,18 @@ enum KimiOfflineRegression {
                 resetPresentation: QuotaOverview.resetPresentation(reset, now: now),
                 notices: muted ? [.init(text: "数据已过期", level: .warning)] : [])
         }
+
+        // Use the same window snapshots as the manual-refresh footer; both pairs share a label.
+        func receipt(_ old: Double, _ new: Double) -> KimiPanelRefreshResult? {
+            KimiPanelRefreshResult.comparing(UsagePanelModel.refreshWindows([model(remaining: old)]),
+                                             UsagePanelModel.refreshWindows([model(remaining: new)]), format: Fmt.quotaPct)
+        }
+        let falling = receipt(0.008, 0.002)
+        try expect(falling?.text == "5 小时余量减少" && falling?.changedWindows == ["5 小时"],
+                   "0.8% → 0.2% must not say unchanged: \(falling?.text ?? "nil")")
+        try expect(receipt(0.751, 0.752)?.text == "5 小时余量增加", "fractional gain within 75%")
+        try expect(receipt(0.7, 0.7.nextUp)?.text == "额度无变化", "equivalent floating-point values")
+        try expect(receipt(0.008, 0)?.text == "5 小时 <1% → 0%", "preserve visible transition to zero")
 
         func hasContrast(_ color: CGColor?, white: Bool) -> Bool {
             guard let color, let rgb = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return false }

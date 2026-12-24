@@ -16,11 +16,11 @@ enum QuotaCycleStoreError: Error, Equatable {
     case permissionDenied(path: String)
 }
 
-/// Credential-scoped, versioned persistence for the 7-day quota cycle state.
+/// Credential-scoped, versioned persistence for the subscription-month quota cycle state.
 ///
 /// Kimi has no reliable server-side stable user ID and the account endpoint is
 /// a slow 5-minute poll, so the partition key is derived from the Kimi Code
-/// API Key that the 7-day quota request itself used. A per-root random salt
+/// API Key that the subscription-month quota request itself used. A per-root random salt
 /// keeps the hash unsalted-guess-resistant without ever storing the raw key:
 /// `SHA256("kimi-quota-cycle-v1\0" + salt + UTF8(apiKey))` as fixed hex.
 /// Rotating the API key starts a fresh partition — temporarily losing old
@@ -29,7 +29,7 @@ final class QuotaCycleStore {
     typealias Writer = (Data, URL) throws -> Void
 
     static let saltFileName = "scope-salt"
-    static let historyFileName = "history-v1.json"
+    static let historyFileName = "monthly-history-v2.json"
     static let scopeKeyLength = 64
     static let saltLength = 32
     static let supportedSchemaVersion = QuotaCycleState.schemaVersion
@@ -83,6 +83,27 @@ final class QuotaCycleStore {
 
     // MARK: - Versioned load
 
+    /// The old file stays in place, with its original bytes and permissions.
+    /// Only summary fields are decoded. Old evidence, including the final
+    /// interrupted week, can never feed the monthly reducer.
+    func archivedWeeks(scopeKey: String) throws -> [ArchivedQuotaWeek] {
+        struct Archive: Decodable {
+            let schemaVersion: Int
+            let closed: [ArchivedQuotaWeek]
+            let current: ArchivedQuotaWeek?
+        }
+        try validate(scopeKey: scopeKey)
+        let file = partitionURL(scopeKey: scopeKey).appendingPathComponent("history-v1.json")
+        guard fileManager.fileExists(atPath: file.path) else { return [] }
+        let archive = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: file))
+        guard archive.schemaVersion == 1,
+              archive.closed.allSatisfy({ $0.isValid && $0.end != nil }),
+              archive.current?.isValid != false, archive.current?.end == nil else {
+            throw QuotaCycleStoreError.corruptState("invalid weekly archive")
+        }
+        return archive.closed + [archive.current].compactMap { $0 }
+    }
+
     /// Load the state for one scope. A missing file is an empty state;
     /// corrupt or future-schema data throws and the file is left untouched.
     func load(scopeKey: String) throws -> QuotaCycleState {
@@ -98,13 +119,29 @@ final class QuotaCycleStore {
         // future-schema data below is still preserved untouched.
         try enforceMode(file, mode: 0o600)
         let data = try Data(contentsOf: file)
-        let state: QuotaCycleState
+        var state: QuotaCycleState
         do {
             state = try JSONDecoder().decode(QuotaCycleState.self, from: data)
         } catch {
             throw QuotaCycleStoreError.corruptState("decode failed: \(error)")
         }
         try validateDecoded(state)
+        // Early schema-2 builds used the first reset even after observing
+        // the old month beyond it. An overlapping start is not a reliable
+        // basis for pace. Preserve the observations and leave disk untouched.
+        var previousEnd: Date?
+        func checkStart(_ record: inout QuotaCycleRecord) {
+            if let previousEnd, let start = record.startedAt, start <= previousEnd {
+                record.startedAt = nil
+                record.incomplete = true
+            }
+            previousEnd = record.lastObservedAt
+        }
+        for index in state.closed.indices { checkStart(&state.closed[index]) }
+        if var current = state.current {
+            checkStart(&current)
+            state.current = current
+        }
         return state
     }
 
@@ -201,6 +238,10 @@ final class QuotaCycleStore {
     }
 
     private func validateRecord(_ record: QuotaCycleRecord) throws {
+        guard record.startedAt.map({ $0 <= record.firstObservedAt }) ?? true,
+              record.incomplete == (record.startedAt == nil) else {
+            throw QuotaCycleStoreError.corruptState("invalid monthly start")
+        }
         guard record.firstObservedAt <= record.lastObservedAt else {
             throw QuotaCycleStoreError.corruptState("record observed times inverted")
         }
@@ -314,6 +355,9 @@ struct QuotaCycleSaveScheduler {
             copy.lastObservation = nil
             if var current = copy.current {
                 current.lastObservedAt = Date(timeIntervalSince1970: 0)
+                // A small deadline adjustment at the same percentage stays
+                // in memory until the next heartbeat or real state change.
+                current.expectedResetAt = current.resetAnchor
                 copy.current = current
             }
             return copy

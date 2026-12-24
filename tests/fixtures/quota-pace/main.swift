@@ -16,7 +16,7 @@ func pace(_ remaining: Double?, _ reset: Date?, duration: TimeInterval = 1_000,
 
 expect(QuotaPace.fiveHourDuration == 18_000, "5h duration changed")
 expect(QuotaPace.sevenDayDuration == 604_800, "7d duration changed")
-expect(QuotaPace.monthDuration == 2_592_000, "month must use fixed 30d")
+expect(QuotaPace.monthDuration == 2_592_000, "unknown subscription start must fall back to 30d")
 expect(pace(0.75, now.addingTimeInterval(4_500), duration: 18_000)?.referenceRatio == 0.25,
        "5h reference mismatch")
 expect(pace(0.5, now.addingTimeInterval(302_400), duration: 604_800)?.referenceRatio == 0.5,
@@ -27,6 +27,70 @@ expect(pace(0.4, now.addingTimeInterval(123.44))?.referenceRatio == 0.123,
        "reference must quantize to 0.001")
 expect(pace(0.4, now.addingTimeInterval(123.6))?.referenceRatio == 0.124,
        "reference quantization must round, not truncate")
+
+// 从真实的两次独立换月确认取得起点。上期仅在最后一分钟观测过，不能用来推算新一期长度。
+let day: TimeInterval = 86_400
+func monthHistory(_ length: TimeInterval, firstMonth: Bool = false) -> QuotaCycleSnapshot {
+    var state = QuotaCycleState()
+    let reducer = QuotaCycleReducer()
+    func sample(_ offset: TimeInterval, reset: TimeInterval) {
+        reducer.ingest(QuotaObservation(requestStartedAt: now.addingTimeInterval(offset - 1),
+                                      observedAt: now.addingTimeInterval(offset),
+                                      usedPercent: offset < 0 ? 80 : 0,
+                                      resetAt: now.addingTimeInterval(reset)), into: &state)
+    }
+    if !firstMonth { sample(-60, reset: 0) }
+    sample(1, reset: length)
+    sample(12, reset: length)
+    return QuotaCycleSnapshot(loaded: true, closed: state.closed, current: state.current,
+                              pendingTransition: state.pendingTransition, persistenceFailed: false)
+}
+
+func monthlyPace(_ snapshot: QuotaCycleSnapshot, at elapsed: TimeInterval, drift: TimeInterval = 0,
+                 error: String? = nil, stale: Bool = false) -> QuotaPace? {
+    QuotaPace.make(remainingRatio: 0.5, reset: snapshot.current?.expectedResetAt.addingTimeInterval(drift),
+                   now: now.addingTimeInterval(elapsed), duration: QuotaPace.monthDuration,
+                   error: error, stale: stale, monthlyHistory: snapshot)
+}
+for length in [28 * day, 29 * day, 30 * day, 31 * day, 31 * day - 3_600] {
+    let history = monthHistory(length)
+    let opening = monthlyPace(history, at: 12)
+    expect(opening?.referenceRatio == 1 && opening?.subscriptionDuration == length,
+           "confirmed subscription did not start at 100%: \(length)")
+    expect(monthlyPace(history, at: length / 2)?.referenceRatio == 0.5,
+           "subscription midpoint was based on an assumed length")
+    expect(monthlyPace(history, at: length) == nil && monthlyPace(history, at: 12, stale: true) == nil
+           && monthlyPace(history, at: 12, error: "offline") == nil,
+           "expired, stale or failed monthly reading drew a pace marker")
+}
+
+let shortMonth = monthHistory(28 * day)
+expect(monthlyPace(shortMonth, at: day, drift: 120)?.subscriptionDuration == 28 * day + 120
+       && monthlyPace(shortMonth, at: day, drift: -120)?.subscriptionDuration == 28 * day - 120,
+       "valid reset jitter did not use the displayed reset")
+let differentPeriod = monthlyPace(shortMonth, at: 14 * day, drift: 121)
+expect(differentPeriod?.subscriptionDuration == nil && differentPeriod?.referenceRatio == 0.467,
+       "different reset reused a previous subscription start")
+let first = monthlyPace(monthHistory(28 * day, firstMonth: true), at: 12)
+expect(first?.subscriptionDuration == nil && first?.referenceRatio == 0.933
+       && monthlyPace(monthHistory(31 * day, firstMonth: true), at: 12) == nil,
+       "partial first month was treated as a complete subscription")
+var incomplete = shortMonth
+incomplete.current?.incomplete = true
+expect(monthlyPace(incomplete, at: 14 * day)?.referenceRatio == 0.467,
+       "incomplete cycle should retain the estimate")
+var corrupt = shortMonth
+corrupt.current?.startedAt = Date(timeIntervalSince1970: -1e100)
+expect(monthlyPace(corrupt, at: 14 * day)?.referenceRatio == 0.467,
+       "unrepresentable subscription interval used for allowance")
+var moved = shortMonth
+moved.current?.expectedResetAt = now.addingTimeInterval(28 * day + 100)
+expect(monthlyPace(moved, at: day, drift: 100)?.subscriptionDuration == nil,
+       "cumulative drift bypassed the original period boundary")
+expect(QuotaPace.make(remainingRatio: 0.5, reset: now.addingTimeInterval(28 * day),
+                      now: now.addingTimeInterval(28 * day - 9_000),
+                      duration: QuotaPace.fiveHourDuration, monthlyHistory: shortMonth)?.referenceRatio == 0.5,
+       "monthly history affected a 5h window sharing its reset")
 
 // 合法端点：恰好重置周期得到 100%；极短正剩余时间量化到 0%，仍完整保留几何。
 expect(pace(0, now.addingTimeInterval(1_000))?.referenceRatio == 1, "100% endpoint rejected")

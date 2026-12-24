@@ -1,6 +1,6 @@
 # KimiUsage 发布与回滚说明
 
-> 状态：当前发布清单。最后核对：2026-12-21。
+> 状态：当前发布清单。额度与周期检查项核对于 2026-12-24。
 > 本文区分脚本自动检查与仍需人工完成的验收。
 
 ## 1. 发布资产
@@ -25,9 +25,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 发布前由 Agent 对比上一正式版与目标版本，核实实际改动并编写、提交 `release-notes/vX.Y.Z.md`。脚本拒绝缺失或空白说明；已有 Release 正文与文件不一致时停止，不自动覆盖。
 
-发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。周期专项回归应覆盖同窗口下调、持续波动后换窗和重启确认。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry`、`--visual-preview-quota-history --visual-preview-test` 和 `--visual-preview --visual-preview-moon-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。检查个人套餐缺少周窗、带旧 `usage`、额外有效周窗、Code 与 Web 回调顺序相反、备援及到期。验证已到期的 Code 不压过新 Web 余额，读取失败立刻提示，缺套餐的成功响应清空旧名称。检查 28 至 31 天模拟周期与未知起点估算。菜单栏固定 `5H`、`1M`，底栏时间对应 5 小时。月度历史专项回归应覆盖同周期下调、持续波动后换期、重启确认，以及不改写旧周历史。用 `--visual-preview-quota-one --visual-preview-month-backup --visual-preview-narrow` 检查上次记录时间、选中恢复及辅助功能。检查有周历史时能查阅「旧周额度记录」，未结束的旧周标记不完整。核对 README 的下载链接和版本提示与发布状态一致。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry`、`--visual-preview-quota-history --visual-preview-test` 和 `--visual-preview --visual-preview-moon-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
 
-用 `--visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details` 检查月相连续分区，再加 `--visual-preview-narrow --visual-preview-tools --visual-preview-cache`，滚动到末尾核对窄面板底部的文字和比例条。在月相概览和明细中核对三组额度的连续横条、分段圆点和香槟金参考线。悬停额度读数及说明行，确认只在面板内显示差值。核对月海深蓝背景止于额度区，概览和明细中版本号均可见，默认顺序切换时日图不跳动。检查月相周期图、日期对比、缓存名称与底栏时间不会重复弹出同文。预览中切回经典，检查原有提示、独立卡片和本次预览调整的布局。
+用 `--visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details` 检查月相连续分区，再加 `--visual-preview-narrow --visual-preview-tools --visual-preview-cache`，滚动到末尾核对窄面板底部的文字和比例条。在月相概览和明细中核对 5 小时主读数和下方通栏月度读数，检查连续横条、分段圆点和香槟金参考线。悬停额度读数及说明行，确认只在面板内显示差值。核对月海深蓝背景止于额度区，概览和明细中版本号均可见，默认顺序切换时日图不跳动。检查月相周期图、日期对比、缓存名称与底栏时间不会重复弹出同文。预览中切回经典，检查原有提示、独立卡片和本次预览调整的布局。
 
 原生设置菜单交互分别用 `--visual-preview --visual-preview-background-menu-test` 和 `--visual-preview --visual-preview-hover-test` 核对样式选择及悬停隐私联动。
 

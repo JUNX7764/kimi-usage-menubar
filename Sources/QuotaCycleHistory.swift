@@ -1,6 +1,6 @@
 import Foundation
 
-/// Local heuristics for turning raw 7-day quota observations into cycles.
+/// Local heuristics for turning raw subscription-month quota observations into cycles.
 /// These are client-side judgement parameters, not Kimi server guarantees.
 struct QuotaCyclePolicy {
     var resetJitter: TimeInterval = 120
@@ -11,7 +11,7 @@ struct QuotaCyclePolicy {
     var heartbeatInterval: TimeInterval = 5 * 60
 }
 
-/// One raw observation accepted from a real 7-day quota response.
+/// One raw observation accepted from a real subscription-month quota response.
 struct QuotaObservation: Codable, Equatable {
     let requestStartedAt: Date
     let observedAt: Date
@@ -19,14 +19,14 @@ struct QuotaObservation: Codable, Equatable {
     let resetAt: Date
 
     var isValid: Bool {
-        requestStartedAt <= observedAt && usedPercent.isFinite
+        requestStartedAt <= observedAt && observedAt < resetAt && usedPercent.isFinite
             && (0...100).contains(usedPercent)
             && resetAt.timeIntervalSince1970.isFinite
             && observedAt.timeIntervalSince1970.isFinite
             && requestStartedAt.timeIntervalSince1970.isFinite
     }
 
-    /// Build a history sample from one quota request round's **own** 7-day
+    /// Build a history sample from one quota request round's **own** limit_month_total
     /// response. Only a response that itself carries a valid ratio and reset
     /// (and no error) yields a sample: a failed round, a missing field or a
     /// merged old value never becomes an observation, so no fabricated or
@@ -52,14 +52,16 @@ enum QuotaCycleEnd: String, Codable {
 }
 
 enum QuotaCycleStart: String, Codable {
-    case inferred, observedTransition, afterGap
+    case firstObservation, observedTransition, afterGap
 }
 
 struct QuotaCycleRecord: Codable, Equatable, Identifiable {
     let id: UUID
     var startKind: QuotaCycleStart
-    var inferredStartAt: Date?
+    /// Only a continuously observed natural rollover proves the next period's start.
+    var startedAt: Date?
     var firstObservedAt: Date
+    /// Latest confirmed deadline, including equal-percentage observations.
     var expectedResetAt: Date
     var lastObservedAt: Date
     var lastObservedUsedPercent: Double
@@ -69,15 +71,23 @@ struct QuotaCycleRecord: Codable, Equatable, Identifiable {
     var incomplete: Bool
     var evidence: [QuotaObservation]
 
+    /// Keep the tolerance centered on the first reading. Using the latest
+    /// deadline here would let small successive changes move it indefinitely.
+    var resetAnchor: Date { evidence.first?.resetAt ?? expectedResetAt }
+
+    func matchesReset(_ reset: Date, tolerance: TimeInterval = QuotaCyclePolicy().resetJitter) -> Bool {
+        abs(reset.timeIntervalSince(resetAnchor)) <= tolerance
+    }
+
     var remainingAtLastObservation: Double {
         max(0, min(100, 100 - lastObservedUsedPercent))
     }
     var wasObservedFull: Bool { lastObservedUsedPercent == 100 }
 }
 
-/// Pure state machine for 7-day quota cycle history.
+/// Pure state machine for subscription-month quota cycle history.
 struct QuotaCycleState: Codable, Equatable {
-    static let schemaVersion = 1
+    static let schemaVersion = 2
 
     var schemaVersion: Int = QuotaCycleState.schemaVersion
     var closed: [QuotaCycleRecord] = []
@@ -104,7 +114,6 @@ struct PendingQuotaTransition: Codable, Equatable {
     /// True when the candidate came from a same-reset proportion drop.
     var isProportionFix: Bool
     /// Original event when a fluctuating or expired correction is re-anchored.
-    /// Optional for compatibility with existing schema-1 history files.
     var initialProportionFixSample: QuotaObservation? = nil
 
     var originalSample: QuotaObservation {
@@ -149,14 +158,13 @@ struct QuotaCycleReducer {
             return
         }
 
-        let drift = sample.resetAt.timeIntervalSince(current.expectedResetAt)
-        if abs(drift) <= policy.resetJitter {
+        if current.matchesReset(sample.resetAt, tolerance: policy.resetJitter) {
             ingestSameWindow(sample, into: &state)
             return
         }
 
         // The window moved. A backward reset is never explained as expiry.
-        guard drift > 0 else {
+        guard sample.resetAt > current.resetAnchor else {
             state.rejectedAmbiguousCount += 1
             return
         }
@@ -168,7 +176,7 @@ struct QuotaCycleReducer {
         // An unrelated window must never extend either continuity chain.
         var lastContinuousAt = current.lastObservedAt
         if let last = state.lastObservation {
-            let lastMatchesCurrent = abs(last.resetAt.timeIntervalSince(current.expectedResetAt)) <= policy.resetJitter
+            let lastMatchesCurrent = current.matchesReset(last.resetAt, tolerance: policy.resetJitter)
             var samePendingWindow = false
             if let pending = state.pendingTransition, !pending.isProportionFix {
                 let reset = pending.firstNewWindowSample.resetAt
@@ -186,29 +194,6 @@ struct QuotaCycleReducer {
         }
 
         if let pending = state.pendingTransition {
-            let candidateDrift = sample.resetAt
-                .timeIntervalSince(pending.firstNewWindowSample.resetAt)
-            if !pending.isProportionFix && abs(candidateDrift) <= policy.resetJitter {
-                let delay = sample.observedAt
-                    .timeIntervalSince(pending.firstNewWindowSample.observedAt)
-                if delay >= policy.confirmationMinDelay
-                    && delay <= policy.confirmationMaxDelay {
-                    confirm(pending, with: sample, into: &state)
-                } else if delay > policy.confirmationMaxDelay {
-                    // Confirmation window elapsed: keep the transition pending
-                    // under a fresh anchor so a later independent request can
-                    // still confirm the same new window.
-                    state.expiredCandidateCount += 1
-                    state.pendingTransition = makeWindowCandidate(
-                        from: sample, current: current, reason: pending.reason)
-                    state.lastObservation = sample
-                } else {
-                    // Too fast to be an independent request; replays never
-                    // count as the second confirmation sample.
-                    state.rejectedAmbiguousCount += 1
-                }
-                return
-            }
             if pending.isProportionFix {
                 // A real window change supersedes a proportion-fix candidate.
                 state.anomalousObservations.append(pending.originalSample)
@@ -217,7 +202,23 @@ struct QuotaCycleReducer {
                 state.lastObservation = sample
                 return
             }
-            state.rejectedAmbiguousCount += 1
+            let first = pending.firstNewWindowSample
+            let delay = sample.observedAt.timeIntervalSince(first.observedAt)
+            let sameCandidate = abs(sample.resetAt.timeIntervalSince(first.resetAt)) <= policy.resetJitter
+            if delay > policy.confirmationMaxDelay {
+                // An expired outlier must not block a different stable window
+                // until the gap timeout. Require a fresh independent pair.
+                state.expiredCandidateCount += 1
+                if !sameCandidate { state.anomalousObservations.append(first) }
+                state.pendingTransition = makeWindowCandidate(
+                    from: sample, current: current, reason: sameCandidate ? pending.reason : nil)
+                state.lastObservation = sample
+            } else if sameCandidate, sample.requestStartedAt >= first.observedAt,
+                      delay >= policy.confirmationMinDelay {
+                confirm(pending, with: sample, into: &state)
+            } else {
+                state.rejectedAmbiguousCount += 1
+            }
             return
         }
 
@@ -258,6 +259,7 @@ struct QuotaCycleReducer {
             state.anomalousObservations.append(pending.originalSample)
             current.evidence.append(first)
             current.evidence.append(sample)
+            current.expectedResetAt = sample.resetAt
             current.lastObservedAt = sample.observedAt
             current.lastObservedUsedPercent = sample.usedPercent
             state.current = current
@@ -283,18 +285,12 @@ struct QuotaCycleReducer {
             state.lastObservation = sample
             return
         }
-        if drop == 0 {
-            // Equivalent sample (same window, same percentage): advance the
-            // in-memory last-observed markers but do not grow evidence, so a
-            // 10-second refresh poll never churns the persisted history.
-            current.lastObservedAt = sample.observedAt
-            state.current = current
-            state.lastObservation = sample
-            return
-        }
+        // Equal percentages advance the deadline and time in memory without
+        // adding evidence or forcing a save on each poll.
+        current.expectedResetAt = sample.resetAt
         current.lastObservedAt = sample.observedAt
         current.lastObservedUsedPercent = sample.usedPercent
-        current.evidence.append(sample)
+        if drop != 0 { current.evidence.append(sample) }
         state.current = current
         state.lastObservation = sample
     }
@@ -314,9 +310,8 @@ struct QuotaCycleReducer {
         current: QuotaCycleRecord,
         reason: QuotaCycleEnd?
     ) -> PendingQuotaTransition {
-        let resolved = reason
-            ?? (sample.observedAt >= current.expectedResetAt
-                ? QuotaCycleEnd.natural : QuotaCycleEnd.windowChanged)
+        let resolved = reason ?? (current.expectedResetAt > current.lastObservedAt
+            && sample.observedAt >= current.expectedResetAt ? .natural : .windowChanged)
         return PendingQuotaTransition(
             previousCycleID: current.id,
             firstNewWindowSample: sample,
@@ -340,12 +335,18 @@ struct QuotaCycleReducer {
         }
         sealed.boundaryLower = sealed.lastObservedAt
         sealed.boundaryUpper = pending.firstNewWindowSample.requestStartedAt
-        sealed.end = pending.reason
+        // A pending transition persisted by an older schema-2 build may
+        // carry a deadline that predates its own last confirmed observation.
+        let natural = pending.reason == .natural && sealed.expectedResetAt > sealed.lastObservedAt
+            && sealed.expectedResetAt <= pending.firstNewWindowSample.observedAt
+        sealed.end = natural ? .natural : .windowChanged
         state.closed.append(sealed)
 
         var next = QuotaCycleReducer.openCycle(
-            from: pending.firstNewWindowSample, startKind: .observedTransition)
+            from: pending.firstNewWindowSample, startKind: .observedTransition,
+            startedAt: natural ? sealed.expectedResetAt : nil)
         next.evidence.append(sample)
+        next.expectedResetAt = sample.resetAt
         next.lastObservedAt = sample.observedAt
         next.lastObservedUsedPercent = sample.usedPercent
         state.current = next
@@ -374,13 +375,13 @@ struct QuotaCycleReducer {
 
     private static func openCycle(
         from sample: QuotaObservation,
-        startKind: QuotaCycleStart = .inferred
+        startKind: QuotaCycleStart = .firstObservation,
+        startedAt: Date? = nil
     ) -> QuotaCycleRecord {
         QuotaCycleRecord(
             id: UUID(),
             startKind: startKind,
-            inferredStartAt: startKind == .afterGap
-                ? nil : sample.resetAt.addingTimeInterval(-7 * 24 * 60 * 60),
+            startedAt: startedAt,
             firstObservedAt: sample.observedAt,
             expectedResetAt: sample.resetAt,
             lastObservedAt: sample.observedAt,
@@ -388,8 +389,21 @@ struct QuotaCycleReducer {
             boundaryLower: nil,
             boundaryUpper: nil,
             end: nil,
-            incomplete: startKind != .observedTransition,
+            incomplete: startedAt == nil,
             evidence: [sample])
+    }
+}
+
+/// Read-only projection of the old weekly file. Missing `end` denotes the
+/// interrupted week; its final observed ratio may be a legacy placeholder.
+struct ArchivedQuotaWeek: Decodable, Equatable {
+    let firstObservedAt: Date
+    let lastObservedAt: Date
+    let lastObservedUsedPercent: Double
+    let end: QuotaCycleEnd?
+
+    var isValid: Bool {
+        firstObservedAt <= lastObservedAt && (0...100).contains(lastObservedUsedPercent)
     }
 }
 
@@ -415,6 +429,9 @@ struct QuotaCycleSnapshot: Equatable {
     /// True when the scope's last load or save failed. The UI shows
     /// 「历史未保存」 without discarding the in-memory observations.
     var persistenceFailed: Bool
+    /// Kept separate from the monthly chart, selection and paging. A nil
+    /// archive means the legacy file could not be read, not a monthly error.
+    var archivedWeeks: [ArchivedQuotaWeek]? = []
 
     /// Snapshot delivered before any credential scope is active.
     static let inactive = QuotaCycleSnapshot(
@@ -430,28 +447,33 @@ struct QuotaCycleSnapshot: Equatable {
         closed: [(100, .natural), (58, .natural), (72, .windowChanged), (40, .gap),
                  (93, .natural), (66, .natural), (88, .windowChanged), (44, .natural),
                  (30, .gap), (100, .natural), (62, .windowChanged), (85, .natural)],
-        currentUsed: 36, pending: false)
-    static let previewOneFixture: QuotaCycleSnapshot = makePreviewFixture(
-        closed: [], currentUsed: 36, pending: false)
+        currentUsed: 42, pending: false)
+    static let previewOneFixture: QuotaCycleSnapshot = {
+        var result = makePreviewFixture(closed: [], currentUsed: 42, pending: false)
+        // 升级场景，只有一笔新月度记录，有独立的旧周归档。
+        let date = Date(timeIntervalSince1970: 1_763_000_000)
+        result.archivedWeeks = [
+            ArchivedQuotaWeek(firstObservedAt: date.addingTimeInterval(-11 * 86_400),
+                              lastObservedAt: date.addingTimeInterval(-4 * 86_400),
+                              lastObservedUsedPercent: 85, end: .natural),
+            ArchivedQuotaWeek(firstObservedAt: date.addingTimeInterval(-4 * 86_400),
+                              lastObservedAt: date, lastObservedUsedPercent: 0, end: nil)
+        ]
+        return result
+    }()
     static let previewSixFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged), (40, .gap), (93, .natural), (66, .natural)],
-        currentUsed: 36, pending: false)
+        currentUsed: 42, pending: false)
     static let previewLongFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: Array(repeating: (72, .natural), count: 24),
-        currentUsed: 36, pending: false)
+        currentUsed: 42, pending: false)
     /// 短历史（3 个已结束 + 当前，共 4 轮 < 6 轮）：验证不足一轮屏时卡片保持固定高度。
     static let previewShortFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged), (40, .gap)],
-        currentUsed: 36, pending: false)
+        currentUsed: 42, pending: false)
 
-    /// 截图中当前轮与面板的 7 天余量和重置时刻使用同一组演示值。
-    static func previewTightFixture(reset: Date, currentUsed: Double = 90) -> Self {
-        makePreviewFixture(closed: [(48, .natural), (72, .windowChanged), (100, .natural),
-                                    (61, .natural), (85, .natural)],
-                           currentUsed: currentUsed, pending: false, base: reset.addingTimeInterval(-7 * 86_400))
-    }
     static let previewCrossYearFixture: QuotaCycleSnapshot = makePreviewFixture(
-        closed: [(81, .natural), (72, .windowChanged)], currentUsed: 36, pending: false,
+        closed: [(81, .natural), (72, .windowChanged)], currentUsed: 42, pending: false,
         base: Date(timeIntervalSince1970: 1_767_312_000)) // 2026-01-02 UTC，各时区的当前轮均落在一月
     static let previewLoadFailedFixture = QuotaCycleSnapshot(
         loaded: false, closed: [], current: nil,
@@ -459,7 +481,7 @@ struct QuotaCycleSnapshot: Equatable {
     /// 当前轮次带未确认窗口变化候选：详情显示「窗口变化待确认」，不产生新历史柱。
     static let previewPendingFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged)],
-        currentUsed: 36, pending: true)
+        currentUsed: 42, pending: true)
     static let previewCorrectionFixture: QuotaCycleSnapshot = makePreviewFixture(
         closed: [(81, .natural), (72, .windowChanged)],
         currentUsed: 72, pending: true, correction: true)
@@ -468,6 +490,26 @@ struct QuotaCycleSnapshot: Equatable {
         loaded: true, closed: [], current: nil,
         pendingTransition: nil, persistenceFailed: false)
 
+    // 展示样例采用连续包月的 30 天周期。正式历史只认观测到的重置边界。
+    private static let previewPeriod: TimeInterval = 30 * 86_400
+
+    /// Align the synthetic chart once, after preview options set the header.
+    /// Never call from production. Pending candidates retain the last confirmed use.
+    func alignedToMonthlyReset(_ reset: Date?, used: Double?) -> Self {
+        guard let current, let reset else { return self }
+        let ratio = used.flatMap { (0...1).contains($0) ? $0 * 100 : nil }
+        let use = pendingTransition == nil ? ratio ?? current.lastObservedUsedPercent
+                                          : current.lastObservedUsedPercent
+        var result = Self.makePreviewFixture(
+            closed: closed.compactMap { record in record.end.map { (record.lastObservedUsedPercent, $0) } },
+            currentUsed: use, pending: pendingTransition != nil,
+            correction: pendingTransition?.isProportionFix ?? false,
+            base: reset.addingTimeInterval(-Self.previewPeriod))
+        result.persistenceFailed = persistenceFailed
+        result.archivedWeeks = archivedWeeks
+        return result
+    }
+
     private static func makePreviewFixture(
         closed usedEnds: [(used: Double, end: QuotaCycleEnd)],
         currentUsed: Double?,
@@ -475,7 +517,6 @@ struct QuotaCycleSnapshot: Equatable {
         correction: Bool = false,
         base: Date = Date(timeIntervalSince1970: 1_763_000_000)
     ) -> QuotaCycleSnapshot {
-        let day: TimeInterval = 24 * 60 * 60
         func evidence(_ requestOffset: Double, _ used: Double,
                       _ resetOffset: Double) -> QuotaObservation {
             QuotaObservation(
@@ -486,50 +527,48 @@ struct QuotaCycleSnapshot: Equatable {
         }
         var closed: [QuotaCycleRecord] = []
         for (index, entry) in usedEnds.enumerated() {
-            // 由旧到新：最早一轮在 -count 周，最新一轮在 -1 周。
-            let cycleBack = index - usedEnds.count
-            let reset = base.addingTimeInterval(Double(cycleBack) * 7 * day)
-            let boundaryOffset = Double(cycleBack + 1) * 7 * day
-                + (entry.end == .gap ? 3600 : 240)
-            let first = evidence(reset.timeIntervalSince(base) - 6 * day,
-                                 entry.used, reset.timeIntervalSince(base))
-            let last = evidence(boundaryOffset - 120, entry.used,
-                                reset.timeIntervalSince(base))
+            let startOffset = Double(index - usedEnds.count) * previewPeriod
+            let endOffset = startOffset + previewPeriod
+            let first = evidence(startOffset, entry.used, endOffset)
+            let last = evidence(endOffset - 120, entry.used, endOffset)
             closed.append(QuotaCycleRecord(
                 id: UUID(),
-                startKind: .inferred,
-                inferredStartAt: reset.addingTimeInterval(-7 * day),
+                startKind: .observedTransition,
+                startedAt: base.addingTimeInterval(startOffset),
                 firstObservedAt: first.observedAt,
-                expectedResetAt: reset,
+                expectedResetAt: last.resetAt,
                 lastObservedAt: last.observedAt,
                 lastObservedUsedPercent: entry.used,
                 boundaryLower: last.observedAt,
-                boundaryUpper: base.addingTimeInterval(boundaryOffset),
+                boundaryUpper: base.addingTimeInterval(endOffset + (entry.end == .gap ? 3600 : 30)),
                 end: entry.end,
-                incomplete: true,
+                incomplete: false,
                 evidence: [first, last]))
         }
         var current: QuotaCycleRecord?
         var pendingTransition: PendingQuotaTransition?
         if let currentUsed {
-            let currentReset = base.addingTimeInterval(7 * day)
+            let first = evidence(-60, currentUsed, previewPeriod)
+            // The first sample after an upgrade has no observed monthly boundary.
+            let firstMonth = closed.isEmpty && !pending
             current = QuotaCycleRecord(
                 id: UUID(),
-                startKind: .inferred,
-                inferredStartAt: currentReset.addingTimeInterval(-7 * day),
-                firstObservedAt: evidence(-6 * day, currentUsed, 7 * day).observedAt,
-                expectedResetAt: currentReset,
-                lastObservedAt: evidence(-3600, currentUsed, 7 * day).observedAt,
+                startKind: firstMonth ? .firstObservation : .observedTransition,
+                startedAt: firstMonth ? nil : base,
+                firstObservedAt: first.observedAt,
+                expectedResetAt: first.resetAt,
+                lastObservedAt: first.observedAt,
                 lastObservedUsedPercent: currentUsed,
                 boundaryLower: nil,
                 boundaryUpper: nil,
                 end: nil,
-                incomplete: true,
-                evidence: [evidence(-3600, currentUsed, 7 * day)])
+                incomplete: firstMonth,
+                evidence: [first])
             if pending, let current {
                 pendingTransition = PendingQuotaTransition(
                     previousCycleID: current.id,
-                    firstNewWindowSample: correction ? evidence(-1200, 70, 7 * day) : evidence(-1200, 3, 14 * day),
+                    firstNewWindowSample: correction ? evidence(3700, 70, previewPeriod)
+                        : evidence(3700, 3, 2 * previewPeriod),
                     reason: .windowChanged,
                     awaitingConfirmation: true,
                     isProportionFix: correction)

@@ -21,6 +21,11 @@ enum UsageNumber {
         used.map { max(0, min(1, 1 - $0)) }
     }
 
+    static func remaining(_ used: Double?, reset: Date?, now: Date) -> Double? {
+        if let reset, reset <= now { return nil }
+        return remaining(used)
+    }
+
     static func unitRatio(_ value: Any?) -> Double? {
         guard let number = finite(value), (0...1).contains(number) else { return nil }
         return number
@@ -114,26 +119,8 @@ enum DataFreshness {
     }
 }
 
-/// 月度备援收尾合并与新鲜度更新（纯函数，--self-test 覆盖）。
-/// 当月度正源失败（含 code 回调晚到的竞态）或无网页登录态，而本轮 code 响应带回
-/// `limit_month_total` 备援时，先补位月度值并清除 monthError，再推进 lastMonthSuccessAt——
-/// 避免 UI 展示备援数值的同时成功时间停滞、10 分钟后误标过期。
-enum MonthFallbackPolicy {
-    static func resolve(_ data: inout UsageData, previousSuccessAt: Date?, at completedAt: Date) -> Date? {
-        if data.monthUsed != nil {
-            // 正源成功时，无论两路回调的先后顺序都不保留备援标记。
-            data.monthUsedFallback = nil
-            data.monthResetFallback = nil
-        } else if let fallbackUsed = data.monthUsedFallback {
-            data.monthUsed = fallbackUsed
-            data.monthReset = data.monthResetFallback
-            data.monthError = nil
-        }
-        return DataFreshness.updated(previousSuccessAt,
-                                     succeeded: data.monthError == nil && data.monthUsed != nil,
-                                     at: completedAt)
-    }
-}
+/// Code 返回共享月度，Web 只在当轮 Code 缺少有效月度时补位。
+enum MonthlySource: String { case code, web }
 
 /// 日图覆盖口径：有记录的日期恒为已覆盖；缺键日只有在首轮扫描完成、本轮无失败来源
 /// 且无个别文件失败时才可证为真实 0，否则缺失占位（数据不足），绝不补零伪装趋势。
@@ -339,10 +326,11 @@ struct UsageData {
     var fiveHourError: String?
     var sevenDayError: String?
     var monthError: String?
-    // 月度备援：code 接口新格式 usages.limit_month_total（0..1）。GetSubscription 挂起/失败时
-    // 用它兜底本轮月度值；仅在慢轮月度失败且备援存在时被消费，不单独直读渲染。
-    var monthUsedFallback: Double? // 0..1
-    var monthResetFallback: Date?  // 备援重置时间（新格式 reset_time 可缺省）
+    var monthSource: MonthlySource?
+    // 会员响应与最终选用的月度额度来源相互独立。成功但无套餐时清除上次的名称。
+    fileprivate(set) var subscriptionRead = false
+    private(set) var lastCodeMonthReset: Date?  // 校验连续多次 Web 备援时保留 Code 确认的截止点
+    var monthObservedAt: Date?   // 额度响应到达时间，不能被本机扫描或其他接口完成时间覆盖
     var workTokensError: String?   // Work 会话目录已安装但不可读（保留旧值、不推进成功时间）
     var cliTokensError: String?    // API 客户端部分或全部不可读（失败来源保留旧值）
     /// 个别会话文件读取失败数：不置错误、推进成功时间，但覆盖不完全（缺键日不证零、比较数据不足）
@@ -358,8 +346,7 @@ struct UsageData {
     var scanCompleted: Bool = false
 
     var hasCompleteQuota: Bool {
-        fiveHourUsed != nil && sevenDayUsed != nil && monthUsed != nil &&
-            fiveHourError == nil && sevenDayError == nil && monthError == nil
+        fiveHourUsed != nil && monthUsed != nil && fiveHourError == nil && monthError == nil
     }
 
     mutating func applyStatistics(_ d: TokenAggregator.BothStats) {
@@ -373,26 +360,106 @@ struct UsageData {
         fiveHourUsed = nil; fiveHourReset = nil; fiveHourError = nil
         sevenDayUsed = nil; sevenDayReset = nil; sevenDayError = nil
         monthUsed = nil; monthReset = nil; monthError = nil
-        monthUsedFallback = nil; monthResetFallback = nil
-        planName = nil; accountName = nil; accountPhone = nil
+        monthSource = nil; monthObservedAt = nil; lastCodeMonthReset = nil
+        subscriptionRead = false; planName = nil; accountName = nil; accountPhone = nil
     }
 
-    mutating func applyCodeUsage(_ result: UsageData) {
+    /// 对同一轮的 Code / Web 响应归并。月度用量、重置时间和采样时刻始终取自同一个来源。
+    mutating func applyCodeUsage(_ result: UsageData, at observedAt: Date = Date()) {
         fiveHourUsed = result.fiveHourUsed
         fiveHourReset = result.fiveHourReset
         fiveHourError = result.fiveHourError
         sevenDayUsed = result.sevenDayUsed
         sevenDayReset = result.sevenDayReset
         sevenDayError = result.sevenDayError
-        monthUsedFallback = result.monthUsedFallback
-        monthResetFallback = result.monthResetFallback
+        mergeMonth(result, source: .code, at: observedAt)
     }
 
-    mutating func applyMonthUsage(_ result: UsageData) {
+    mutating func applyMonthUsage(_ result: UsageData, at observedAt: Date = Date()) {
+        subscriptionRead = result.subscriptionRead || result.monthError == nil || result.planName != nil
+        planName = result.planName
+        mergeMonth(result, source: .web, at: observedAt)
+    }
+
+    mutating func acceptSubscription(_ round: UsageData, signedIn: Bool) {
+        if !signedIn || round.subscriptionRead { planName = signedIn ? round.planName : nil }
+    }
+
+    /// 缺截止时间仍可展示比例。已到期的响应只能提示等待，不能抢占另一个有效来源。
+    private mutating func mergeMonth(_ result: UsageData, source: MonthlySource, at observed: Date) {
+        let elapsed = result.monthReset.map { $0 <= observed } ?? false
+        if source == .code, let reset = result.monthReset, reset > observed {
+            // 本轮即使比例非法，仍可用服务端明确给出的未来截止点排除错期的会员余额。
+            // 只有接纳有效 Code 读数时才会把它写入跨轮校验的状态。
+            lastCodeMonthReset = reset
+            if monthSource == .web, !Self.samePeriod(monthReset, reset) {
+                monthSource = nil; monthUsed = nil; monthReset = nil; monthObservedAt = nil
+                monthError = "月度重置时间不一致"
+            }
+        }
+        guard !elapsed, result.monthError == nil,
+              let used = result.monthUsed, (0...1).contains(used) else {
+            if monthSource == nil {
+                if elapsed { monthReset = result.monthReset }
+                // 等待重置优先。两端都失败时固定展示会员接口的登录/网络提示，不受返回顺序影响。
+                if monthReset != nil {
+                    monthError = QuotaOverview.awaitingReset
+                } else if source == .web || monthError == nil {
+                    monthError = result.monthError ?? "未返回月度总额"
+                }
+            }
+            return
+        }
+        if source == .web {
+            if monthSource == .code, monthReset.map({ $0 > observed }) ?? true { return }
+            if let reset = lastCodeMonthReset, reset > observed, !Self.samePeriod(result.monthReset, reset) {
+                monthError = "月度重置时间不一致"
+                return
+            }
+        }
+        setMonth(result, source: source, at: observed)
+    }
+
+    private static func samePeriod(_ web: Date?, _ code: Date) -> Bool {
+        web.map { abs($0.timeIntervalSince(code)) <= 2 } ?? false
+    }
+
+    private mutating func setMonth(_ result: UsageData, source: MonthlySource, at observedAt: Date) {
         monthUsed = result.monthUsed
         monthReset = result.monthReset
-        monthError = result.monthError
-        planName = result.planName
+        monthError = nil
+        if source == .code, let reset = monthReset { lastCodeMonthReset = reset }
+        monthSource = source
+        monthObservedAt = observedAt
+    }
+
+    /// 只接受本轮新额度。快轮缺月度时允许已确认的 Web 备援等到下个慢轮，不刷新其成功时间。
+    mutating func acceptMonth(_ round: UsageData, includeWeb: Bool) {
+        if let source = round.monthSource, let observed = round.monthObservedAt {
+            if source == .web {
+                guard includeWeb else { return }
+                if let reset = lastCodeMonthReset, reset > observed, !Self.samePeriod(round.monthReset, reset) {
+                    monthError = "月度重置时间不一致"
+                    return
+                }
+            }
+            setMonth(round, source: source, at: observed)
+        } else if !includeWeb && monthSource == .web {
+            if let reset = round.lastCodeMonthReset, !Self.samePeriod(monthReset, reset) {
+                monthError = "月度重置时间不一致"
+            }
+        } else {
+            monthError = round.monthError
+            if monthUsed == nil { monthReset = round.monthReset }
+        }
+    }
+
+    /// 额度和历史异步到达。新鲜、同周期且数值相符的 Code 观测无需在每轮轮询时闪回「上次记录」。
+    func matchesMonthlyRecord(_ record: QuotaCycleRecord?, freshSince: Date) -> Bool {
+        guard let record, monthSource == .code, monthError == nil,
+              let observed = monthObservedAt, observed >= freshSince, record.lastObservedAt >= freshSince,
+              let reset = monthReset, let used = monthUsed else { return false }
+        return record.matchesReset(reset) && abs(record.lastObservedUsedPercent - used * 100) < 1e-9
     }
 }
 
@@ -1989,12 +2056,8 @@ enum Fetcher {
         }
     }
 
-    /// 5 小时 + 7 天窗口：kimi-code 用量接口
-    ///
-    /// 2026-11-19 服务端迁移为新格式：usages 字典（limit_5h / limit_7d / limit_month_*），
-    /// used_ratio 接受数字或数字字符串（0...1），reset_time 为可选 ISO 串，任意键可缺省
-    /// （迁移期只回 limit_5h/limit_7d 且值为 0）。usages 键不存在时回落旧格式解析，
-    /// 服务端回滚也不受影响；两分支互斥，旧分支错误不会覆盖新分支结果。
+    /// 个人版的两个限制是滚动 5 小时和共享月度。旧 usage 即使返回 100/100
+    /// 也没有周期标识，不能据此补周额度。仅显式 limit_7d 可提供额外的企业周窗。
     static func parseCodeUsagePayload(_ obj: [String: Any]) -> UsageData {
         if let usages = obj["usages"] as? [String: Any] {
             var result = UsageData()
@@ -2004,36 +2067,31 @@ enum Fetcher {
                 guard let entry = usages[key] as? [String: Any] else {
                     return (nil, nil, usages[key] != nil ? "invalid" : "missing")
                 }
+                let reset = ISO.parse(entry["reset_time"] as? String)
                 guard let valid = UsageNumber.unitRatio(entry["used_ratio"]) else {
-                    return (nil, nil, "invalid")
+                    return (nil, key == "limit_month_total" ? reset : nil, "invalid")
                 }
-                return (valid, ISO.parse(entry["reset_time"] as? String), nil)
+                return (valid, reset, nil)
             }
             let five = window("limit_5h")
             if let used = five.used { result.fiveHourUsed = used; result.fiveHourReset = five.reset }
             else { result.fiveHourError = five.error == "missing" ? "missing 5H window" : "invalid 5H usage limit/used/remaining" }
             let seven = window("limit_7d")
-            if let used = seven.used { result.sevenDayUsed = used; result.sevenDayReset = seven.reset }
-            else { result.sevenDayError = "missing or invalid 7D usage limit/remaining" }
-            // 月度备援：可选键，缺省或非法都不报错（月度正源另有 GetSubscription），仅承载可用值
-            if let entry = usages["limit_month_total"] as? [String: Any],
-               let valid = UsageNumber.unitRatio(entry["used_ratio"]) {
-                result.monthUsedFallback = valid
-                result.monthResetFallback = ISO.parse(entry["reset_time"] as? String)
+            result.sevenDayUsed = seven.used
+            result.sevenDayReset = seven.reset
+            if seven.error == "invalid" { result.sevenDayError = "invalid 7D used_ratio" }
+            // limit_month_code 不能代替所有会员功能共享的总额。
+            let month = window("limit_month_total")
+            result.monthUsed = month.used
+            result.monthReset = month.reset
+            if let error = month.error {
+                result.monthError = error == "missing" ? "未返回月度总额" : "月度比例无效"
             }
             return result
         }
         var result = UsageData()
-        if let usage = obj["usage"] as? [String: Any],
-           let limit = UsageNumber.finite(usage["limit"]), limit > 0,
-           let remaining = UsageNumber.finite(usage["remaining"]), remaining >= 0,
-           remaining <= limit {
-            result.sevenDayUsed = (limit - remaining) / limit
-            result.sevenDayReset = ISO.parse(usage["resetTime"] as? String)
-        } else {
-            result.sevenDayError = "missing or invalid 7D usage limit/remaining"
-        }
-
+        result.monthError = "未返回月度总额"
+        // 旧格式的 limits 只识别有明确时长的 5 小时窗口。
         var sawFiveHour = false
         if let limits = obj["limits"] as? [Any] {
             for case let entry as [String: Any] in limits {
@@ -2070,7 +2128,7 @@ enum Fetcher {
     static func fetchCodeUsage(apiKey: String, completion: @escaping (UsageData) -> Void) {
         var result = UsageData()
         guard let url = URL(string: "https://api.kimi.com/coding/v1/usages") else {
-            result.fiveHourError = "bad url"; result.sevenDayError = "bad url"
+            result.fiveHourError = "bad url"; result.monthError = "bad url"
             completion(result); return
         }
         var req = URLRequest(url: url, timeoutInterval: 15)
@@ -2082,18 +2140,18 @@ enum Fetcher {
             // 先看 HTTP 状态码再解析：网关 5xx 返回 HTML 时也能报出真实状态码而非 "bad response"
             if let err = err {
                 result.fiveHourError = err.localizedDescription
-                result.sevenDayError = err.localizedDescription
+                result.monthError = err.localizedDescription
                 return
             }
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 result.fiveHourError = "HTTP \(http.statusCode)"
-                result.sevenDayError = "HTTP \(http.statusCode)"
+                result.monthError = "HTTP \(http.statusCode)"
                 return
             }
             guard let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 result.fiveHourError = "bad response"
-                result.sevenDayError = "bad response"
+                result.monthError = "bad response"
                 return
             }
             result = parseCodeUsagePayload(obj)
@@ -2103,6 +2161,7 @@ enum Fetcher {
     /// 本月总额度：Kimi 订阅接口（OMNI 余额）+ 套餐名（与 GLM/Codex 面板标题同款逻辑）
     static func parseMonthUsagePayload(_ obj: [String: Any]) -> UsageData {
         var result = UsageData()
+        result.subscriptionRead = obj["balances"] is [Any] || obj["subscription"] != nil
         if let balances = obj["balances"] as? [Any],
            let balance = balances.lazy.compactMap({ $0 as? [String: Any] }).first(where: { ($0["feature"] as? String) == "FEATURE_OMNI" }) {
             result.monthUsed = UsageNumber.unitRatio(balance["amountUsedRatio"])
@@ -2112,7 +2171,8 @@ enum Fetcher {
             result.monthError = "no omni balance"
         }
         if let goods = (obj["subscription"] as? [String: Any])?["goods"] as? [String: Any],
-           let title = goods["title"] as? String, !title.isEmpty {
+           let title = (goods["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
             result.planName = title
         }
         return result
@@ -2228,11 +2288,12 @@ enum StackImage {
         let value: String
         let remaining: Int?
 
-        static func quota(label: String, used: Double?, stale: Bool, reset: Date?, now: Date) -> Line {
+        static func quota(label: String, used: Double?, stale: Bool, reset: Date?, now: Date,
+                          error: String? = nil) -> Line {
             let elapsed = resetElapsed(reset, now: now)
             // reset 已到时，上次剩余比例不再代表当前窗口，绝不能继续显示旧百分比。
-            let remaining = elapsed ? nil : UsageNumber.remaining(used)
-            return Line(label: stale || elapsed ? "⚠ " + label : label,
+            let remaining = UsageNumber.remaining(used, reset: reset, now: now)
+            return Line(label: stale || elapsed || error != nil ? "⚠ " + label : label,
                         value: Fmt.quotaPct(remaining),
                         remaining: Fmt.quotaTierPercent(remaining))
         }
@@ -2294,16 +2355,24 @@ enum StackImage {
 // MARK: - 格式化
 
 enum Fmt {
+    /// 消除按 used 和按 usedPercent 换算在半个百分点处的浮点尾差。
+    private static func normalizedPercent(_ ratio: Double) -> Double {
+        (ratio * 100 * 1e9).rounded() / 1e9
+    }
     static func quotaTierPercent(_ ratio: Double?) -> Int? {
         guard let ratio, ratio.isFinite, (0...1).contains(ratio) else { return nil }
-        let rounded = Int((ratio * 100).rounded(.toNearestOrEven))
+        let rounded = Int(normalizedPercent(ratio).rounded(.toNearestOrEven))
         return rounded == 20 && QuotaOverview.belowWarningThreshold(ratio) ? 19 : rounded
     }
+    /// 额度读数和历史共用，保留端点和低量警示。
     static func quotaPct(_ ratio: Double?) -> String {
-        if let ratio, QuotaOverview.belowWarningThreshold(ratio), (ratio * 100).rounded(.toNearestOrEven) == 20 {
-            return "<20%"
-        }
-        return pct(ratio)
+        guard let ratio, (0...1).contains(ratio) else { return "--" }
+        let percent = normalizedPercent(ratio)
+        if ratio > 0 && percent < 1 { return "<1%" }
+        if ratio < 1 && percent >= 99.5 { return ">99%" }
+        let rounded = Int(percent.rounded(.toNearestOrEven))
+        if rounded == 20 && QuotaOverview.belowWarningThreshold(ratio) { return "<20%" }
+        return "\(rounded)%"
     }
     static func pct(_ v: Double?) -> String {
         guard let v = v else { return "--" }
@@ -2799,15 +2868,17 @@ struct UsagePanelModel: Equatable {
 
         var comparison: QuotaOverview.Comparison? {
             QuotaOverview.comparison(remainingRatio: remainingRatio, pace: pace,
-                duration: windowDuration,
+                duration: pace?.subscriptionDuration ?? windowDuration,
                 resetElapsed: resetPresentation?.phase == .elapsed,
                 degraded: notices.contains { $0.level != .info })
         }
 
         var allowanceHelp: String {
-            let detail = comparison?.detail ?? "匀速估算暂不可用"
-            return resetOriginalText + "\n" + detail
-                + "\n按整轮时长和剩余额度匀速折算，实际可用时长取决于使用速度。"
+            guard let detail = comparison?.detail else { return resetOriginalText + "\n匀速估算暂不可用" }
+            let basis = windowDuration == QuotaPace.monthDuration
+                ? (pace?.subscriptionDuration == nil ? "按 30 天估算" : "按本期实际订阅时长折算")
+                : "按整轮时长和剩余额度匀速折算"
+            return resetOriginalText + "\n" + detail + "\n" + basis + "，实际可用时长取决于使用速度。"
         }
     }
     struct TokenModel: Equatable {
@@ -3009,21 +3080,22 @@ struct UsagePanelModel: Equatable {
     var brief: BriefSection      // 每日趋势 · 本机：近 30 天日图 + 较昨日/较前 7 天
     var tools: ToolsSection      // 工具明细：逐来源占比
     var cache: CacheSection = CacheSection(periods: [])   // 缓存命中：三窗口预计算行（分子分母同源装配）
-    var history: QuotaCycleSnapshot   // 额度周期回顾：typed 快照，视图不读磁盘/网络/凭据
+    var history: QuotaCycleSnapshot   // 月度额度回顾：typed 快照，视图不读磁盘/网络/凭据
+    var historyLastRecordOnly = false
     var historyResetElapsed = false   // 只比较跨过重置点的状态变化，不让时钟使每次面板刷新都重建。
     var notices: [Notice]
     var version: String
     var refreshItem: NSMenuItem
-    /// 底栏单行化（2026-11-22）：quotaLastOKText = 7 天额度成功时间展示文案（HH:mm），
+    /// 底栏单行化（2026-11-22）：quotaLastOKText = 5 小时额度成功时间展示文案（HH:mm），
     /// 空串 = 无数据（底栏显示「—」）；refreshInFlight 仅手动刷新在飞为 true，
-    /// 自动 10s 轮询不置位；sevenDayErrorLine = 7 天额度失败行（含「最后成功」原文，
+    /// 自动 10s 轮询不置位；fiveHourErrorLine = 5 小时额度失败行（含「最后成功」原文，
     /// 与额度卡 notice 同源），nil = 无失败。
     var quotaLastOKText: String = ""
     /// 手动操作实际在飞：从首次点击起立即为 true，用于防重入和完成回执。
     var refreshInFlight: Bool = false
     /// 约 0.2 秒后才为 true；底栏仅据此切换“刷新中…”，快速完成不闪屏。
     var refreshBusyVisible: Bool = false
-    var sevenDayErrorLine: String?
+    var fiveHourErrorLine: String?
     var loginRequired = false
     var scanningLocalUsage = false
 
@@ -3058,12 +3130,13 @@ struct UsagePanelModel: Equatable {
             && lhs.cache == rhs.cache
             && lhs.history == rhs.history
             && lhs.historyResetElapsed == rhs.historyResetElapsed
+            && lhs.historyLastRecordOnly == rhs.historyLastRecordOnly
             && lhs.notices == rhs.notices
             && lhs.version == rhs.version
             && lhs.quotaLastOKText == rhs.quotaLastOKText
             && lhs.refreshInFlight == rhs.refreshInFlight
             && lhs.refreshBusyVisible == rhs.refreshBusyVisible
-            && lhs.sevenDayErrorLine == rhs.sevenDayErrorLine
+            && lhs.fiveHourErrorLine == rhs.fiveHourErrorLine
             && lhs.loginRequired == rhs.loginRequired
             && lhs.scanningLocalUsage == rhs.scanningLocalUsage
     }
@@ -3988,7 +4061,7 @@ final class QuotaWindowView: NSView {
     var resetLabelForTest: NSTextField { resetLabel }
 }
 
-/// 三个额度窗口与各自异常状态组成一张完整卡片；每窗上行为标题/余量/重置，下行为全宽进度条。
+/// 当前套餐的额度窗口与各自异常状态组成一张完整卡片；每窗上行为标题/余量/重置，下行为全宽进度条。
 final class QuotaSectionView: PanelCardView {
     /// 手动刷新反馈只短暂强调实际变动的读数，不改变字体或行高。
     func highlightChange(_ title: String) {
@@ -4051,7 +4124,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var historyExpanded: Bool {
         panelLayout.isExpanded(.history) && !(usesMoon && panelLayout.useMoonHistoryDefault)
     }
-    /// 额度周期回顾浏览状态：页锚点/固定选择/浏览窗口都在控制器，视图每次重建即销毁，
+    /// 月度额度回顾浏览状态：页锚点/固定选择/浏览窗口都在控制器，视图每次重建即销毁，
     /// 不能藏视图里。关闭重开与刷新保留本进程状态；重启进程回到默认（最新页、默认选择）；
     /// 凭据作用域切换由 AppDelegate 调 resetQuotaHistoryBrowsing() 整体重置。
     private var quotaBrowser = QuotaCycleBrowser()
@@ -4112,7 +4185,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         usesMoon && !showingCardSettings && updateConfirmation == nil
     }
     fileprivate var showingMoonSummary: Bool { showingMoonContent && (!moonDetails || presentedByHover) }
-    /// 额度不可见且无错误详情入口时，底栏仍是查看 7 天失败原因的入口。
+    /// 额度不可见且无错误详情入口时，底栏仍是查看 5 小时失败原因的入口。
     fileprivate var showsMoonFailureDetails: Bool {
         guard showingMoonContent else { return false }
         return displayedFailures.count > 1 || (visiblePanelCards.contains(.quota) && model?.quotaPlaceholder == nil)
@@ -4485,7 +4558,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         case .quota: return old.quotas == new.quotas && old.loginRequired == new.loginRequired
         case .usage: return old.usage == new.usage
         case .brief: return old.brief == new.brief && old.scanningLocalUsage == new.scanningLocalUsage
-        case .history: return old.history == new.history && old.historyResetElapsed == new.historyResetElapsed
+        case .history:
+            return old.history == new.history && old.historyResetElapsed == new.historyResetElapsed
+                && old.historyLastRecordOnly == new.historyLastRecordOnly
         case .tools: return old.tools == new.tools
         case .cache: return old.cache == new.cache
         }
@@ -4505,7 +4580,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 PanelUI.addFullWidth(PanelUI.label(prompt, size: 12, color: .secondaryLabelColor), to: content)
                 return PanelCardView(containing: content)
             }
-            if usesMoon, [QuotaPace.fiveHourDuration, QuotaPace.sevenDayDuration, QuotaPace.monthDuration]
+            if usesMoon, [QuotaPace.fiveHourDuration, QuotaPace.monthDuration]
                 .allSatisfy({ duration in model.quotas.contains { $0.windowDuration == duration } }) {
                 return MoonQuotaSection(quotas: model.quotas, pinned: moonPinned) { [weak self] in self?.moonPinned = $0 }
             }
@@ -4930,7 +5005,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc private func toggleCache() { toggleCard(.cache) }
     @objc private func toggleHistory() { toggleCard(.history) }
 
-    // MARK: 额度周期回顾：浏览状态与交互（状态在控制器，视图无重建即可销毁）
+    // MARK: 月度额度回顾：浏览状态与交互（状态在控制器，视图无重建即可销毁）
 
     /// 凭据作用域切换（AppDelegate 代际递增处调用）：清空页锚点、固定选择与浏览窗口。
     /// 重启进程不经过这里——新控制器自带默认状态，天然回到最新页。
@@ -4946,7 +5021,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     var quotaBrowserForTest: QuotaCycleBrowser { quotaBrowser }
 
     private func makeQuotaHistoryView(model: UsagePanelModel) -> QuotaCycleHistorySectionView {
-        let items = QuotaCyclePresentation.items(from: model.history, resetElapsed: model.historyResetElapsed)
+        let items = QuotaCyclePresentation.items(from: model.history, resetElapsed: model.historyResetElapsed,
+                                                 lastRecordOnly: model.historyLastRecordOnly)
         let chronologicalIDs = items.map(\.id)
         if chronologicalIDs != quotaHistoryRecordIDs {
             // 刷新带来新轮次：只在固定选择存在时把页锚点跟过去保证可见，否则保持当前页。
@@ -5643,14 +5719,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let storedBefore = UserDefaults.standard.data(forKey: defaultsKey)
         func cardTitleSequence() -> [String] {
             stack.arrangedSubviews.map { row in
-                if let lunar = row as? MoonQuotaSection, lunar.readings.count == 3 {
+                if let lunar = row as? MoonQuotaSection, lunar.readings.count == 2 {
                     return KimiPanelCardID.quota.title
                 }
                 if row is MoonDetailSection, descendants(row).contains(where: {
                     $0.identifier?.rawValue == "kimi-heading-\(KimiPanelCardID.brief.title)"
                 }) { return KimiPanelCardID.brief.title }
                 return descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
-                    .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
+                    .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "月度额度回顾", "工具明细", "缓存命中"].contains($0) }
             }.compactMap { $0 }
         }
         func editorButton(in view: NSView, _ identifier: String) -> NSButton? {
@@ -5682,7 +5758,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
               && editor.layout.visibleOrder(moon: usesMoon) == expected.filter({ $0 != .tools }) else {
             return fail("tools toggle changed other cards")
         }
-        // 真实上移：额度周期回顾上移一格
+        // 真实上移：月度额度回顾上移一格
         guard let historyUp = editorButton(in: editor, "CardMoveUp.history") else {
             return fail("history move-up button missing")
         }
@@ -5744,7 +5820,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return true
     }
 
-    /// 额度周期回顾几何守门（--visual-preview-test / --visual-preview-quota-geometry）：
+    /// 月度额度回顾几何守门（--visual-preview-test / --visual-preview-quota-geometry）：
     /// 卡片位于每日趋势 · 本机之后、工具明细之前；六组单槽不重叠且不越出画布；详情固定高度。
     /// 直接读已布局的真实 Popover 内容，不用文字存在冒充几何通过。
     func verifyQuotaHistoryGeometryForPreview() -> Bool {
@@ -5763,12 +5839,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 $0.identifier?.rawValue == "kimi-heading-\(KimiPanelCardID.brief.title)"
             }) { return KimiPanelCardID.brief.title }
             return descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
-                .first { ["本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细"].contains($0) }
+                .first { ["本机用量", "每日趋势 · 本机", "月度额度回顾", "工具明细"].contains($0) }
         }
         // 注意保持原行索引：无标题行（更新按钮等）不参与 compact，索引必须落在 rows 上。
         let titled = rows.enumerated().compactMap { index, row in rowTitle(row).map { (index, $0) } }
         guard let brief = titled.first(where: { $0.1 == "每日趋势 · 本机" })?.0,
-              let history = titled.first(where: { $0.1 == "额度周期回顾" })?.0,
+              let history = titled.first(where: { $0.1 == "月度额度回顾" })?.0,
               let tools = titled.first(where: { $0.1 == "工具明细" })?.0,
               brief < history, history < tools else {
             return fail("card order wrong: \(titled.map(\.1))")
@@ -5787,7 +5863,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         canvas.layoutSubtreeIfNeeded()
         let groups = canvas.groupFramesForTest
         let expectedItems = QuotaCyclePresentation.items(from: model?.history ?? .inactive,
-            resetElapsed: model?.historyResetElapsed ?? false)
+            resetElapsed: model?.historyResetElapsed ?? false, lastRecordOnly: model?.historyLastRecordOnly ?? false)
         guard !expectedItems.isEmpty else { return fail("history fixture has no records") }
         guard groups.count == min(QuotaCyclePresentation.pageSize, expectedItems.count) else {
             return fail("expected \(min(QuotaCyclePresentation.pageSize, expectedItems.count)) groups, got \(groups.count)")
@@ -5857,7 +5933,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return true
     }
 
-    /// 三窗口匀速参考原生几何守门。只读当前固定预览模型和真实 Popover 视图树，
+    /// 双窗口匀速参考原生几何守门。只读当前固定预览模型和真实 Popover 视图树，
     /// 不访问真实凭据、额度接口、扫描状态或 UserDefaults。
     func verifyQuotaPaceGeometryForPreview() -> Bool {
         func fail(_ message: String) -> Bool {
@@ -5867,7 +5943,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         func descendants(_ view: NSView) -> [NSView] {
             [view] + view.subviews.flatMap { descendants($0) }
         }
-        guard isOpen, let model, model.quotas.count == 3 else { return fail("three-window fixture missing") }
+        guard isOpen, let model, model.quotas.map(\.title) == ["5 小时", "月度"] else { return fail("dual-window fixture missing") }
         contentController.view.layoutSubtreeIfNeeded()
         stack.layoutSubtreeIfNeeded()
         guard let card = descendants(stack).compactMap({ $0 as? QuotaSectionView }).first else {
@@ -5903,7 +5979,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         let progressViews = descendants(card).compactMap { $0 as? QuotaProgressView }
         let quotaRows = descendants(card).compactMap { $0 as? QuotaWindowView }
-        guard progressViews.count == 3, quotaRows.count == 3 else { return fail("missing quota rows") }
+        guard progressViews.count == 2, quotaRows.count == 2 else { return fail("missing quota rows") }
         card.layoutSubtreeIfNeeded()
         let valueEdges = quotaRows.map { $0.remainingLabel.convert($0.remainingLabel.bounds, to: card).maxX }
         guard valueEdges.allSatisfy({ abs($0 - valueEdges[0]) < 0.5 }),
@@ -5994,9 +6070,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         if args.contains("--visual-preview-quota-pace") {
             guard model.quotas[0].paceDetail?.contains("比参考多") == true,
-                  model.quotas[1].paceDetail?.hasSuffix("持平") == true,
-                  model.quotas[2].paceDetail?.contains("比参考少") == true else {
-                return fail("above/equal/below fixture mismatch")
+                  model.quotas[1].paceDetail?.contains("比参考少") == true else {
+                return fail("above/below fixture mismatch")
             }
         }
         if args.contains("--visual-preview-quota-pace-degraded") {
@@ -6006,16 +6081,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         if args.contains("--visual-preview-quota-pace-endpoints") {
             guard model.quotas[0].pace?.referenceRatio == 0,
-                  model.quotas[1].pace?.referenceRatio == 1,
-                  model.quotas[2].paceDetail?.contains("剩余 <1%") == true,
-                  model.quotas[2].paceDetail?.contains("49.7 个百分点") == true else {
+                  model.quotas[1].paceDetail?.contains("剩余 <1%") == true,
+                  model.quotas[1].paceDetail?.contains("49.7 个百分点") == true else {
                 return fail("endpoint or raw <1% delta mismatch")
             }
         }
         return true
     }
 
-    // MARK: 额度周期回顾原生交互守门
+    // MARK: 月度额度回顾原生交互守门
     //
     // --visual-preview --visual-preview-quota-history --visual-preview-test：
     // 悬停临时详情/点击固定/移出恢复/方向键逐组跨页/翻页按钮/「更早记录」每次扩展 12/
@@ -8178,7 +8252,7 @@ private final class ToolRowView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
-/// 底栏单行（2026-11-22）：`[版本胶囊][更新圆点] ←spacer→ [7 天额度 HH:mm] [↻ 刷新]`。
+/// 底栏单行（2026-11-22）：`[版本胶囊][更新圆点] ←spacer→ [5 小时额度 HH:mm] [↻ 刷新]`。
 /// 版本胶囊 pillNeutral 直连 requestUpdateCheck、刷新胶囊 accentSubtle 直连 model.refreshItem
 /// 的 target/action（均不经 performAction——胶囊按钮不走 makeActionButton，其 cell.wraps=true
 /// 会破坏单行居中）；icon+文字用 NSTextAttachment 合成单一 attributedTitle（template 附件随
@@ -8246,12 +8320,12 @@ private final class PanelFooterView: NSView {
         }
         meta.addArrangedSubview(PanelUI.spacer())
 
-        // 这个时间只代表 7 天额度，月度额度和本机扫描的更新频率不同。
+        // 仅显示 5 小时成功时间。月度可能走会员备援，成功时间独立。
         let updatedAt: NSTextField
         if model.loginRequired {
             updatedAt = PanelUI.label("未登录", size: 11, color: .secondaryLabelColor, wrapping: false)
-        } else if let errorLine = model.sevenDayErrorLine {
-            updatedAt = PanelUI.label("7 天未更新", size: 11, color: RemainingColorTier.orange.color(), wrapping: false)
+        } else if let errorLine = model.fiveHourErrorLine {
+            updatedAt = PanelUI.label("5 小时未更新", size: 11, color: RemainingColorTier.orange.color(), wrapping: false)
             if !target.showsMoonFailureDetails { updatedAt.toolTip = errorLine }
             else { updatedAt.setAccessibilityHelp(errorLine) }
         } else if let refreshReceipt {
@@ -8260,8 +8334,8 @@ private final class PanelFooterView: NSView {
             updatedAt.setPanelTextHelp(refreshReceipt, moon: target.usesMoon)
             updatedAt.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         } else if !model.quotaLastOKText.isEmpty {
-            updatedAt = PanelUI.label("7 天额度 \(model.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor, wrapping: false)
-            let lastUpdate = "7 天额度最后成功更新于 \(model.quotaLastOKText)"
+            updatedAt = PanelUI.label("5 小时额度 \(model.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor, wrapping: false)
+            let lastUpdate = "5 小时额度最后成功更新于 \(model.quotaLastOKText)"
             updatedAt.setPanelTextHelp(lastUpdate, moon: target.usesMoon)
             updatedAt.setAccessibilityLabel(lastUpdate)
         } else {
@@ -8450,17 +8524,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 仅按 60s 心跳降频写一次（渲染每 10s 一次，稳定状态多为重复内容）
     private var lastStatusContentPayload: String?
     private var statusWritePolicy = StatusWritePolicy(heartbeatInterval: 60)
-    // 月度接口的 accessToken 寿命短，过期后由 KimiUsage 自己用 refreshToken 续期
-    // （GET /api/auth/token/refresh，会轮换 refresh_token 并写回 config.json）。
-    // 记录最后一次月度拉取成功时间，用于菜单标注过期数据。
-    // 额度周期回顾：非预览路径创建生产协调器（root 为 Application Support/KimiUsage/quota-history，
+    // 月度额度回顾：非预览路径创建生产协调器（root 为 Application Support/KimiUsage/quota-history，
     // writer 复用 AtomicJSONFile）；预览只注入固定内存快照，绝不创建真实历史仓库。
     // 账号变化时清空旧 UI、递增代际并按 Code key 重新激活历史。同账号快轮不重复加载。
     private var historyCoordinator: QuotaCycleCoordinator?
     private var historySnapshot = QuotaCycleSnapshot(loaded: true, closed: [], current: nil,
                                                      pendingTransition: nil, persistenceFailed: false)
     private var accountScope = AccountScope()
-    private var lastMonthSuccessAt: Date?
+    private var lastMonthSuccessAt: Date? {
+        get { usage.monthObservedAt }
+        set { usage.monthObservedAt = newValue }
+    }
     private var lastFiveHourSuccessAt: Date?
     private var lastSevenDaySuccessAt: Date?
     private var workTokensLastSuccessAt: Date?
@@ -8525,7 +8599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkForUpdate() }
     }
 
-    /// 生产历史协调器：凭据作用域分区持久化 7 天额度周期。历史回调切主线程，
+    /// 生产历史协调器：凭据作用域分区持久化订阅月额度周期。历史回调切主线程，
     /// 只更新 typed 快照并 rebuildMenu()——不 renderBar()/writeStatus()，避免无关诊断写入。
     private func setupQuotaHistory() {
         let root = URL(fileURLWithPath: NSHomeDirectory()
@@ -8553,7 +8627,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let message = accountScope.credentials == nil
                 ? "无法读取登录配置，请打开并登录 Kimi 桌面端"
                 : "暂时无法读取登录配置，将自动重试"
-            usage.fiveHourError = message; usage.sevenDayError = message; usage.monthError = message
+            usage.fiveHourError = message; usage.monthError = message
+            if usage.sevenDayUsed != nil { usage.sevenDayError = message }
             return (nil, false)
         }
         guard accountScope.reconcile(cred) else { return (cred, false) }
@@ -8644,12 +8719,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             group.enter()
             quotaGroup.enter()
             Fetcher.fetchCodeUsage(apiKey: key) { [weak self] r in
-                mutateMerged { $0.applyCodeUsage(r) }
-                // 历史样本：仅本次响应自身合法（sevenDayUsed/reset 在界内且 sevenDayError==nil）
-                // 才构造 percent 样本，observedAt 取回调真实时间；失败/缺字段轮次不入账。
+                let observedAt = Date()
+                mutateMerged { $0.applyCodeUsage(r, at: observedAt) }
+                // 只用本次 Code 的共享月度原始读数，不把 Web 备援或缓存写入此密钥的历史。
                 if let sample = QuotaObservation.accepted(
-                    requestStartedAt: requestStartedAt, observedAt: Date(),
-                    usedRatio: r.sevenDayUsed, reset: r.sevenDayReset, error: r.sevenDayError) {
+                    requestStartedAt: requestStartedAt, observedAt: observedAt,
+                    usedRatio: r.monthUsed, reset: r.monthReset, error: r.monthError) {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.validateAccountRound(generation) else { return }
                         self.historyCoordinator?.observe(sample, apiKey: key, generation: generation)
@@ -8661,20 +8736,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             mutateMerged {
                 $0.fiveHourError = "未找到 Kimi Code API Key，请打开并登录 Kimi 桌面端"
-                $0.sevenDayError = $0.fiveHourError
+                $0.monthError = $0.fiveHourError
             }
         }
 
-        // 额度先展示，不等待月度接口或本地扫描。
+        // 两个额度一起显示，无需等待会员接口或本地扫描。
         quotaGroup.notify(queue: .main) { [weak self] in
             guard let self, cred != nil, self.validateAccountRound(generation) else { return }
             mergeLock.lock()
-            let five = merged.fiveHourUsed, fiveReset = merged.fiveHourReset, fiveError = merged.fiveHourError
-            let seven = merged.sevenDayUsed, sevenReset = merged.sevenDayReset, sevenError = merged.sevenDayError
+            let round = merged
             mergeLock.unlock()
-            if let five { self.usage.fiveHourUsed = five; self.usage.fiveHourReset = fiveReset; self.lastFiveHourSuccessAt = Date() }
-            if let seven { self.usage.sevenDayUsed = seven; self.usage.sevenDayReset = sevenReset; self.lastSevenDaySuccessAt = Date() }
-            self.usage.fiveHourError = fiveError; self.usage.sevenDayError = sevenError
+            if let five = round.fiveHourUsed {
+                self.usage.fiveHourUsed = five
+                self.usage.fiveHourReset = round.fiveHourReset
+                self.lastFiveHourSuccessAt = Date()
+            }
+            self.usage.fiveHourError = round.fiveHourError
+            if let seven = round.sevenDayUsed {
+                self.usage.sevenDayUsed = seven
+                self.usage.sevenDayReset = round.sevenDayReset
+                self.usage.sevenDayError = nil
+                self.lastSevenDaySuccessAt = Date()
+            } else if round.sevenDayError == nil && (round.fiveHourUsed != nil || round.monthSource == .code) {
+                // 明确返回新套餐时，旧周窗口连同成功时间一起退场。整次请求失败则保留上次读数。
+                self.usage.sevenDayUsed = nil
+                self.usage.sevenDayReset = nil
+                self.usage.sevenDayError = nil
+                self.lastSevenDaySuccessAt = nil
+            } else if self.usage.sevenDayUsed != nil {
+                self.usage.sevenDayError = round.sevenDayError ?? round.fiveHourError
+            }
+            if round.monthSource == .code || !includeSlow {
+                self.usage.acceptMonth(round, includeWeb: false)
+            }
             self.updateUI()
         }
 
@@ -8683,7 +8777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if includeSlow, let token = webToken {
             group.enter()
             Fetcher.fetchMonthUsageWithRetry(webToken: token) { r in
-                // 只合并正源，等待两路回调都结束后统一决定是否使用备援。
+                // 套餐信息始终读取，会员月度仅在本轮 Code 缺值时补位。
                 mutateMerged { $0.applyMonthUsage(r) }
                 group.leave()
             }
@@ -8698,7 +8792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else if includeSlow {
             mutateMerged {
-                $0.monthError = "未检测到 Kimi 网页登录态，请打开并登录 Kimi 桌面端"
+                $0.applyMonthUsage(UsageData(monthError: "未检测到 Kimi 网页登录态，请打开并登录 Kimi 桌面端"))
                 // 桌面端已登出：显式清空账号行，不再保留旧昵称/手机号
                 // （空串经头部 clean 后等价 nil，同时绕过"缺字段保留旧值"的合并）
                 $0.accountName = ""
@@ -8731,7 +8825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let completedAt = Date()
             mergeLock.lock()
-            var merged = merged
+            let merged = merged
             let deviceStats = statistics
             mergeLock.unlock()
             // 本地扫描不依赖登录态。配置瞬时不可读时只接收设备数据，
@@ -8742,30 +8836,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.cliTokensLastSuccessAt = DataFreshness.updated(self.cliTokensLastSuccessAt,
                     succeeded: deviceStats.cliError == nil, at: completedAt)
                 self.tokenSnapshotVersion += 1
-                if accepted { merged.applyStatistics(deviceStats) }
-                else { self.usage.applyStatistics(deviceStats) }
+                self.usage.applyStatistics(deviceStats)
             }
-            guard accepted else { return }
-            // 额度成功时间已由 quotaGroup 记录，慢轮收尾不能用扫描结束时间覆盖。
-            let old = self.usage
-            if merged.fiveHourUsed == nil { merged.fiveHourUsed = old.fiveHourUsed; merged.fiveHourReset = old.fiveHourReset }
-            if merged.sevenDayUsed == nil { merged.sevenDayUsed = old.sevenDayUsed; merged.sevenDayReset = old.sevenDayReset }
-            // 快轮仅更新 Code 字段，月度、账号及本机统计沿用原快照。
-            guard includeSlow else {
-                self.usage.applyCodeUsage(merged)
-                return
-            }
-            self.lastMonthSuccessAt = MonthFallbackPolicy.resolve(&merged,
-                previousSuccessAt: self.lastMonthSuccessAt, at: completedAt)
-            if merged.monthUsed == nil { merged.monthUsed = old.monthUsed; merged.monthReset = old.monthReset }
-            // 月度备援不提供套餐名，失败时保留同账号的上次结果。
-            if webToken == nil { merged.planName = nil }
-            else if merged.planName == nil && (merged.monthError != nil || merged.monthUsedFallback != nil) {
-                merged.planName = old.planName
-            }
-            merged.accountName = merged.accountName ?? old.accountName
-            merged.accountPhone = merged.accountPhone ?? old.accountPhone
-            self.usage = merged
+            guard accepted, includeSlow else { return }
+            // 快轮的值与时间戳原样保留。Web 备援成功时间同样取自网络回调。
+            if merged.monthSource != .code { self.usage.acceptMonth(merged, includeWeb: true) }
+            self.usage.acceptSubscription(merged, signedIn: webToken != nil)
+            self.usage.accountName = merged.accountName ?? self.usage.accountName
+            self.usage.accountPhone = merged.accountPhone ?? self.usage.accountPhone
         }
     }
 
@@ -8865,7 +8943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var fiveHourStale: Bool { isStale(lastFiveHourSuccessAt, hasData: usage.fiveHourUsed != nil, after: quotaStaleAfter) }
     private var sevenDayStale: Bool { isStale(lastSevenDaySuccessAt, hasData: usage.sevenDayUsed != nil, after: quotaStaleAfter) }
-    private var monthStale: Bool { isStale(lastMonthSuccessAt, hasData: usage.monthUsed != nil, after: 600) }
+    private var monthStale: Bool { isStale(lastMonthSuccessAt, hasData: usage.monthUsed != nil, after: quotaStaleAfter) }
     private var tokensStale: Bool {
         isStale(workTokensLastSuccessAt, hasData: usage.scanCompleted, after: tokensStaleAfter)
     }
@@ -8873,7 +8951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isStale(cliTokensLastSuccessAt, hasData: usage.scanCompleted, after: tokensStaleAfter)
     }
 
-    // 菜单栏显示：5H / 7D 两行堆叠（显示余额）；数据过期或 reset 已到时加统一 ⚠ 前缀。
+    // 菜单栏显示：5H / 1M 两行堆叠（显示余额）；数据过期或 reset 已到时加统一 ⚠ 前缀。
     // reset 已到的窗口显示 --，不沿用旧百分比；token 组无菜单栏行，仅在下拉菜单标注。
     private func attachBarAppearanceObserver() {
         statusItemAppearanceObs = statusItem.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -8917,11 +8995,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func renderBar() {
         let now = Date()
         let fiveHourResetElapsed = StackImage.resetElapsed(usage.fiveHourReset, now: now)
-        let sevenDayResetElapsed = StackImage.resetElapsed(usage.sevenDayReset, now: now)
+        let monthResetElapsed = StackImage.resetElapsed(usage.monthReset, now: now)
         let line1 = StackImage.Line.quota(label: "5H", used: usage.fiveHourUsed,
-            stale: fiveHourStale, reset: usage.fiveHourReset, now: now)
-        let line2 = StackImage.Line.quota(label: "7D", used: usage.sevenDayUsed,
-            stale: sevenDayStale, reset: usage.sevenDayReset, now: now)
+            stale: fiveHourStale, reset: usage.fiveHourReset, now: now, error: usage.fiveHourError)
+        let line2 = StackImage.Line.quota(label: "1M", used: usage.monthUsed,
+            stale: monthStale, reset: usage.monthReset, now: now, error: usage.monthError)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(appearance)
         barThemeDark = dark
@@ -8932,7 +9010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBarRenderKey = renderKey
         }
         // toolTip 显示最后成功时间而非渲染时间：断网时能直接看出数据有多旧
-        statusItem.button?.toolTip = "Kimi 余额 · 5H成功 \(Fmt.lastOK(lastFiveHourSuccessAt)) · 7D成功 \(Fmt.lastOK(lastSevenDaySuccessAt))"
+        statusItem.button?.toolTip = "Kimi 余额 · 5H成功 \(Fmt.lastOK(lastFiveHourSuccessAt))"
             + " · 月度成功 \(Fmt.lastOK(lastMonthSuccessAt)) · Work扫描成功 \(Fmt.lastOK(workTokensLastSuccessAt))"
             + " · API扫描成功 \(Fmt.lastOK(cliTokensLastSuccessAt))"
         if UpdateProgressController.shared.isActive {
@@ -8943,18 +9021,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 已到 reset 的窗口明确播报旧比例失效，不把 "--" 误读成新的零额度。
         var spokenParts = ["Kimi 用量",
             fiveHourResetElapsed ? "5 小时已到重置时间，旧剩余比例已失效" : "5 小时剩余 \(line1.value)",
-            sevenDayResetElapsed ? "7 天已到重置时间，旧剩余比例已失效" : "7 天剩余 \(line2.value)"]
+            monthResetElapsed ? "月度已到重置时间，旧剩余比例已失效" : "月度剩余 \(line2.value)"]
+        let failedWindows = [(usage.fiveHourError, "5 小时"), (usage.monthError, "月度")]
+            .compactMap { $0.0 == nil ? nil : $0.1 }
+        if !failedWindows.isEmpty {
+            let warning = failedWindows.joined(separator: "、") + "未更新"
+            spokenParts.append(warning)
+            statusItem.button?.toolTip = warning + " · " + (statusItem.button?.toolTip ?? "")
+        }
         if fiveHourStale { spokenParts.append("5 小时额度数据已过期") }
-        if sevenDayStale { spokenParts.append("7 天额度数据已过期") }
+        if monthStale { spokenParts.append("月度额度数据已过期") }
         if UpdateProgressController.shared.isActive { spokenParts.append(UpdateProgressController.shared.statusLine) }
         statusItem.button?.setAccessibilityLabel(spokenParts.joined(separator: "，"))
-        if !visualPreview { writeStatus(line1: "\(line1.label) \(line1.value)", line2: "\(line2.label) \(line2.value)") }
+        if !visualPreview { writeStatus(line1: "\(line1.label) \(line1.value)", line2: "\(line2.label) \(line2.value)", now: now) }
     }
 
     // 自诊断：把渲染内容和状态项可见性写到本地，便于排查
-    private func writeStatus(line1: String, line2: String) {
+    private func writeStatus(line1: String, line2: String, now: Date) {
         let monthStatus: [String: Any] = [
-            "remaining": UsageNumber.remaining(usage.monthUsed) ?? -1.0,
+            "remaining": UsageNumber.remaining(usage.monthUsed, reset: usage.monthReset, now: now) ?? -1.0,
+            "source": usage.monthSource?.rawValue ?? "",
+            "resetAt": usage.monthReset.map { Fmt.iso8601.string(from: $0) } ?? "",
             "error": usage.monthError ?? "",
             "lastSuccessAt": lastMonthSuccessAt.map { Fmt.iso8601.string(from: $0) } ?? ""
         ]
@@ -8969,14 +9056,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "updateAvailable": UpdateChecker.shared.available,
             "lastSuccessAt": [
                 "fiveHour": lastFiveHourSuccessAt.map { Fmt.iso8601.string(from: $0) } ?? "",
-                "sevenDay": lastSevenDaySuccessAt.map { Fmt.iso8601.string(from: $0) } ?? "",
                 "month": lastMonthSuccessAt.map { Fmt.iso8601.string(from: $0) } ?? "",
                 "workTokens": workTokensLastSuccessAt.map { Fmt.iso8601.string(from: $0) } ?? "",
                 "cliTokens": cliTokensLastSuccessAt.map { Fmt.iso8601.string(from: $0) } ?? ""
             ],
             "errors": [
                 "fiveHour": usage.fiveHourError ?? "",
-                "sevenDay": usage.sevenDayError ?? "",
                 "month": usage.monthError ?? "",
                 "workTokens": usage.workTokensError ?? "",
                 "cliTokens": usage.cliTokensError ?? ""
@@ -8986,7 +9071,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "cliTokens": usage.cliTokensFailedFiles
             ],
             "fiveHourStale": fiveHourStale,
-            "sevenDayStale": sevenDayStale,
             "monthStale": monthStale,
             "tokensStale": tokensStale,
             "cliTokensStale": cliTokensStale,
@@ -8996,6 +9080,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "h": statusItem.button?.image?.size.height ?? -1
             ]
         ]
+        if let weekly = usage.sevenDayUsed {
+            contentInfo["sevenDay"] = [
+                "remaining": UsageNumber.remaining(weekly, reset: usage.sevenDayReset, now: now) ?? -1.0,
+                "stale": sevenDayStale,
+                "error": usage.sevenDayError ?? "",
+                "lastSuccessAt": lastSevenDaySuccessAt.map { Fmt.iso8601.string(from: $0) } ?? ""
+            ] as [String: Any]
+        }
         if let button = statusItem.button, let win = button.window {
             let f = button.convert(button.bounds, to: nil)
             let sf = win.convertToScreen(f)
@@ -9016,7 +9108,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let contentPayload = String(data: contentData, encoding: .utf8)
         else { return }
         let contentChanged = contentPayload != lastStatusContentPayload
-        let now = Date()
         guard statusWritePolicy.shouldWrite(contentChanged: contentChanged, now: now) else { return }
         var info = contentInfo
         info["lastAttemptAt"] = Fmt.iso8601.string(from: lastAttemptAt)
@@ -9040,7 +9131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildMenu() {
-        // 本帧统一时间快照：三条匀速参考与 brief / tools / cache 共用，避免跨窗口或跨午夜错位。
+        // 本帧统一时间快照：额度匀速参考与 brief / tools / cache 共用，避免跨窗口或跨午夜错位。
         let now = Date()
         func notice(_ text: String, _ level: UsagePanelModel.NoticeLevel = .info) -> UsagePanelModel.Notice {
             UsagePanelModel.Notice(text: text, level: level)
@@ -9055,13 +9146,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 notices.append(.init(text: "刷新失败：\(error) · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")",
                                      level: .error, shortText: elapsed ? nil : shortText))
             }
-            let remaining = elapsed ? nil : UsageNumber.remaining(used)
+            let remaining = UsageNumber.remaining(used, reset: reset, now: now)
             // 展示层保留既有钳制语义；匀速参考必须严格拒绝非法 used，不能借钳制伪造 0%/100%。
             let paceRemaining = used.flatMap { value in
                 value.isFinite && (0...1).contains(value) ? 1 - value : nil
             }
             let pace = QuotaPace.make(remainingRatio: paceRemaining, reset: reset, now: now,
-                                      duration: duration, error: error, stale: stale)
+                                      duration: duration, error: error, stale: stale,
+                                      monthlyHistory: historySnapshot)
             return .init(title: title, resetText: reset.map { Fmt.resetDateTime($0) } ?? "时间未知",
                          remainingRatio: remaining, pace: pace, windowDuration: duration,
                          resetPresentation: QuotaOverview.resetPresentation(reset, now: now,
@@ -9234,32 +9326,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 配置暂不可读不能推断用户退出。仅明确缺少两种凭据时显示登录引导。
         let signedOut = visualPreview ? CommandLine.arguments.contains("--visual-preview-login")
             : !retryAccountOnRead && accountScope.credentials.map { $0.codeApiKey == nil && $0.webToken == nil } == true
+        var quotas = [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError,
+                            lastFiveHourSuccessAt, fiveHourStale, duration: QuotaPace.fiveHourDuration)]
+        if let weekly = usage.sevenDayUsed {
+            quotas.append(quota("7 天", weekly, usage.sevenDayReset, usage.sevenDayError,
+                                lastSevenDaySuccessAt, sevenDayStale, duration: QuotaPace.sevenDayDuration))
+        }
+        quotas.append(quota("月度", usage.monthUsed, usage.monthReset, usage.monthError,
+                            lastMonthSuccessAt, monthStale, duration: QuotaPace.monthDuration))
         panelController.update(model: UsagePanelModel(updateItem: update,
             title: "Kimi 用量", planName: usage.planName, accountLine: accountLine,
-            quotas: [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError,
-                           lastFiveHourSuccessAt, fiveHourStale, duration: QuotaPace.fiveHourDuration),
-                     quota("7 天", usage.sevenDayUsed, usage.sevenDayReset, usage.sevenDayError,
-                           lastSevenDaySuccessAt, sevenDayStale, duration: QuotaPace.sevenDayDuration),
-                     quota("月度", usage.monthUsed, usage.monthReset, usage.monthError,
-                           lastMonthSuccessAt, monthStale, duration: QuotaPace.monthDuration)],
+            quotas: quotas,
             usage: usageSection,
             brief: brief,
             tools: toolsSection,
             cache: cacheSection,
             history: historySnapshot,
+            historyLastRecordOnly: historySnapshot.current != nil && (visualPreview
+                ? usage.monthSource == .web || usage.monthError != nil
+                : !usage.matchesMonthlyRecord(historySnapshot.current,
+                                               freshSince: now.addingTimeInterval(-quotaStaleAfter))),
             // 预览的历史快照日期固定，只有额度行使用当前时钟。真实历史在接口未更新时也必须停止显示旧余额。
-            historyResetElapsed: StackImage.resetElapsed(usage.sevenDayReset, now: now)
+            historyResetElapsed: StackImage.resetElapsed(usage.monthReset, now: now)
                 || (!panelController.previewSuppressesPersistence
                     && StackImage.resetElapsed(historySnapshot.current?.expectedResetAt, now: now)),
             notices: [], version: "版本 \(BuildInfo.version.split(separator: "-").first.map(String.init) ?? BuildInfo.version)",
             refreshItem: item("立即刷新", #selector(onRefresh), key: "r"),
-            // 底栏单行化：成功时间（HH:mm，空串=无数据）、手动刷新在飞位、7 天额度失败行
+            // 底栏单行化：成功时间（HH:mm，空串=无数据）、手动刷新在飞位、5 小时额度失败行
             // （格式与上方 quota notice 完全同源：失败原因 + 最后成功时间，口径不跳变）
-            quotaLastOKText: lastSevenDaySuccessAt.map { Fmt.time($0) } ?? "",
+            quotaLastOKText: lastFiveHourSuccessAt.map { Fmt.time($0) } ?? "",
             refreshInFlight: manualRefreshInFlight,
             refreshBusyVisible: manualRefreshBusyVisible,
-            sevenDayErrorLine: usage.sevenDayError.map {
-                "刷新失败：\($0) · 最后成功 \(lastSevenDaySuccessAt.map { Fmt.dayTime($0) } ?? "--")"
+            fiveHourErrorLine: usage.fiveHourError.map {
+                "刷新失败：\($0) · 最后成功 \(lastFiveHourSuccessAt.map { Fmt.dayTime($0) } ?? "--")"
             }, loginRequired: signedOut, scanningLocalUsage: !usage.scanCompleted))
     }
 
@@ -9292,7 +9391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for id in KimiPanelCardID.allCases { hidden.setVisible(false, for: id) }
             panelController.previewOverridePanelLayout(hidden)
         }
-        // 额度周期回顾预览只注入固定内存快照：不创建协调器、不创建真实历史目录、不读凭据。
+        // 月度额度回顾预览只注入固定内存快照：不创建协调器、不创建真实历史目录、不读凭据。
         historySnapshot = .previewFixture
         // 固定历史形态覆盖（均内存快照，互不创建真实仓库）：短历史/空态/待确认/写失败。
         // 交互测试旗标：13 轮固定快照（首批窗口 12 + 窗口外 1 条），覆盖翻页/扩展/跨页键。
@@ -9331,61 +9430,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 健康预览使用当前时间，避免固定历史时间被现有过期规则标成 stale；异常分支仍由 states 显式注入。
         let now = Date()
         lastAttemptAt = now
-        lastFiveHourSuccessAt = now; lastSevenDaySuccessAt = now; lastMonthSuccessAt = now
+        lastFiveHourSuccessAt = now; lastMonthSuccessAt = now
         workTokensLastSuccessAt = now; cliTokensLastSuccessAt = now
-        usage.fiveHourUsed = 0.23; usage.sevenDayUsed = 0.67; usage.monthUsed = 0.42
+        usage.fiveHourUsed = 0.23
+        usage.monthUsed = 0.42
+        usage.monthSource = .code
         if args.contains("--visual-preview-low") {
-            usage.fiveHourUsed = 0.997; usage.sevenDayUsed = 0.993; usage.monthUsed = 1
+            usage.fiveHourUsed = 0.997; usage.monthUsed = 1
         } else if args.contains("--visual-preview-full") {
-            usage.fiveHourUsed = 0; usage.sevenDayUsed = 0; usage.monthUsed = 0
+            usage.fiveHourUsed = 0; usage.monthUsed = 0
         }
         usage.planName = "Allegretto"
         usage.accountName = "示例用户"; usage.accountPhone = "100****0000"
-        usage.fiveHourReset = now.addingTimeInterval(18000); usage.sevenDayReset = now.addingTimeInterval(604800); usage.monthReset = now.addingTimeInterval(2592000)
+        usage.fiveHourReset = now.addingTimeInterval(0.65 * QuotaPace.fiveHourDuration)
+        usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
         if args.contains("--visual-preview-moon-sample") {
             usage.fiveHourUsed = 0.36
-            usage.sevenDayUsed = 0.21
             usage.fiveHourReset = now.addingTimeInterval(0.38 * QuotaPace.fiveHourDuration)
-            let weekReset = now.addingTimeInterval(0.64 * QuotaPace.sevenDayDuration)
-            usage.sevenDayReset = weekReset
-            if args.contains("--visual-preview-moon"), !args.contains(where: { $0.hasPrefix("--visual-preview-quota-") }) {
-                historySnapshot = .previewTightFixture(reset: weekReset, currentUsed: 21)
-            }
-            usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
         }
         if args.contains("--visual-preview-tight") {
-            usage.fiveHourUsed = 0.21; usage.sevenDayUsed = 0.90
+            usage.fiveHourUsed = 0.21; usage.monthUsed = 0.90
             usage.fiveHourReset = now.addingTimeInterval(0.94 * QuotaPace.fiveHourDuration)
-            let reset = now.addingTimeInterval(0.38 * QuotaPace.sevenDayDuration)
-            usage.sevenDayReset = reset
-            historySnapshot = .previewTightFixture(reset: reset)
-            usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
+            usage.monthReset = now.addingTimeInterval(0.38 * QuotaPace.monthDuration)
         }
-        // 匀速参考固定夹具：5h 高于参考、7d 持平、月度低于参考。月度从「正源失败 + 有效 code 备援」
-        // 经既有 MonthFallbackPolicy 合并，验证 monthResetFallback 与正源走同一绘制入口。
         if args.contains("--visual-preview-quota-pace") {
             usage.fiveHourUsed = 0.25; usage.fiveHourReset = now.addingTimeInterval(4_500)
-            usage.sevenDayUsed = 0.5; usage.sevenDayReset = now.addingTimeInterval(302_400)
-            usage.monthUsed = nil; usage.monthUsedFallback = 0.75
-            usage.monthReset = nil; usage.monthResetFallback = now.addingTimeInterval(1_944_000)
-            usage.monthError = "fixture monthly primary unavailable"
-            lastMonthSuccessAt = MonthFallbackPolicy.resolve(&usage, previousSuccessAt: lastMonthSuccessAt, at: now)
+            usage.monthUsed = 0.75; usage.monthReset = now.addingTimeInterval(1_944_000)
         }
-        // 两个合法端点 + 原始 <1%：0% 参考来自极短正剩余时间的量化，不伪造 reset<=now。
         if args.contains("--visual-preview-quota-pace-endpoints") {
             usage.fiveHourUsed = 0; usage.fiveHourReset = now.addingTimeInterval(1)
-            usage.sevenDayUsed = 1; usage.sevenDayReset = now.addingTimeInterval(QuotaPace.sevenDayDuration)
             usage.monthUsed = 0.997; usage.monthReset = now.addingTimeInterval(QuotaPace.monthDuration / 2)
         }
-        // 缺 reset / 过期 / 错误分别落在三行，全部无线且隐藏图例，其余额度与错误文案照常展示。
         if args.contains("--visual-preview-quota-pace-degraded") {
             usage.fiveHourReset = nil
-            lastSevenDaySuccessAt = now.addingTimeInterval(-3_600)
+            lastMonthSuccessAt = now.addingTimeInterval(-3_600)
             usage.monthError = "fixture monthly offline"
         }
         if args.contains("--visual-preview-quota-gap") {
             usage.fiveHourUsed = 0.21; usage.fiveHourReset = now.addingTimeInterval(0.94 * QuotaPace.fiveHourDuration)
-            usage.sevenDayUsed = 0.31; usage.sevenDayReset = now.addingTimeInterval(0.62 * QuotaPace.sevenDayDuration)
+            usage.monthUsed = 0.31; usage.monthReset = now.addingTimeInterval(0.62 * QuotaPace.monthDuration)
         }
         if args.contains("--visual-preview-quota-compact") {
             usage.fiveHourUsed = 0.55
@@ -9394,7 +9477,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if args.contains("--visual-preview-quota-elapsed") {
             usage.fiveHourReset = now.addingTimeInterval(-1)
-            usage.sevenDayReset = now.addingTimeInterval(900)
             usage.monthReset = now.addingTimeInterval(2_400)
         }
         if args.contains("--visual-preview-empty") {
@@ -9405,7 +9487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 健康预览的合成扫描快照视为首轮已完成：缺键日按真实零显示，比较条出百分比
             usage.scanCompleted = true
             if args.contains("--visual-preview-partial") { usage.workTokensFailedFiles = 1 }
-            if args.contains("--visual-preview-quota-correction") { usage.sevenDayUsed = 0.70 }
+            if args.contains("--visual-preview-quota-correction") { usage.monthUsed = 0.70 }
             // v1.5 用量洞察预览：合并窗口 + 近 30 天日序列 + 逐工具贡献（与评审原型演示数据同款）
             let workPattern: [Double] = [0.9, 1.1, 1.2, 1.0, 1.4, 1.3, 1.1, 1.5, 1.2, 1.4, 1.0, 1.6, 1.2,
                                          1.3, 1.5, 1.1, 1.2, 1.4, 1.3, 1.6, 1.1, 1.2, 1.4, 1.1, 1.6, 1.0,
@@ -9491,7 +9573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if args.contains("--visual-preview-states") || args.contains("--visual-preview-long") {
             let message = args.contains("--visual-preview-long") ? String(repeating: "网络连接失败，请稍后重试。", count: 80) : "网络连接失败"
-            usage.fiveHourError = message; usage.sevenDayUsed = nil; usage.sevenDayError = "凭证已过期"; usage.monthError = "月度接口不可用"
+            usage.fiveHourError = message; usage.monthError = "月度接口不可用"
             usage.workTokensError = message; usage.cliTokensError = "会话目录不可读"
         }
         if args.contains("--visual-preview-login") || args.contains("--visual-preview-unavailable") {
@@ -9499,7 +9581,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastFiveHourSuccessAt = nil; lastSevenDaySuccessAt = nil; lastMonthSuccessAt = nil
             historySnapshot = .previewEmptyFixture
             let reason = args.contains("--visual-preview-login") ? "请登录 Kimi 桌面端" : "网络连接失败"
-            usage.fiveHourError = reason; usage.sevenDayError = reason; usage.monthError = reason
+            usage.fiveHourError = reason; usage.monthError = reason
+        }
+        if !args.contains("--visual-preview-quota-cross-year") {
+            historySnapshot = historySnapshot.alignedToMonthlyReset(usage.monthReset, used: usage.monthUsed)
+        }
+        if args.contains("--visual-preview-month-backup") {
+            usage.monthUsed = 0.68
+            usage.monthSource = .web
         }
         tokenSnapshotVersion += 1
         rebuildMenu(); renderBar()
@@ -9558,7 +9647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         fputs("KimiUsage visual interaction test: FAIL\n", stderr); exit(1)
                     }
                     if args.contains("--visual-preview-quota-history") {
-                        // 额度周期回顾交互：必须在通用交互（折叠/滚动/外点）之后、关开往返之前跑。
+                        // 月度额度回顾交互：必须在通用交互（折叠/滚动/外点）之后、关开往返之前跑。
                         guard self.panelController.verifyQuotaHistoryInteractionsForPreview() else {
                             fputs("KimiUsage quota history interaction test: FAIL\n", stderr); exit(1)
                         }
@@ -10053,7 +10142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             let changed = CommandLine.arguments.contains("--visual-preview-refresh-change")
             guard !self.manualRefreshInFlight, self.panelController.footerContainerForTest.subviews.contains(where: {
-                self.panelController.containsReceiptForPreview($0, changed ? "5h/7d 已变" : "额度无变化")
+                self.panelController.containsReceiptForPreview($0, changed ? "5H/1M 已变" : "额度无变化")
             }) else { return fail("refresh receipt (open=\(self.panelController.isOpen), busy=\(self.manualRefreshInFlight))") }
             if changed {
                 let cards = self.panelController.arrangedContentViewsForTest
@@ -10069,7 +10158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let highlights = rows.filter { $0.value.layer?.animation(forKey: "panel.refresh") != nil }
                 let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                     || CommandLine.arguments.contains("--visual-preview-reduce-motion")
-                guard rows.count == 3, highlights.map({ $0.title }) == (reduce ? [] : ["5 小时", "7 天"])
+                guard rows.count == 2, highlights.map({ $0.title }) == (reduce ? [] : ["5 小时", "月度"])
                     else { return fail("changed quota highlights") }
             }
             // 刷新不再收起面板（与点击「立即刷新」同路径），随后手动走关闭→重开→⌘Q
@@ -10316,7 +10405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 if CommandLine.arguments.contains("--visual-preview-refresh-change") {
                     self?.usage.fiveHourUsed = 0.32
-                    self?.usage.sevenDayUsed = 0.671 // 33% before and after; must still highlight the week
+                    self?.usage.monthUsed = 0.421 // 58% before and after; must still highlight the month
                 }
                 self?.setManualRefreshInFlight(false)
             }
@@ -10386,12 +10475,13 @@ private extension AppDelegate {
                 workError: nil, cliError: nil, workFailedFiles: 0, cliFailedFiles: 0,
                 mergedDays: days, daily: TokenAggregator.dailyTotals(days), tools: [], cache: .init())
         }
+        var codePayload = #"{"usages":{"limit_5h":{"used_ratio":0.2},"limit_7d":{"used_ratio":0.4},"limit_month_total":{"used_ratio":0.35}}}"#
         var replies: [() -> Void] = []
         Fetcher.transport = { request, completion in
             let url = request.url!
             let body: String
             switch url.lastPathComponent {
-            case "usages": body = #"{"usages":{"limit_5h":{"used_ratio":0.2},"limit_7d":{"used_ratio":0.4}}}"#
+            case "usages": body = codePayload
             case "GetSubscription": body = #"{"balances":[{"feature":"FEATURE_OMNI","amountUsedRatio":0.6}]}"#
             default: body = #"{"name":"fixture","phone":"masked"}"#
             }
@@ -10424,7 +10514,10 @@ private extension AppDelegate {
         refresh()
         try check(replies.count == 3, "configuration recovery waited for the five-minute refresh")
         deliver()
-        try awaitState({ self.usage.hasCompleteQuota }, "account retry did not recover")
+        try awaitState({ self.usage.hasCompleteQuota && self.usage.accountPhone == "masked" }, "account retry did not recover")
+        try check(usage.monthUsed == 0.35 && usage.monthSource == .code && usage.sevenDayUsed == 0.4,
+                  "explicit weekly window or Code monthly precedence lost")
+        codePayload = #"{"usage":{"limit":100,"remaining":100},"usages":{"limit_5h":{"used_ratio":0.21},"limit_month_total":{"used_ratio":0.39}}}"#
         try check(usage.accountPhone == "masked" && lastMonthSuccessAt != nil, "account retry lost profile")
 
         let lastMonth = lastMonthSuccessAt
@@ -10435,10 +10528,11 @@ private extension AppDelegate {
         var fastFinished = false
         DispatchQueue.main.async { fastFinished = true }
         try awaitState({ fastFinished }, "fast refresh did not drain")
-        try check(usage.monthUsed == 0.6 && lastMonthSuccessAt == lastMonth &&
+        try check(usage.monthUsed == 0.39 && lastMonthSuccessAt != lastMonth &&
+                  usage.sevenDayUsed == nil && lastSevenDaySuccessAt == nil && usage.sevenDayError == nil &&
                   usage.accountPhone == "masked" && tokenSnapshotVersion == scanVersion &&
                   usage.scanCompleted && usage.daily["2026-01-01"] == [12, 3],
-                  "fast refresh changed monthly quota, profile or device statistics")
+                  "fast refresh did not update both windows independently of profile and device statistics")
 
         refresh(manual: true)
         try check(replies.count == 3, "manual account refresh did not start")
@@ -10566,13 +10660,104 @@ enum KimiOfflineRegression {
         }
     }
 
+    private static func verifyMonthlyRefresh() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let next = now.addingTimeInterval(30 * 86_400)
+        let expired = UsageData(fiveHourUsed: 0.2, monthUsed: 0.95, monthReset: now)
+        let backup = UsageData(monthUsed: 0.05, monthReset: next)
+        let prior = UsageData(monthUsed: 0.4, monthReset: now.addingTimeInterval(8 * 86_400))
+        let invalid = Fetcher.parseCodeUsagePayload(["usages": ["limit_month_total":
+            ["used_ratio": 1.2, "reset_time": Fmt.iso8601.string(from: prior.monthReset!)]]])
+        for codeFirst in [true, false] {
+            func round(_ code: UsageData, _ web: UsageData) -> UsageData {
+                var result = UsageData()
+                if codeFirst { result.applyCodeUsage(code, at: now) }
+                result.applyMonthUsage(web, at: now)
+                if !codeFirst { result.applyCodeUsage(code, at: now) }
+                return result
+            }
+            let recovered = round(expired, backup)
+            try expect(recovered.hasCompleteQuota && recovered.monthSource == .web
+                       && recovered.monthUsed == 0.05 && recovered.monthReset == next
+                       && recovered.monthObservedAt == now, "elapsed Code masked the new subscription")
+            let waiting = round(expired, expired)
+            try expect(waiting.monthError == QuotaOverview.awaitingReset && waiting.monthSource == nil
+                       && waiting.monthUsed == nil && waiting.monthObservedAt == nil
+                       && waiting.monthReset == now && !waiting.hasCompleteQuota,
+                       "elapsed readings must not count as a successful refresh")
+            let mismatch = round(invalid, backup)
+            try expect(mismatch.monthUsed == nil && mismatch.monthError == "月度重置时间不一致",
+                       "invalid Code ratio allowed an unrelated Web period")
+            let loggedOut = round(UsageData(monthError: "未返回月度总额"), UsageData(monthError: "HTTP 401"))
+            try expect(loggedOut.monthError == "HTTP 401", "sign-in guidance depends on response order")
+            var currentWeb = UsageData()
+            currentWeb.acceptMonth(recovered, includeWeb: true)
+            var brokenCode = UsageData()
+            brokenCode.applyCodeUsage(invalid, at: now.addingTimeInterval(10))
+            currentWeb.acceptMonth(brokenCode, includeWeb: false)
+            try expect(currentWeb.monthError == "月度重置时间不一致" && currentWeb.monthUsed == 0.05
+                       && currentWeb.monthObservedAt == now && currentWeb.lastCodeMonthReset == nil,
+                       "conflicting Code date silently allowed a cached Web balance")
+            let noDate = round(UsageData(monthUsed: 0.3), backup)
+            try expect(noDate.monthSource == .code && noDate.monthReset == nil,
+                       "missing reset must not borrow a Web date")
+            var live = UsageData()
+            var good = UsageData()
+            let before = now.addingTimeInterval(-10)
+            good.applyCodeUsage(prior, at: before)
+            live.acceptMonth(good, includeWeb: false)
+            live.acceptMonth(waiting, includeWeb: true)
+            live.acceptMonth(round(UsageData(monthError: "offline"), backup), includeWeb: true)
+            try expect(live.monthError == "月度重置时间不一致" && live.monthUsed == 0.4
+                       && live.lastCodeMonthReset == prior.monthReset && live.monthObservedAt == before,
+                       "late expired response erased the last confirmed Code period")
+            let warning = StackImage.Line.quota(label: "1M", used: live.monthUsed, stale: false,
+                reset: live.monthReset, now: now, error: live.monthError)
+            try expect(warning.label == "⚠ 1M" && warning.value == "60%",
+                       "failed monthly refresh appeared current before the stale deadline")
+            live.acceptMonth(good, includeWeb: false)
+            try expect(live.monthError == nil, "successful recovery left a warning")
+
+            let titled = Fetcher.parseMonthUsagePayload(["subscription": ["goods": ["title": "Plus"]]])
+            for missing in [backup, Fetcher.parseMonthUsagePayload(["balances": [],
+                                 "subscription": ["goods": ["title": "   "]]])] {
+                live.acceptSubscription(round(prior, titled), signedIn: true)
+                live.acceptSubscription(round(prior, UsageData(monthError: "offline")), signedIn: true)
+                try expect(live.planName == "Plus", "Web failure erased the last subscription")
+                live.acceptSubscription(round(prior, missing), signedIn: true)
+                try expect(live.planName == nil, "successful Web response left a stale subscription")
+            }
+        }
+
+        var state = QuotaCycleState()
+        QuotaCycleReducer().ingest(.init(requestStartedAt: now, observedAt: now, usedPercent: 5, resetAt: next),
+                                   into: &state)
+        var live = UsageData()
+        live.applyCodeUsage(backup, at: now)
+        try expect(live.matchesMonthlyRecord(state.current, freshSince: now), "matching Code observation hidden")
+        try expect(!live.matchesMonthlyRecord(state.current, freshSince: now.addingTimeInterval(1)),
+                   "old Code observation still current")
+        live.monthSource = .web
+        try expect(!live.matchesMonthlyRecord(state.current, freshSince: now), "Web backup presented as Code")
+        live.monthSource = .code
+        live.monthReset = nil
+        try expect(!live.matchesMonthlyRecord(state.current, freshSince: now), "undated Code presented as current")
+        live.monthReset = next
+        live.monthError = "offline"
+        try expect(!live.matchesMonthlyRecord(state.current, freshSince: now), "failed observation still current")
+        try expect(Fmt.quotaPct(0.9985) == ">99%" && Fmt.quotaPct(1) == "100%"
+                   && Fmt.quotaPct(1 - 0.805) == "<20%" && Fmt.quotaPct(0.195) == "<20%"
+                   && Fmt.quotaPct(1 - 0.8) == "20%" && Fmt.quotaPct(0.0001) == "<1%",
+                   "quota formatting near full, warning, or empty boundary")
+    }
+
     private static func verifyQuotaAndScanBoundaries() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let notices = UsagePanelModel.scanNotices(work: (nil, now, false, 0), cli: ("不可读", nil, true, 0))
         try expect(notices.count == 1 && notices[0].text.contains("API 客户端")
                    && notices[0].text.contains("已过期") && notices[0].text.contains("最后成功 --"),
                    "API-only failure showed a healthy Work timestamp")
-        let tight = StackImage.Line.quota(label: "7D", used: 0.802, stale: false, reset: nil, now: now)
+        let tight = StackImage.Line.quota(label: "1M", used: 0.802, stale: false, reset: nil, now: now)
         try expect(tight.value == "<20%" && RemainingColorTier(remaining: tight.remaining) == .red
                    && Fmt.quotaPct(1 - 0.8) == "20%" && Fmt.pct(0.198) == "20%", "20% quota boundary or tool share")
         for ratio in [0.0, 0.003, 0.007, 0.01, 0.198, 1.0] {
@@ -10585,7 +10770,7 @@ enum KimiOfflineRegression {
         }
         try expect(Fmt.pct(0.003) == "<1%" && Fmt.pct(0) == "0%", "low and exhausted quotas indistinguishable")
 
-        // 匀速参考：三窗口固定周期、0.001 量化、异常无线与原始 <1% 差值。
+        // 首次观测月度起点未知，30 天估算、0.001 量化、异常无线与原始 <1% 差值。
         let paceNow = Date(timeIntervalSince1970: 1_800_000_000)
         try expect(QuotaPace.make(remainingRatio: 0.75, reset: paceNow.addingTimeInterval(4_500),
                                   now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 0.25,
@@ -10595,7 +10780,7 @@ enum KimiOfflineRegression {
                    "7d pace must use the fixed seven-day duration")
         try expect(QuotaPace.make(remainingRatio: 0.25, reset: paceNow.addingTimeInterval(1_944_000),
                                   now: paceNow, duration: QuotaPace.monthDuration)?.referenceRatio == 0.75,
-                   "month pace must use fixed 30 days")
+                   "unknown month start must fall back to 30 days")
         try expect(QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(0.1),
                                   now: paceNow, duration: QuotaPace.fiveHourDuration)?.referenceRatio == 0
                    && QuotaPace.make(remainingRatio: 0.5, reset: paceNow.addingTimeInterval(18_000),
@@ -10651,21 +10836,16 @@ enum KimiOfflineRegression {
         for codeFirst in [true, false] {
             for success in [true, false] {
                 var merged = UsageData()
-                if codeFirst { merged.applyCodeUsage(code) }
-                merged.applyMonthUsage(success ? UsageData(monthUsed: 0.6) : UsageData(monthError: "offline"))
-                if !codeFirst { merged.applyCodeUsage(code) }
-                _ = MonthFallbackPolicy.resolve(&merged, previousSuccessAt: nil, at: now)
-                try expect(merged.sevenDayError != nil && merged.fiveHourError == nil
-                           && merged.monthUsed == (success ? 0.6 : 0.4) && merged.monthError == nil
-                           && (merged.monthUsedFallback == nil) == success, "quota merge depends on response order")
-                try expect(!merged.hasCompleteQuota, "missing 7-day quota was reported as CLI success")
+                if codeFirst { merged.applyCodeUsage(code, at: now) }
+                merged.applyMonthUsage(success ? UsageData(monthUsed: 0.6) : UsageData(monthError: "offline"), at: now)
+                if !codeFirst { merged.applyCodeUsage(code, at: now) }
+                try expect(merged.sevenDayError == nil && merged.sevenDayUsed == nil && merged.hasCompleteQuota
+                           && merged.monthUsed == 0.4 && merged.monthError == nil && merged.monthSource == .code,
+                           "personal quota or Code monthly precedence depends on response order")
                 let monthlyPace = QuotaPace.make(remainingRatio: UsageNumber.remaining(merged.monthUsed),
                     reset: merged.monthReset, now: now, duration: QuotaPace.monthDuration,
                     error: merged.monthError, stale: false)
-                try expect(monthlyPace?.referenceRatio == (success ? nil : 0.75),
-                           "valid monthly fallback reset did not feed the pace marker")
-                merged.sevenDayError = nil; merged.sevenDayUsed = 0.2
-                try expect(merged.hasCompleteQuota, "valid monthly fallback was reported as CLI failure")
+                try expect(monthlyPace?.referenceRatio == 0.75, "Code monthly reset did not feed the pace marker")
             }
         }
     }
@@ -10892,12 +11072,12 @@ enum KimiOfflineRegression {
                                             reset: now.addingTimeInterval(1), now: now)
         let expired5 = StackImage.Line.quota(label: "5H", used: 0.25, stale: false,
                                              reset: now, now: now)
-        let expired7 = StackImage.Line.quota(label: "7D", used: 0.5, stale: true,
+        let expiredMonth = StackImage.Line.quota(label: "1M", used: 0.5, stale: true,
                                              reset: now.addingTimeInterval(-1), now: now)
         try expect(normal == StackImage.Line(label: "5H", value: "75%", remaining: 75)
                    && lowLine.value == "<1%"
                    && expired5 == StackImage.Line(label: "⚠ 5H", value: "--", remaining: nil)
-                   && expired7 == StackImage.Line(label: "⚠ 7D", value: "--", remaining: nil)
+                   && expiredMonth == StackImage.Line(label: "⚠ 1M", value: "--", remaining: nil)
                    && !expired5.label.contains("⚠️"),
                    "menu bar elapsed/stale/<1% presentation mismatch")
 
@@ -10917,7 +11097,7 @@ enum KimiOfflineRegression {
             return (count, top, bottom)
         }
         for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let image = StackImage.make(line1: expired5, line2: expired7,
+            let image = StackImage.make(line1: expired5, line2: expiredMonth,
                                         appearance: NSAppearance(named: name))
             guard let profile = inkProfile(image) else {
                 throw Failure(description: "expired menu bar image missing")
@@ -11037,6 +11217,7 @@ enum KimiOfflineRegression {
             let resetDate = calendar.date(from: DateComponents(year: 2026, month: 11, day: 10, hour: 6, minute: 15))!
             try testNowledgeUsage(root: root)
             try verifyQuotaAndScanBoundaries()
+            try verifyMonthlyRefresh()
             try verifyJSONLLineEndings(in: root)
             try verifyJSONLTimeZones(in: root)
             try verifyCodexParity()
@@ -11056,7 +11237,7 @@ enum KimiOfflineRegression {
                 try expect(RemainingColorTier(remaining: remaining) == expected,
                            "wrong menu bar color tier for \(remaining.map(String.init) ?? "nil")")
             }
-            let previewLine = StackImage.Line(label: "7D", value: "39%", remaining: 39)
+            let previewLine = StackImage.Line(label: "1M", value: "39%", remaining: 39)
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
                 // 菜单栏图片已全面动态取色；此处分外观验证解析结果与渲染仍然成立
@@ -11113,7 +11294,7 @@ enum KimiOfflineRegression {
                         let brightness = (c.redComponent + c.greenComponent + c.blueComponent) / 3
                         if brightness < 0.25 { dark += 1 }
                         if brightness > 0.85 { light += 1 }
-                        // 左下区域的 7D 标签独立于右侧绿色数字，避免彩色数值掩盖标签墨色回归。
+                        // 左下区域的 1M 标签独立于右侧绿色数字，避免彩色数值掩盖标签墨色回归。
                         if x < 15 && y >= bitmap.pixelsHigh / 2 {
                             if brightness < 0.25 { labelDark += 1 }
                             if brightness > 0.85 { labelLight += 1 }
@@ -11123,7 +11304,7 @@ enum KimiOfflineRegression {
                 return (count, top, bottom, dark, light, labelDark, labelLight)
             }
             let warnLine = StackImage.Line(label: "⚠ 5H", value: "100%", remaining: 100)
-            let plainLine = StackImage.Line(label: "7D", value: "100%", remaining: 100)
+            let plainLine = StackImage.Line(label: "1M", value: "100%", remaining: 100)
             for name in [NSAppearance.Name.aqua, .darkAqua] {
                 let appearance = NSAppearance(named: name)!
                 let warnImage = StackImage.make(line1: warnLine, line2: plainLine, appearance: appearance)
@@ -11456,10 +11637,15 @@ enum KimiOfflineRegression {
             try expect(inFlightVariant != skipFixtureModel(total: "1K"),
                        "footer refresh-in-flight must be captured by equality")
             var errorLineVariant = skipFixtureModel(total: "1K")
-            errorLineVariant.sevenDayErrorLine = "刷新失败：x · 最后成功 --"
+            errorLineVariant.fiveHourErrorLine = "刷新失败：x · 最后成功 --"
             try expect(errorLineVariant != skipFixtureModel(total: "1K"),
-                       "footer seven-day error line must be captured by equality")
+                       "footer five-hour error line must be captured by equality")
 
+            skipController.update(model: errorLineVariant, panelIsOpen: false)
+            _ = skipController.rebuildContentForTest(width: 300)
+            try expect(descendants(skipController.footerContainerForTest).compactMap { $0 as? NSTextField }
+                       .contains { $0.stringValue == "5 小时未更新" },
+                       "offline footer must refer to the rolling five-hour quota")
             // (d) 底栏单行化：版本胶囊/更新时间/刷新胶囊标识齐备、退出按钮不残留；
             //     在飞态模型重建后刷新胶囊禁点且标题「刷新中…」
             func footerButtons(_ controller: UsagePanelController) -> [PanelActionButton] {
@@ -11495,7 +11681,7 @@ enum KimiOfflineRegression {
                        && inFlightRefresh.attributedTitle.string.contains("刷新中"),
                        "in-flight refresh pill must be disabled and titled 刷新中…")
 
-            // MARK: 额度周期回顾卡片（固定 fixture：顺序 / 单槽几何 / 固定详情 / 短历史等高 / 空态与状态文案）
+            // MARK: 月度额度回顾卡片（固定 fixture：顺序 / 单槽几何 / 固定详情 / 短历史等高 / 空态与状态文案）
             try expect(QuotaCycleSnapshot.previewFixture.recordCount >= 13,
                        "preview fixture must offer at least 13 cycles for paging geometry checks")
             try expect(QuotaCycleSnapshot.previewShortFixture.recordCount == 4,
@@ -11520,17 +11706,17 @@ enum KimiOfflineRegression {
             guard let currentItem = previewItems.last else {
                 throw Failure(description: "preview fixture must include a current cycle")
             }
-            try expect(currentItem.usedText == "36%", "current primary value must use observed percent")
-            try expect(currentItem.detailTitle.contains("当前轮次")
-                       && currentItem.detailValue.contains("当前剩余 64%"),
+            try expect(currentItem.usedText == "42%", "current primary value must use observed percent")
+            try expect(currentItem.detailTitle.contains("本期")
+                       && currentItem.detailValue.contains("观测剩余 58%"),
                        "current status and remaining must remain in hover details")
             let expired = QuotaCyclePresentation.items(from: .previewFixture, resetElapsed: true).last
-            try expect(currentItem.currentSummary == "本轮已用 36%" && currentItem.isCurrent
+            try expect(currentItem.currentSummary == "本期已用 42%" && currentItem.isCurrent
                        && expired?.id == currentItem.id && expired?.isCurrent == false
                        && expired?.currentSummary == "等待重置确认"
                        && expired?.detailTitle.contains("等待重置确认") == true
-                       && expired?.detailValue.contains("当时剩余 64%") == true
-                       && expired?.accessibilityText.contains("当前剩余") == false,
+                       && expired?.detailValue.contains("当时剩余 58%") == true
+                       && expired?.accessibilityText.contains("观测剩余") == false,
                        "elapsed cycles must keep the last observation without claiming current balance")
             try expect(QuotaCycleVisualMetrics.canvasHeight == 96
                        && QuotaCycleVisualMetrics.barAreaHeight == 66
@@ -11538,6 +11724,72 @@ enum KimiOfflineRegression {
                        && KimiPanelVisuals.slotCornerRadius == 2
                        && QuotaCycleVisualMetrics.trackFillAlpha == 0.25,
                        "quota chart must use GLM v1.5.3 slot metrics")
+            // 额度备援/失效后历史仅表示最后一次 Code 记录。读数和菜单栏按相同的边界格式化。
+            let shortModel = QuotaCycleSnapshot.previewShortFixture
+            let offlineItems = QuotaCyclePresentation.items(from: shortModel, lastRecordOnly: true)
+            guard let lastCodeItem = offlineItems.last, let stamp = lastCodeItem.lastObservedAt else {
+                throw Failure(description: "last Code record missing")
+            }
+            try expect(!lastCodeItem.isCurrent && lastCodeItem.currentSummary?.contains("上次记录") == true
+                       && lastCodeItem.detailTitle.contains(Fmt.time(stamp)) && lastCodeItem.detailValue.contains("当时剩余")
+                       && !lastCodeItem.accessibilityText.contains("本期进行中"),
+                       "stale history must show the last Code timestamp instead of a current balance")
+            let resetAndStale = QuotaCyclePresentation.items(from: shortModel, resetElapsed: true, lastRecordOnly: true)
+            try expect(resetAndStale.last?.currentSummary == QuotaOverview.awaitingReset,
+                       "fallback must not hide pending reset confirmation")
+            for ratio in [0.0015, 0.803, 0.805, 0.9999, 1.0] {
+                var sample = shortModel
+                sample.current?.lastObservedUsedPercent = ratio * 100
+                let expected = Fmt.quotaPct(UsageNumber.remaining(ratio))
+                try expect(QuotaCyclePresentation.items(from: sample).last?.remainderSummary == "记录剩余 " + expected,
+                           "month history and overview disagree at \(ratio)")
+            }
+            // 仅模拟 AppKit 离屏窗口，不显示窗口、不读取真实账号。
+            for moon in [false, true] {
+                let state = QuotaCycleViewState(visibleItems: offlineItems, pageOffset: 0, pageCount: 1,
+                    hasMoreBeyondWindow: false, pinnedID: lastCodeItem.id, currentSummary: lastCodeItem.currentSummary)
+                var steps: [Int] = []
+                let section = QuotaCycleHistorySectionView(model: shortModel, state: state, expanded: true,
+                    target: NSApp!, action: #selector(NSApplication.hide(_:)), onPin: { _ in }, onPage: { _ in },
+                    onExtendWindow: {}, onStep: { steps.append($0) }, moonDetails: moon)
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 258, height: 224),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+                window.contentView = section
+                section.layoutSubtreeIfNeeded()
+                guard let chart = descendants(section).compactMap({ $0 as? QuotaCycleChartCanvas }).first else {
+                    throw Failure(description: "missing chart for last recorded month")
+                }
+                try expect(chart.isAccessibilityElement() && chart.accessibilityRole() == .group
+                           && !NSAccessibility.unignoredChildren(from: [chart]).isEmpty
+                           && chart.accessibilityPerformDecrement() && chart.accessibilityPerformIncrement()
+                           && steps == [-1, 1], "history must expose accessible month navigation")
+                func move(to x: CGFloat) throws {
+                    let point = chart.convert(CGPoint(x: x, y: chart.bounds.midY), to: nil)
+                    guard let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                        timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                        eventNumber: 0, clickCount: 0, pressure: 0) else {
+                        throw Failure(description: "could not create history hover event")
+                    }
+                    chart.mouseMoved(with: event)
+                }
+                func shows(_ item: QuotaCycleItem) -> Bool {
+                    chart.effectiveID == item.id && section.displayedItem == item
+                        && chart.accessibilityValue() as? String == item.accessibilityText
+                        && (moon ? section.showsInlineDetailsForPreview(item)
+                            : chart.toolTip?.contains(item.detailValue) == true)
+                }
+                let x = chart.groupFramesForTest[0].slot.midX
+                try move(to: x)
+                try expect(shows(offlineItems[0]), "short chart hover did not show the first month")
+                try move(to: 1)
+                try expect(shows(lastCodeItem), "moving into chart padding did not restore the pinned month")
+                try move(to: x)
+                window.contentView = nil
+                window.contentView = section
+                section.layoutSubtreeIfNeeded()
+                try expect(shows(lastCodeItem), "detaching a hovered chart left stale month details")
+            }
+
             let pendingItems = QuotaCyclePresentation.items(from: .previewPendingFixture)
             try expect(pendingItems.last?.detailTitle.contains("窗口变化待确认") == true,
                        "pending status must remain explicit")
@@ -11723,16 +11975,16 @@ enum KimiOfflineRegression {
 
             let historyController = UsagePanelController()
             historyController.previewReduceTransparencyOverride = false
-            /// 各行 → 卡片标题（剩余额度 / 本机用量 / 每日趋势 · 本机 / 额度周期回顾 / 工具明细 / 缓存命中）
+            /// 各行 → 卡片标题（剩余额度 / 本机用量 / 每日趋势 · 本机 / 月度额度回顾 / 工具明细 / 缓存命中）
             func cardTitles(_ rows: [NSView]) -> [String] {
                 rows.map { row in
                     descendants(row).compactMap { ($0 as? NSTextField)?.stringValue }
-                        .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"].contains($0) }
+                        .first { ["剩余额度", "本机用量", "每日趋势 · 本机", "月度额度回顾", "工具明细", "缓存命中"].contains($0) }
                 }.compactMap { $0 }
             }
             func historyCard(in rows: [NSView]) throws -> NSView {
                 guard let card = rows.first(where: { row in
-                    descendants(row).contains { ($0 as? NSTextField)?.stringValue == "额度周期回顾" }
+                    descendants(row).contains { ($0 as? NSTextField)?.stringValue == "月度额度回顾" }
                 }) else { throw Failure(description: "quota history card missing") }
                 return card
             }
@@ -11742,7 +11994,7 @@ enum KimiOfflineRegression {
             for width in [CGFloat(330), CGFloat(300)] {
                 let rows = historyController.rebuildContentForTest(width: width)
                 let order = cardTitles(rows)
-                try expect(order == ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"],
+                try expect(order == ["剩余额度", "本机用量", "每日趋势 · 本机", "月度额度回顾", "工具明细", "缓存命中"],
                            "card order wrong at \(width)pt: \(order)")
                 let card = try historyCard(in: rows)
                 try expect(abs(card.frame.width - (width - 32)) < 0.5,
@@ -11838,6 +12090,10 @@ enum KimiOfflineRegression {
             guard let oneCanvas = descendants(oneCard).compactMap({ $0 as? QuotaCycleChartCanvas }).first else {
                 throw Failure(description: "single quota chart canvas missing")
             }
+            let archive = descendants(oneCard).compactMap { $0 as? NSPopUpButton }.first
+            try expect(archive?.numberOfItems == 3 && archive?.item(at: 1)?.title.contains("规则调整，记录不完整") == true
+                       && archive?.item(at: 2)?.title.contains("85%") == true,
+                       "weekly summary or incomplete last week missing from the read-only archive")
             let oneGroups = oneCanvas.groupFramesForTest
             try expect(oneGroups.count == 1,
                        "single history must render one actual record")
@@ -12045,7 +12301,7 @@ enum KimiOfflineRegression {
             }
             try expect(!quotaUp.isEnabled && !cacheDown.isEnabled,
                        "edge rows must disable their out-of-range move button")
-            // 真实上移按钮事件（普通按钮无状态翻转，无窗口环境可靠）：额度周期回顾上移一格
+            // 真实上移按钮事件（普通按钮无状态翻转，无窗口环境可靠）：月度额度回顾上移一格
             guard let historyUp = editorButton(in: editor, "CardMoveUp.history") else {
                 throw Failure(description: "history move-up button missing")
             }
@@ -12060,7 +12316,7 @@ enum KimiOfflineRegression {
             settingsController.finishCardSettings()
             try expect(!settingsController.showingCardSettings, "card settings did not close")
             let appliedOrder = cardTitles(settingsController.rebuildContentForTest(width: 330))
-            try expect(appliedOrder == ["剩余额度", "本机用量", "额度周期回顾", "每日趋势 · 本机", "工具明细", "缓存命中"],
+            try expect(appliedOrder == ["剩余额度", "本机用量", "月度额度回顾", "每日趋势 · 本机", "工具明细", "缓存命中"],
                        "finished layout must apply to content cards: \(appliedOrder)")
             settingsController.showCardSettings()
             guard let reopenedEditor = settingsController.cardSettingsEditorForTest else {
@@ -12086,7 +12342,7 @@ enum KimiOfflineRegression {
             settingsController.restoreDefaultCardLayout()
             try expect(settingsController.panelLayout == .default, "restore default changed other prefs")
             let restoredOrder = cardTitles(settingsController.rebuildContentForTest(width: 330))
-            try expect(restoredOrder == ["剩余额度", "本机用量", "每日趋势 · 本机", "额度周期回顾", "工具明细", "缓存命中"],
+            try expect(restoredOrder == ["剩余额度", "本机用量", "每日趋势 · 本机", "月度额度回顾", "工具明细", "缓存命中"],
                        "restore default must reinstall every card in default order: \(restoredOrder)")
             settingsController.finishCardSettings()
 
@@ -12222,14 +12478,14 @@ enum KimiOfflineRegression {
 
             let absent = Fetcher.parseCodeUsagePayload([:])
             try expect(absent.fiveHourUsed == nil && absent.fiveHourError != nil, "missing 5H was not rejected")
-            try expect(absent.sevenDayUsed == nil && absent.sevenDayError != nil, "missing 7D was not rejected")
+            try expect(absent.sevenDayUsed == nil && absent.sevenDayError == nil && absent.monthError != nil, "absent quota created a weekly window")
 
             let partial = Fetcher.parseCodeUsagePayload([
                 "usage": ["limit": "100", "remaining": "25"],
                 "limits": [["window": ["duration": 300, "timeUnit": "TIME_UNIT_MINUTE"],
                             "detail": ["limit": "100", "used": "NaN", "remaining": "80"]]]
             ])
-            try expect(partial.sevenDayUsed == 0.75, "valid 7D window lost when 5H invalid")
+            try expect(partial.sevenDayUsed == nil, "unlabelled legacy quota became a weekly window")
             try expect(partial.fiveHourUsed == nil && partial.fiveHourError != nil,
                        "invalid 5H fields were treated as zero or accepted")
 
@@ -12239,7 +12495,7 @@ enum KimiOfflineRegression {
                             "detail": ["limit": "100", "used": "0"]]]
             ])
             try expect(partialReverse.fiveHourUsed == 0, "valid zero-use 5H value rejected")
-            try expect(partialReverse.sevenDayUsed == nil && partialReverse.sevenDayError != nil,
+            try expect(partialReverse.sevenDayUsed == nil && partialReverse.sevenDayError == nil,
                        "invalid 7D fields were treated as zero")
 
             // 新格式（2026-11 服务端迁移）：usages 字典 + used_ratio（数字或数字字符串）+ 可选 reset_time
@@ -12258,8 +12514,8 @@ enum KimiOfflineRegression {
             try expect(newFull.fiveHourReset == ISO.parse("2026-11-19T21:15:00Z")
                        && newFull.sevenDayReset == ISO.parse("2026-11-26T16:00:00Z"),
                        "new-schema reset_time lost")
-            try expect(newFull.monthUsedFallback == 0.4
-                       && newFull.monthResetFallback == ISO.parse("2026-12-01T00:00:00Z"),
+            try expect(newFull.monthUsed == 0.4
+                       && newFull.monthReset == ISO.parse("2026-12-01T00:00:00Z"),
                        "new-schema month_total fallback lost")
 
             // 迁移期实测形态：只有 5h/7d 且 used_ratio 为 0、无 reset_time、无 month 键——任意键缺省必须健壮
@@ -12272,34 +12528,34 @@ enum KimiOfflineRegression {
                        "absent new-schema reset_time fabricated")
             try expect(newMigrated.fiveHourError == nil && newMigrated.sevenDayError == nil,
                        "new-schema migration payload reported errors")
-            try expect(newMigrated.monthUsedFallback == nil,
+            try expect(newMigrated.monthUsed == nil && !newMigrated.hasCompleteQuota,
                        "absent month_total fabricated a fallback")
             let newBadMonth = Fetcher.parseCodeUsagePayload([
                 "usages": ["limit_5h": ["used_ratio": 0], "limit_7d": ["used_ratio": 0],
                            "limit_month_total": ["used_ratio": 2]]
             ])
-            try expect(newBadMonth.monthUsedFallback == nil,
+            try expect(newBadMonth.monthUsed == nil && newBadMonth.monthError != nil,
                        "out-of-range month_total fallback accepted")
 
-            // 键缺省报缺失、值非法报无效（错误文案沿用旧格式），越界/NaN/非字典一律拒绝
+            // 键缺省报缺失、值非法报无效（周窗可选，不使用无标识的旧字段），越界/NaN/非字典一律拒绝
             let newPartial = Fetcher.parseCodeUsagePayload(["usages": ["limit_5h": ["used_ratio": 0.1]]])
             try expect(newPartial.fiveHourUsed == 0.1 && newPartial.sevenDayUsed == nil
-                       && newPartial.sevenDayError != nil, "new-schema missing 7D not rejected")
+                       && newPartial.sevenDayError == nil && !newPartial.hasCompleteQuota, "missing weekly window must be optional")
             let newEmpty = Fetcher.parseCodeUsagePayload(["usages": [:]])
-            try expect(newEmpty.fiveHourError != nil && newEmpty.sevenDayError != nil,
+            try expect(newEmpty.fiveHourError != nil && newEmpty.monthError != nil,
                        "new-schema empty usages accepted")
             let newInvalid = Fetcher.parseCodeUsagePayload([
                 "usages": ["limit_5h": ["used_ratio": 1.5], "limit_7d": ["used_ratio": "NaN"]]
             ])
             try expect(newInvalid.fiveHourUsed == nil && newInvalid.fiveHourError != nil,
                        "out-of-range new-schema 5H ratio accepted")
-            try expect(newInvalid.sevenDayUsed == nil && newInvalid.sevenDayError != nil,
-                       "NaN new-schema 7D ratio accepted")
+            try expect(newInvalid.sevenDayUsed == nil && newInvalid.sevenDayError == "invalid 7D used_ratio",
+                       "NaN new-schema 7D ratio not reported as invalid")
             let newMalformed = Fetcher.parseCodeUsagePayload(["usages": ["limit_5h": "broken"]])
             try expect(newMalformed.fiveHourUsed == nil && newMalformed.fiveHourError != nil,
                        "non-dict new-schema 5H entry accepted")
 
-            // 新旧互斥：usages 在场即走新分支（旧格式键不参与）；无 usages 时回落旧格式
+            // 新格式优先：limit_5h 始终只走新分支；limit_7d 合法时新格式优先、不读旧 usage；无 usages 时整体走旧格式
             let bothFormats = Fetcher.parseCodeUsagePayload([
                 "usage": ["limit": 100, "remaining": 50],
                 "limits": [["window": ["duration": 300, "timeUnit": "TIME_UNIT_MINUTE"],
@@ -12309,6 +12565,48 @@ enum KimiOfflineRegression {
             try expect(bothFormats.fiveHourUsed == 0.9 && bothFormats.sevenDayUsed == 0.1,
                        "new-schema branch must win when usages present")
 
+            // 2026-12-23 线上实测形状——usages 只剩 limit_5h 与月度键、limit_7d 缺失，
+            // 同响应无周期的旧 usage 只能忽略（字符串 limit/remaining + 小数秒 resetTime），且旧 limits 只含 5H。
+            let personal = Fetcher.parseCodeUsagePayload([
+                "usage": ["limit": "100", "remaining": "100", "resetTime": "2026-12-25T10:47:25.484869Z"],
+                "limits": [["window": ["duration": 300, "timeUnit": "TIME_UNIT_MINUTE"],
+                            "detail": ["limit": "100", "used": "2", "remaining": "98",
+                                       "resetTime": "2026-12-23T14:47:25.484869Z"]]],
+                "usages": [
+                    "limit_5h": ["used_ratio": 0.0218, "reset_time": "2026-12-23T14:47:25Z"],
+                    "limit_month_total": ["used_ratio": 0.0015, "reset_time": "2027-01-17T10:47:51Z"],
+                    "limit_month_code": ["used_ratio": 0.0015, "reset_time": "2027-01-17T10:47:51Z"]
+                ]
+            ])
+            try expect(personal.fiveHourUsed == 0.0218 && personal.fiveHourError == nil
+                       && personal.sevenDayUsed == nil && personal.sevenDayError == nil
+                       && personal.sevenDayReset == nil && personal.monthUsed == 0.0015
+                       && personal.hasCompleteQuota,
+                       "unlabelled 100/100 was interpreted as a weekly window")
+            let observed = Date(timeIntervalSince1970: 1_798_000_000)
+            try expect(QuotaObservation.accepted(requestStartedAt: observed, observedAt: observed,
+                                                 usedRatio: personal.monthUsed, reset: personal.monthReset,
+                                                 error: personal.monthError)?.usedPercent == 0.15,
+                       "monthly observation must use the shared quota")
+            let codeOnly = Fetcher.parseCodeUsagePayload(["usages": [
+                "limit_5h": ["used_ratio": 0], "limit_month_code": ["used_ratio": 0.5]]])
+            try expect(codeOnly.monthUsed == nil && codeOnly.monthError != nil && !codeOnly.hasCompleteQuota,
+                       "Code-specific consumption must never replace the shared monthly quota")
+            let brokenSevenCases: [Any] = [["used_ratio": 1.2], ["used_ratio": true], ["used_ratio": NSNull()],
+                                           ["used_ratio": "abc"], "broken", NSNull()]
+            for brokenSeven in brokenSevenCases {
+                let invalidWithLegacy = Fetcher.parseCodeUsagePayload([
+                    "usage": ["limit": "100", "remaining": "40", "resetTime": "2026-12-25T10:47:25Z"],
+                    "limits": [["window": ["duration": 300, "timeUnit": "TIME_UNIT_MINUTE"],
+                                "detail": ["limit": "100", "remaining": "10"]]],
+                    "usages": ["limit_5h": "broken", "limit_7d": brokenSeven,
+                               "limit_month_total": ["used_ratio": 0.8]]
+                ])
+                try expect(invalidWithLegacy.sevenDayUsed == nil && invalidWithLegacy.sevenDayReset == nil
+                           && invalidWithLegacy.sevenDayError != nil && invalidWithLegacy.monthUsed == 0.8
+                           && invalidWithLegacy.fiveHourUsed == nil && invalidWithLegacy.fiveHourError != nil,
+                           "malformed quota was repaired from an unlabelled legacy field")
+            }
             try expect(Fetcher.parseMonthUsagePayload(["balances": [
                 ["feature": "FEATURE_OMNI", "amountUsedRatio": 0.5]
             ]]).monthUsed == 0.5, "valid monthly ratio rejected")
@@ -12371,11 +12669,28 @@ enum KimiOfflineRegression {
                     completion(url.path.hasSuffix("/usages") ? code : month, httpResponse(url, 200), nil)
                 }
                 var quota = UsageData()
-                Fetcher.fetchCodeUsage(apiKey: "fixture") { quota.applyCodeUsage($0) }
-                Fetcher.fetchMonthUsage(webToken: "fixture") { quota.applyMonthUsage($0) }
+                Fetcher.fetchCodeUsage(apiKey: "fixture") { quota.applyCodeUsage($0, at: observed) }
+                Fetcher.fetchMonthUsage(webToken: "fixture") { quota.applyMonthUsage($0, at: observed) }
                 try expect(quota.hasCompleteQuota && quota.fiveHourUsed == 0.25 &&
-                           quota.sevenDayUsed == 0.6 && quota.monthUsed == 0.2,
+                           quota.sevenDayUsed == nil && quota.monthUsed == 0.2 && quota.monthSource == .web,
                            "unrelated malformed quota rows lost valid windows: 5H=\(String(describing: quota.fiveHourUsed)), 7D=\(String(describing: quota.sevenDayUsed)), month=\(String(describing: quota.monthUsed))")
+            }
+
+            // 经完整 HTTP/JSON 解析与 applyCodeUsage 校验新个人双窗，不读取无周期的旧 usage
+            do {
+                let body = Data(#"{"usage":{"limit":"100","remaining":"75","resetTime":"2026-12-25T10:47:25.484869Z"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","used":"25","remaining":"75"}}],"usages":{"limit_5h":{"used_ratio":0.25,"reset_time":"2026-12-23T14:47:25Z"},"limit_month_total":{"used_ratio":0.1,"reset_time":"2027-01-17T10:47:51Z"}}}"#.utf8)
+                let month = Data(#"{"balances":[{"feature":"FEATURE_OMNI","amountUsedRatio":"0.1"}]}"#.utf8)
+                Fetcher.transport = { request, completion in
+                    let url = request.url!
+                    completion(url.path.hasSuffix("/usages") ? body : month, httpResponse(url, 200), nil)
+                }
+                var quota = UsageData()
+                Fetcher.fetchCodeUsage(apiKey: "fixture") { quota.applyCodeUsage($0, at: observed) }
+                Fetcher.fetchMonthUsage(webToken: "fixture") { quota.applyMonthUsage($0, at: observed) }
+                try expect(quota.hasCompleteQuota && quota.fiveHourUsed == 0.25 && quota.sevenDayUsed == nil
+                           && quota.monthSource == .code && quota.monthUsed == 0.1
+                           && quota.monthReset == ISO.parse("2027-01-17T10:47:51Z"),
+                           "personal monthly quota lost or spurious weekly window")
             }
 
             // A) 并发 refreshWebToken 单飞：只发一次真实（模拟）请求，所有 waiter 拿到同一 token
@@ -12524,12 +12839,12 @@ enum KimiOfflineRegression {
             var oldUsage = UsageData()
             oldUsage.fiveHourUsed = 0.1; oldUsage.sevenDayUsed = 0.2; oldUsage.monthUsed = 0.3
             oldUsage.planName = "old-plan"; oldUsage.accountName = "old-name"; oldUsage.accountPhone = "old-phone"
-            oldUsage.fiveHourError = "old-error"; oldUsage.monthUsedFallback = 0.4
+            oldUsage.fiveHourError = "old-error"; oldUsage.monthSource = .code; oldUsage.monthObservedAt = Date()
             oldUsage.scanCompleted = true; oldUsage.daily = ["day": [10, 5]]
             oldUsage.clearAccountData()
             try expect(oldUsage.fiveHourUsed == nil && oldUsage.sevenDayUsed == nil && oldUsage.monthUsed == nil
                        && oldUsage.planName == nil && oldUsage.accountName == nil && oldUsage.accountPhone == nil
-                       && oldUsage.fiveHourError == nil && oldUsage.monthUsedFallback == nil
+                       && oldUsage.fiveHourError == nil && oldUsage.monthSource == nil && oldUsage.monthObservedAt == nil
                        && oldUsage.scanCompleted && oldUsage.daily["day"] == [10, 5],
                        "scope reset leaked account values or cleared device statistics")
             try Data("{bad".utf8).write(to: URL(fileURLWithPath: fetchAuthPath))
@@ -13770,7 +14085,7 @@ enum KimiOfflineRegression {
             try expect(UpdateCheck.displayNotes("   ") == "本版本暂未提供详细更新说明", "empty update notes")
             try expect(UpdateCheck.displayNotes("## 新增\n- **新功能**") == "新增\n• 新功能", "update notes formatting")
 
-            // 额度周期回顾接入回归：临时 root、假 API Key、注入 writer 与 recorder，
+            // 月度额度回顾接入回归：临时 root、假 API Key、注入 writer 与 recorder，
             // 不读真实凭据、不联网、不触碰真实 Application Support。
             let historyRoot = root.appendingPathComponent("quota-history", isDirectory: true)
             let atomicHistoryWriter: QuotaCycleStore.Writer = { data, url in
@@ -13779,11 +14094,11 @@ enum KimiOfflineRegression {
             // 生产样本 gate：只用本轮响应自身的合法值构造样本——失败轮、缺字段轮绝不
             // 入账，更不能回读 merged 旧值补样本。
             let requestStartedAt = Date(timeIntervalSince1970: 1_800_000_000)
-            let requestReset = requestStartedAt.addingTimeInterval(604800)
+            let requestReset = requestStartedAt.addingTimeInterval(QuotaPace.monthDuration)
             let observedAt = requestStartedAt.addingTimeInterval(1)
             try expect(QuotaObservation.accepted(requestStartedAt: requestStartedAt, observedAt: observedAt,
                         usedRatio: 0.43, reset: requestReset, error: nil)?.usedPercent == 43,
-                       "valid 7-day response must yield a 43% sample")
+                       "valid monthly response must yield a 43% sample")
             try expect(QuotaObservation.accepted(requestStartedAt: requestStartedAt, observedAt: observedAt,
                         usedRatio: nil, reset: requestReset, error: nil) == nil,
                        "nil ratio this round must not fall back to old usage values")
@@ -14042,35 +14357,41 @@ enum KimiOfflineRegression {
             }
             try expect(concFailures == 0, "concurrent ISO.parse / TokenAggregator.dayString failed \(concFailures) times")
 
-            // 2) monthUsedFallback 新鲜度修复：备援补位并清错误后再推进 lastMonthSuccessAt
+            // 月度备援与上次观测时间。一次请求的 Code 响应决定余额与到期时间，Web 不覆盖它。
             let fbPrev = Date(timeIntervalSince1970: 1_800_000_000)
             let fbNow = fbPrev.addingTimeInterval(900)
             let fbReset = fbNow.addingTimeInterval(86400)
-            var fbPrimaryFailed = UsageData()
-            fbPrimaryFailed.monthError = "HTTP 500"
-            fbPrimaryFailed.monthUsedFallback = 0.42
-            fbPrimaryFailed.monthResetFallback = fbReset
-            let fbUpdatedA = MonthFallbackPolicy.resolve(&fbPrimaryFailed, previousSuccessAt: fbPrev, at: fbNow)
-            try expect(fbPrimaryFailed.monthUsed == 0.42
-                       && fbPrimaryFailed.monthReset == fbReset
-                       && fbPrimaryFailed.monthError == nil
-                       && fbUpdatedA == fbNow,
-                       "monthUsedFallback must clear error and advance lastMonthSuccessAt when primary fails")
-            var fbNoWebToken = UsageData()
-            fbNoWebToken.monthError = "未检测到 Kimi 网页登录态，请打开并登录 Kimi 桌面端"
-            fbNoWebToken.monthUsedFallback = 0.35
-            let fbUpdatedB = MonthFallbackPolicy.resolve(&fbNoWebToken, previousSuccessAt: nil, at: fbNow)
-            try expect(fbNoWebToken.monthUsed == 0.35
-                       && fbNoWebToken.monthError == nil
-                       && fbUpdatedB == fbNow,
-                       "monthUsedFallback must clear missing-webToken error and initialize lastMonthSuccessAt")
-            var fbBothFailed = UsageData()
-            fbBothFailed.monthError = "HTTP 500"
-            let fbUpdatedC = MonthFallbackPolicy.resolve(&fbBothFailed, previousSuccessAt: fbPrev, at: fbNow)
-            try expect(fbBothFailed.monthUsed == nil
-                       && fbBothFailed.monthError == "HTTP 500"
-                       && fbUpdatedC == fbPrev,
-                       "failed month refresh without fallback must not advance lastMonthSuccessAt")
+            var monthly = UsageData()
+            var direct = UsageData()
+            direct.applyCodeUsage(UsageData(monthUsed: 0.4, monthReset: fbReset), at: fbPrev)
+            direct.applyMonthUsage(UsageData(monthError: "未登录"))
+            monthly.acceptMonth(direct, includeWeb: true)
+            try expect(monthly.monthSource == .code && monthly.monthObservedAt == fbPrev
+                       && monthly.monthError == nil, "Code month lost without a Web login")
+            var failed = UsageData()
+            failed.applyCodeUsage(UsageData(monthError: "HTTP 500"))
+            monthly.acceptMonth(failed, includeWeb: false)
+            try expect(monthly.monthError == "HTTP 500" && monthly.monthUsed == 0.4
+                       && monthly.monthObservedAt == fbPrev, "offline quota advanced last success or lost display")
+            var differentCycle = failed
+            differentCycle.applyMonthUsage(UsageData(monthUsed: 0.8, monthReset: fbReset.addingTimeInterval(60)), at: fbNow)
+            monthly.acceptMonth(differentCycle, includeWeb: true)
+            try expect(monthly.monthError != nil && monthly.monthSource == .code && monthly.monthObservedAt == fbPrev,
+                       "unmatched subscription period was merged")
+            var backup = failed
+            backup.applyMonthUsage(UsageData(monthUsed: 0.42, monthReset: fbReset.addingTimeInterval(0.91)), at: fbNow)
+            monthly.acceptMonth(backup, includeWeb: true)
+            monthly.acceptMonth(failed, includeWeb: false)
+            try expect(monthly.monthUsed == 0.42 && monthly.monthSource == .web && monthly.monthError == nil
+                       && monthly.monthObservedAt == fbNow, "Web fallback rejected or timestamp advanced on a fast tick")
+
+            monthly.acceptMonth(differentCycle, includeWeb: true)
+            try expect(monthly.monthError != nil && monthly.monthUsed == 0.42 && monthly.lastCodeMonthReset == fbReset,
+                       "a second Web fallback dropped the original Code period")
+            monthly.clearAccountData()
+            try expect(monthly.lastCodeMonthReset == nil, "Code period leaked across accounts")
+            try expect(UsageNumber.remaining(0.5, reset: fbNow, now: fbNow) == nil &&
+                       UsageNumber.remaining(0.5, reset: nil, now: fbNow) == 0.5, "elapsed quota reused by diagnostics")
 
             // 3) 未变文件过期日键裁剪（含二次扫描零写盘）、Hermes 卸载后 rowCacheDays 裁剪与单趟分区等价性
             let pruneRoot = root.appendingPathComponent("unchanged-prune").path

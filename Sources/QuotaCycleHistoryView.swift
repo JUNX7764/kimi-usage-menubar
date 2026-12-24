@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// 额度周期回顾的展示与交互。只读取面板注入的快照和重置状态。
+// 月度额度回顾的展示与交互。只读取面板注入的快照和读数状态。
 
 // MARK: - 展示模型（纯函数，可离线断言）
 
@@ -35,6 +35,7 @@ struct QuotaCycleItem: Equatable {
     let currentSummary: String?
     /// 月相状态行只补充可说明语义的余量。观测缺口、未确认的变化不能当成可用余额。
     let remainderSummary: String?
+    var showsLastRecordTime = false
 }
 
 enum QuotaCyclePresentation {
@@ -64,20 +65,35 @@ enum QuotaCyclePresentation {
         return dayFormatter.string(from: date)
     }
 
-    private static func percent(_ value: Double) -> String {
-        String(format: "%.0f%%", value)
+    // 已用比例不触发「剩余不足 20%」规则。剩余比例则复用顶部和菜单栏的算法。
+    private static func usedText(_ value: Double) -> String {
+        if value > 0 && value < 1 { return "<1%" }
+        if value >= 99.5 && value < 100 { return ">99%" }
+        return String(format: "%.0f%%", value)
+    }
+
+    static func archiveLine(_ week: ArchivedQuotaWeek) -> String {
+        let dates = "\(dayLabel(week.firstObservedAt))–\(dayLabel(week.lastObservedAt))"
+        guard let end = week.end else { return dates + "   规则调整，记录不完整" }
+        let used = usedText(week.lastObservedUsedPercent)
+        switch end {
+        case .natural: return dates + "   最后观测已用 " + used
+        case .gap: return dates + "   最后观测已用 " + used + " · 观测缺口"
+        case .windowChanged: return dates + "   最后观测已用 " + used + " · 窗口变化"
+        }
     }
 
     /// 全部轮次（已结束 + 当前），按时间旧→新排列；当前轮永远在最后（最新一屏最右）。
     /// 待确认候选不产生新的已确认历史柱，只体现在当前轮详情文案里。
-    static func items(from snapshot: QuotaCycleSnapshot, resetElapsed: Bool = false) -> [QuotaCycleItem] {
+    static func items(from snapshot: QuotaCycleSnapshot, resetElapsed: Bool = false,
+                      lastRecordOnly: Bool = false) -> [QuotaCycleItem] {
         var items: [QuotaCycleItem] = []
         for record in snapshot.closed {
             items.append(makeClosedItem(record))
         }
         if let current = snapshot.current {
             items.append(makeCurrentItem(current, pending: snapshot.pendingTransition,
-                                         resetElapsed: resetElapsed))
+                                         resetElapsed: resetElapsed, lastRecordOnly: lastRecordOnly))
         }
         return items
     }
@@ -85,17 +101,16 @@ enum QuotaCyclePresentation {
     // 窗口化浏览的范围/条数计算在 QuotaCycleBrowser 上（纯整数，可离线断言）。
 
     private static func startPrecision(_ record: QuotaCycleRecord) -> String {
-        switch record.startKind {
-        case .inferred: return "开始时间为推算"
-        case .observedTransition: return "开始时间已观测"
-        case .afterGap: return "开始时间未知（观测缺口之后）"
-        }
+        if let start = record.startedAt { return "订阅周期开始于" + fullLabel(start) }
+        return "周期开始时间未知，从" + fullLabel(record.firstObservedAt) + "起记录"
     }
 
     private static func makeClosedItem(_ record: QuotaCycleRecord) -> QuotaCycleItem {
-        let start = dayLabel(record.inferredStartAt ?? record.firstObservedAt)
+        let start = dayLabel(record.startedAt ?? record.firstObservedAt)
+        let observedStart = record.startedAt == nil ? start + "起记录" : start
         let used = record.lastObservedUsedPercent
-        let remaining = record.remainingAtLastObservation
+        let formattedUsed = usedText(used)
+        let remaining = Fmt.quotaPct(record.remainingAtLastObservation / 100)
         let title: String
         let value: String
         let spokenEnd: String
@@ -103,60 +118,76 @@ enum QuotaCyclePresentation {
         switch record.end {
         case .natural:
             // 正常到期：到期时刻 = 接口 reset，非约值。
-            title = "\(start)–\(dayLabel(record.expectedResetAt)) · 正常到期"
-            let remainder = record.wasObservedFull ? "已用满" : "到期未用约 \(percent(remaining))"
+            title = "\(observedStart)–\(dayLabel(record.expectedResetAt)) · 正常到期"
+            let remainder = record.wasObservedFull ? "已用满" : "到期未用约 \(remaining)"
             remainderSummary = remainder
-            value = "最后观测已用 \(percent(used)) · \(remainder)"
+            value = "最后观测已用 \(formattedUsed) · \(remainder)"
             spokenEnd = "正常到期"
         case .windowChanged:
             // 异常窗口变化：边界只有观测区间，标（约）；原因未知，不归因。
-            title = "\(start)–\(dayLabel(record.boundaryUpper))（约） · 窗口变化（原因未知）"
-            value = "最后观测已用 \(percent(used)) · 窗口变化前剩余约 \(percent(remaining))"
+            title = "\(observedStart)–\(dayLabel(record.boundaryUpper))（约） · 窗口变化（原因未知）"
+            value = "最后观测已用 \(formattedUsed) · 窗口变化前剩余约 \(remaining)"
             spokenEnd = "窗口变化，原因未知"
         case .gap:
             // 观测缺口：不计算确定的到期未用百分比。
-            title = "\(start)–\(dayLabel(record.boundaryUpper))（约） · 观测缺口"
-            value = "最后观测已用 \(percent(used)) · 观测缺口，剩余无法判定"
+            title = "\(observedStart)–\(dayLabel(record.boundaryUpper))（约） · 观测缺口"
+            value = "最后观测已用 \(formattedUsed) · 观测缺口，剩余无法判定"
             spokenEnd = "观测缺口，剩余无法判定"
         case .none:
-            title = "\(start)–\(dayLabel(record.boundaryUpper))（约）"
-            value = "最后观测已用 \(percent(used))"
+            title = "\(observedStart)–\(dayLabel(record.boundaryUpper))（约）"
+            value = "最后观测已用 \(formattedUsed)"
             spokenEnd = "结束状态未知"
         }
-        let accessibility = "\(startPrecision(record))，\(spokenEnd)，已用 \(percent(used))"
-            + (record.end == .gap ? "" : "，剩余 \(percent(remaining))")
+        let accessibility = "\(startPrecision(record))，\(spokenEnd)，已用 \(formattedUsed)"
+            + (record.end == .gap ? "" : "，剩余 \(remaining)")
             + "，最后观测时间 \(fullLabel(record.lastObservedAt))"
         return QuotaCycleItem(
             id: record.id, startLabel: start, usedPercent: used,
-            usedText: percent(used),
+            usedText: formattedUsed,
             isCurrent: false, detailTitle: title, detailValue: value,
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility, currentSummary: nil,
             remainderSummary: remainderSummary)
     }
 
     private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?,
-                                        resetElapsed: Bool) -> QuotaCycleItem {
-        let start = dayLabel(record.inferredStartAt ?? record.firstObservedAt)
+                                        resetElapsed: Bool, lastRecordOnly: Bool) -> QuotaCycleItem {
+        let start = dayLabel(record.startedAt ?? record.firstObservedAt)
         let used = record.lastObservedUsedPercent
-        let remaining = record.remainingAtLastObservation
+        let formattedUsed = usedText(used)
+        let remaining = Fmt.quotaPct(record.remainingAtLastObservation / 100)
         // 重置尚未确认时保留最后观测，不能把旧余额当作当前可用额度。
         let pendingText = resetElapsed ? QuotaOverview.awaitingReset
             : pending.map { $0.isProportionFix ? "用量下调待确认" : "窗口变化待确认" }
-        let end = resetElapsed ? dayLabel(record.expectedResetAt) : "至今"
-        let title = "\(start)–\(end)（约） · \(pendingText ?? "当前轮次")"
-        let value = pendingText != nil
-            ? "上次确认已用 \(percent(used)) · 当时剩余 \(percent(remaining))"
-            : "已用 \(percent(used)) · 当前剩余 \(percent(remaining))"
-        let spokenState = pendingText ?? "当前轮次进行中"
+        // 顶部可切到会员接口，历史只写入带重置时间的 Code 读数。
+        // 在两者脱节时显示最后一次确认的时间，不能把上次记录标成实时余额。
+        let isCurrent = !lastRecordOnly && pendingText == nil
+        let title: String
+        let summary: String
+        if lastRecordOnly {
+            let stamp = "\(dayLabel(record.lastObservedAt)) \(Fmt.time(record.lastObservedAt))"
+            title = pendingText.map { "\(stamp) 记录 · \($0)" } ?? "上次记录 \(stamp)"
+            summary = pendingText ?? title
+        } else {
+            let end = dayLabel(record.expectedResetAt)
+            title = record.startedAt == nil
+                ? "\(start) 起记录 · " + (pendingText ?? "\(end) 重置")
+                : "\(start)–\(end) · \(pendingText ?? "本期")"
+            summary = pendingText ?? "本期已用 \(formattedUsed)"
+        }
+        let value = isCurrent
+            ? "已用 \(formattedUsed) · 观测剩余 \(remaining)"
+            : "上次确认已用 \(formattedUsed) · 当时剩余 \(remaining)"
+        let spokenState = pendingText ?? (isCurrent ? "本期进行中" : "上次 Code 记录")
         let accessibility = "\(startPrecision(record))，\(spokenState)，\(value)"
             + "，最后观测时间 \(fullLabel(record.lastObservedAt))"
         return QuotaCycleItem(
             id: record.id, startLabel: start, usedPercent: used,
-            usedText: percent(used),
-            isCurrent: pendingText == nil, detailTitle: title, detailValue: value,
+            usedText: formattedUsed,
+            isCurrent: isCurrent, detailTitle: title, detailValue: value,
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility,
-            currentSummary: pendingText ?? "本轮已用 \(percent(used))",
-            remainderSummary: pendingText == nil ? "剩余 \(percent(remaining))" : nil)
+            currentSummary: summary,
+            remainderSummary: pendingText == nil ? (isCurrent ? "记录剩余 " : "当时剩余 ") + remaining : nil,
+            showsLastRecordTime: lastRecordOnly && pendingText == nil)
     }
 }
 
@@ -190,8 +221,8 @@ final class QuotaCycleChartCanvas: NSView {
     private(set) var hoveredID: UUID?
     /// 点击固定选择回调（控制器记录稳定 ID）。
     var onPin: ((UUID) -> Void)?
-    /// 悬停变化回调（nil = 移出，恢复固定选择展示）。
-    var onHover: ((UUID?) -> Void)?
+    /// 只发布高亮对应的实际读数，避免状态行、提示与辅助功能各自推算。
+    var onDisplay: ((QuotaCycleItem?) -> Void)?
     /// 左右方向键逐组（可能跨页/触发扩展，由控制器裁决）。
     var onStep: ((Int) -> Void)?
     private var trackingArea: NSTrackingArea?
@@ -210,6 +241,10 @@ final class QuotaCycleChartCanvas: NSView {
         // 点击固定后画布是第一响应者（方向键逐组），但不绘制整幅焦点外框；
         // 键盘当前列只由品牌蓝日期/百分比表达，不叠加底板或基线。
         focusRingType = .none
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("月度额度回顾柱状图")
+        setAccessibilityHelp("每根灰色槽表示一个订阅月的额度上限，蓝色填充表示已用比例。左右方向键切换订阅月。")
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -217,14 +252,12 @@ final class QuotaCycleChartCanvas: NSView {
     /// 当前实际高亮的轮次（悬停优先）。
     var effectiveID: UUID? { hoveredID ?? fallbackID }
 
-    private func effectiveItem() -> QuotaCycleItem? {
-        items.first { $0.id == effectiveID } ?? items.last
-    }
-
-    /// 经典版提示随「悬停 ?? 固定 ?? 本屏最新」联动。月相版不在画布注册提示。
-    private func syncTooltip(to item: QuotaCycleItem?) {
-        guard !moonDetails else { return }
-        toolTip = item.map { "\($0.detailTitle)\n\($0.detailValue)" }
+    private func syncSelection() {
+        let item = items.first { $0.id == effectiveID } ?? items.last
+        if !moonDetails { toolTip = item.map { "\($0.detailTitle)\n\($0.detailValue)" } }
+        setAccessibilityValue(item?.accessibilityText)
+        onDisplay?(item)
+        needsDisplay = true
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -375,12 +408,14 @@ final class QuotaCycleChartCanvas: NSView {
         return frames.firstIndex(where: { $0.slot.contains(CGPoint(x: x, y: bounds.midY)) })
     }
 
-    override func updateTrackingAreas() { installTrackingArea() }
-    // 面板重建、Popover 关开切换：不依赖 AppKit 时机，入窗/布局时主动重挂
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        installTrackingArea()
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         // 面板重建、Popover 关开切换：不依赖 AppKit 时机，入窗/布局时主动重挂
-        if window == nil { hoveredID = nil }
+        if window == nil { setHover(nil) }
         installTrackingArea()
     }
     override func layout() {
@@ -406,52 +441,48 @@ final class QuotaCycleChartCanvas: NSView {
         updateHover(at: convert(event.locationInWindow, from: nil).x)
     }
     private func updateHover(at x: CGFloat) {
-        guard let index = itemIndex(atX: x) else { return }
-        let id = items[index].id
+        // 不足六轮时左侧是空白区，进入空白和离开画布均应恢复固定项。
+        setHover(itemIndex(atX: x).map { items[$0].id })
+    }
+    private func setHover(_ id: UUID?) {
         guard id != hoveredID else { return }
         hoveredID = id
-        onHover?(id)
-        let item = items[index]
-        syncTooltip(to: item)
-        setAccessibilityValue(item.accessibilityText)
-        needsDisplay = true
+        syncSelection()
     }
     override func mouseExited(with event: NSEvent) {
-        // 移出图表：tooltip 与顶部主数值恢复固定选择（默认本屏最新一轮）。
-        guard hoveredID != nil else { return }
-        hoveredID = nil
-        onHover?(nil)
-        syncTooltip(to: effectiveItem())
-        needsDisplay = true
+        setHover(nil)
     }
     override func mouseDown(with event: NSEvent) {
         let x = convert(event.locationInWindow, from: nil).x
-        guard let index = itemIndex(atX: x) else { return }
+        guard let index = itemIndex(atX: x) else { setHover(nil); return }
         hoveredID = nil
-        onHover?(nil)
         window?.makeFirstResponder(self)   // 点击后即可用方向键继续逐组（无外框，仅列级高亮）
+        setFallback(items[index].id)
         onPin?(items[index].id)
-        syncTooltip(to: items[index])      // 点击固定后 tooltip/详情对应固定项
-        needsDisplay = true
     }
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 123: onStep?(-1)   // ← 向更早一组
-        case 124: onStep?(1)    // → 向更新一组
+        case 123: step(-1)   // ← 向更早一组
+        case 124: step(1)    // → 向更新一组
         default: super.keyDown(with: event)
         }
     }
 
-    /// 重建后由上层注入固定选择（nil = 本屏最新一轮为默认）；tooltip 跟随固定项。
-    func setFallback(_ id: UUID?) {
-        fallbackID = id ?? items.last?.id
-        setAccessibilityValue(fallbackItem()?.accessibilityText ?? "")
-        if hoveredID == nil { syncTooltip(to: fallbackItem()) }
-        needsDisplay = true
+    override func accessibilityPerformIncrement() -> Bool { step(1) }
+    override func accessibilityPerformDecrement() -> Bool { step(-1) }
+
+    @discardableResult
+    private func step(_ delta: Int) -> Bool {
+        guard let onStep, !items.isEmpty else { return false }
+        setHover(nil)
+        onStep(delta)
+        return true
     }
 
-    func fallbackItem() -> QuotaCycleItem? {
-        items.first { $0.id == fallbackID } ?? items.last
+    /// 重建时由上层注入固定选择（nil = 本屏最新一轮为默认）。
+    func setFallback(_ id: UUID?) {
+        fallbackID = items.first { $0.id == id }?.id ?? items.last?.id
+        syncSelection()
     }
 }
 
@@ -474,7 +505,7 @@ struct QuotaCycleViewState: Equatable {
     let currentSummary: String?
 }
 
-/// 额度周期回顾：标题行 + 图例行（图例/更早/翻页）+ 额度槽 + 选中状态行。
+/// 月度额度回顾：标题行 + 图例行（图例/更早/翻页）+ 额度槽 + 选中状态行。
 /// 图例与分页在图上方。经典版图下只保留轮次状态，月相明细在同一行补充可确认的余量。
 /// 交互整列命中：悬停临时详情、点击固定、方向键逐组跨页。
 final class QuotaCycleHistorySectionView: NSView {
@@ -525,9 +556,16 @@ final class QuotaCycleHistorySectionView: NSView {
 
         canvas.moonDetails = moonDetails
         let root = PanelUI.stack(spacing: moonDetails ? 4 : 6)
-        let summary = model.persistenceFailed
-            ? (model.loaded ? "历史未保存" : "历史读取失败")
-            : state.currentSummary
+        let summary: String?
+        if model.persistenceFailed {
+            summary = model.loaded ? "历史未保存" : "历史读取失败"
+        } else if moonDetails, expanded, let latest = state.visibleItems.last,
+                  latest.showsLastRecordTime {
+            // 上次记录的时间已在图下显示，展开后标题行改为对应的历史读数。
+            summary = "上次已用 \(latest.usedText)"
+        } else {
+            summary = state.currentSummary
+        }
         // 与标题摘要一致，折叠预览固定展示最新记录，不随历史翻页或悬停改变。
         var preview: MoonSectionPreview?
         if moonDetails, !expanded, model.loaded, !model.persistenceFailed {
@@ -536,7 +574,7 @@ final class QuotaCycleHistorySectionView: NSView {
             if !latest.isEmpty { preview = .cycles(latest.map { $0.lastObservedUsedPercent }) }
         }
         PanelUI.addFullWidth(
-            KimiSectionHeading.make(title: "额度周期回顾", icon: "clock.arrow.circlepath",
+            KimiSectionHeading.make(title: "月度额度回顾", icon: "clock.arrow.circlepath",
                                     expanded: expanded, target: target, action: action, summary: summary,
                                     moonDetails: moonDetails, preview: preview), to: root)
 
@@ -550,7 +588,7 @@ final class QuotaCycleHistorySectionView: NSView {
             } else if state.visibleItems.isEmpty {
                 // 空态：从首次成功读取后开始记录；不伪造历史柱
                 let placeholder = PanelUI.label(
-                    "从首次成功读取 7 天额度后开始记录", size: 11, color: .secondaryLabelColor)
+                    "从首次成功读取月度总额度和重置时间后开始记录", size: 11, color: .secondaryLabelColor)
                 PanelUI.addFullWidth(placeholder, to: root)
             } else {
                 // 上限放在图例行，避免满页时第一根柱遮住 100% 刻度。
@@ -591,7 +629,6 @@ final class QuotaCycleHistorySectionView: NSView {
 
                 canvas.heightAnchor.constraint(
                     equalToConstant: QuotaCycleVisualMetrics.canvasHeight).isActive = true
-                canvas.setAccessibilityLabel("额度周期回顾柱状图，每根灰色额度槽为上限 100%，槽内蓝色填充为已用比例")
                 PanelUI.addFullWidth(canvas, to: root)
                 if moonDetails {
                     let status = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 0)
@@ -610,12 +647,11 @@ final class QuotaCycleHistorySectionView: NSView {
                 }
 
                 canvas.items = state.visibleItems
-                canvas.onHover = { [weak self] id in self?.updateSelectionDisplay(hovering: id) }
+                canvas.onDisplay = { [weak self] item in self?.updateSelectionDisplay(item) }
                 canvas.onPin = { [weak self] id in
                     guard let self else { return }
                     onPin(id)   // 控制器记录稳定 ID（不重建，视图就地更新）
                     self.viewState.pinnedID = id
-                    self.updateSelectionDisplay(hovering: nil)
                 }
                 canvas.onStep = onStep
                 back.target = self
@@ -634,7 +670,30 @@ final class QuotaCycleHistorySectionView: NSView {
                 earlierButton.setAccessibilityLabel("更早记录：再载入 12 个周期")
                 backButton.setAccessibilityLabel("更早 6 个周期")
                 forwardButton.setAccessibilityLabel("更新 6 个周期")
-                updateSelectionDisplay(hovering: nil)
+                canvas.setFallback(state.pinnedID)
+            }
+            // 仅老用户有只读入口。周数据没有月度图表的选中、翻页或结余语义。
+            if let weeks = model.archivedWeeks {
+                if !weeks.isEmpty {
+                    let archive = NSPopUpButton(frame: .zero, pullsDown: true)
+                    archive.identifier = NSUserInterfaceItemIdentifier("kimi-quota-history-archive")
+                    archive.isBordered = false
+                    archive.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                    archive.font = .systemFont(ofSize: 11)
+                    archive.contentTintColor = KimiPanelMaterial.secondary
+                    archive.addItem(withTitle: "旧周额度记录 · \(weeks.count) 期")
+                    archive.menu?.autoenablesItems = false
+                    for week in weeks.reversed() {
+                        let row = NSMenuItem(title: QuotaCyclePresentation.archiveLine(week),
+                                             action: nil, keyEquivalent: "")
+                        archive.menu?.addItem(row)
+                    }
+                    archive.setAccessibilityLabel("旧周额度记录，按观测日期显示，只读")
+                    root.addArrangedSubview(archive)
+                }
+            } else {
+                PanelUI.addFullWidth(PanelUI.label("旧周额度记录读取失败", size: 11,
+                                                 color: .secondaryLabelColor), to: root)
             }
             if model.loaded && model.persistenceFailed {
                 // 写盘失败：保留内存观测，明确提示未落盘（warning 语义色与日图同款橙）
@@ -668,25 +727,15 @@ final class QuotaCycleHistorySectionView: NSView {
     @objc private func extendWindow() { onExtendCallback?() }
 
     /// 主数值、状态条与高亮统一跟随「悬停 ?? 固定 ?? 本屏最新」。
-    private func updateSelectionDisplay(hovering hoveredID: UUID?) {
-        let pinned = viewState.pinnedID
-        let effectiveID = hoveredID
-            ?? pinned
-            ?? viewState.visibleItems.last?.id
-        canvas.setFallback(pinned)
-        displayedItem = viewState.visibleItems.first { $0.id == effectiveID }
-            ?? viewState.visibleItems.last
-        if let item = displayedItem {
-            statusLabel.stringValue = item.detailTitle
-            if let remainderLabel {
-                remainderLabel.stringValue = item.remainderSummary.map { " · " + $0 } ?? ""
-                statusLabel.setAccessibilityHelp(item.detailValue)
-            } else {
-                statusLabel.toolTip = item.detailValue
-            }
-            canvas.setAccessibilityValue(item.accessibilityText)
+    private func updateSelectionDisplay(_ item: QuotaCycleItem?) {
+        displayedItem = item
+        statusLabel.stringValue = item?.detailTitle ?? ""
+        if let remainderLabel {
+            remainderLabel.stringValue = item?.remainderSummary.map { " · " + $0 } ?? ""
+            statusLabel.setAccessibilityHelp(item?.detailValue)
+        } else {
+            statusLabel.toolTip = item?.detailValue
         }
-        canvas.needsDisplay = true
     }
 }
 

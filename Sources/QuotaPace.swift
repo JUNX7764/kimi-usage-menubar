@@ -5,25 +5,48 @@ import Foundation
 struct QuotaPace: Equatable {
     static let fiveHourDuration: TimeInterval = 18_000
     static let sevenDayDuration: TimeInterval = 604_800
+    /// 月度窗口的布局标识，也是尚未确认本期起点时的估算时长。
     static let monthDuration: TimeInterval = 2_592_000
 
     /// 距离重置的窗口时长占比 T；范围 0…1，已与面板等值比较共用量化结果。
     let referenceRatio: Double
+    /// 本期已确认时供匀速折合时长复用。固定窗口和未知起点的月份均为 nil。
+    let subscriptionDuration: TimeInterval?
+
+    init(referenceRatio: Double, subscriptionDuration: TimeInterval? = nil) {
+        self.referenceRatio = referenceRatio
+        self.subscriptionDuration = subscriptionDuration
+    }
+
+    /// 只用自然换月确认的起点。重置日期按历史规则比对，计算时取本次显示的截止时间。
+    private static func confirmedMonthDuration(_ history: QuotaCycleSnapshot?, reset: Date,
+                                               now: Date) -> TimeInterval? {
+        guard let history, history.loaded, let current = history.current,
+              current.startKind == .observedTransition, !current.incomplete, current.end == nil,
+              let start = current.startedAt, start <= now, start <= current.firstObservedAt,
+              current.matchesReset(reset) else { return nil }
+        let interval = reset.timeIntervalSince(start)
+        // 历史来自磁盘，异常大的有限时间也可能让折合时长转整数时溢出。
+        return interval > 0 && interval < Double(Int.max) ? interval : nil
+    }
 
     /// T = (reset - now) / duration。任何不可信输入都返回 nil，不把异常硬夹成 0/1。
     static func make(remainingRatio: Double?, reset: Date?, now: Date,
                      duration: TimeInterval, error: String? = nil,
-                     stale: Bool = false) -> QuotaPace? {
+                     stale: Bool = false, monthlyHistory: QuotaCycleSnapshot? = nil) -> QuotaPace? {
         guard error == nil, !stale,
               let remainingRatio, remainingRatio.isFinite,
               (0...1).contains(remainingRatio),
               let reset, duration.isFinite, duration > 0 else { return nil }
+        let subscription = duration == monthDuration
+            ? confirmedMonthDuration(monthlyHistory, reset: reset, now: now) : nil
+        let fullDuration = subscription ?? duration
         let timeRemaining = reset.timeIntervalSince(now)
         guard timeRemaining.isFinite, timeRemaining > 0,
-              timeRemaining <= duration else { return nil }
-        let rawRatio = timeRemaining / duration
+              timeRemaining <= fullDuration else { return nil }
+        let rawRatio = timeRemaining / fullDuration
         let quantized = (rawRatio * 1_000).rounded() / 1_000
-        return QuotaPace(referenceRatio: quantized)
+        return QuotaPace(referenceRatio: quantized, subscriptionDuration: subscription)
     }
 
     /// 剩余 R 与匀速参考 T 的完整说明。remainingText 由调用方用原始 R 格式化，

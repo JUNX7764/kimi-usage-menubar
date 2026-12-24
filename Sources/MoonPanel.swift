@@ -33,7 +33,7 @@ enum MoonPalette {
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? rgb(0x121D2D) : rgb(0xF8FAFC)
     }
 
-    // 三组额度都是深色底，保留低余量风险分级，充足的额度使用统一月白色。
+    // 各组额度都是深色底，保留低余量风险分级，充足的额度使用统一月白色。
     static func valueColor(_ tier: RemainingColorTier, normal: NSColor) -> NSColor {
         switch tier {
         case .green, .normal: return normal
@@ -45,6 +45,8 @@ enum MoonPalette {
 
 /// 一整块读数区域只提供一个焦点。移动鼠标和 Tab 临时查看，按下后固定比较。
 final class MoonReading: NSButton {
+    enum Layout { case hero, fullWidth, column }
+
     let quota: UsagePanelModel.Quota
     let valueLabel: NSTextField
     let resetLabel: NSTextField
@@ -58,8 +60,9 @@ final class MoonReading: NSButton {
     private var hovered = false
     private var focused = false
 
-    init(_ quota: UsagePanelModel.Quota, hero: Bool) {
+    init(_ quota: UsagePanelModel.Quota, layout: Layout) {
         self.quota = quota
+        let hero = layout == .hero
         let elapsed = quota.resetPresentation?.phase == .elapsed
         let muted = elapsed || quota.notices.contains { $0.level != .info }
         let ratio = elapsed ? nil : quota.remainingRatio.flatMap { (0...1).contains($0) ? $0 : nil }
@@ -67,10 +70,14 @@ final class MoonReading: NSButton {
         let color = muted || ratio == nil ? MoonPalette.mist :
             MoonPalette.valueColor(RemainingColorTier(remaining: quota.remaining), normal: MoonPalette.silver)
         let warning = quota.comparison?.needsWarning(reset: quota.resetPresentation) == true
-        let suffix = muted && !elapsed ? " · 未更新" : warning ? (ratio == 0 ? " · 已用尽" : " · 偏低") : ""
-        caption = PanelUI.label(quota.title + "剩余" + suffix, size: hero ? 13 : 12, weight: .medium,
+        let state: String?
+        if muted && !elapsed { state = "未更新" }
+        else if ratio == 0 && (warning || quota.windowDuration == QuotaPace.monthDuration) { state = "已用尽" }
+        else { state = warning ? "偏低" : nil }
+        let titleText = state.map { layout == .fullWidth ? $0 : "剩余 · " + $0 } ?? "剩余"
+        caption = PanelUI.label(quota.title + titleText, size: hero ? 13 : 12, weight: .medium,
                                 color: MoonPalette.caption, wrapping: false)
-        let size: CGFloat = hero ? (value.count > 3 ? 51 : 57) : 28
+        let size: CGFloat = hero ? (value.count > 3 ? 51 : 57) : (layout == .fullWidth ? 25 : 28)
         valueLabel = PanelUI.label(value, size: size, weight: NSFont.Weight(0.11), color: color,
                                    wrapping: false, monospacedDigits: true)
         if value.hasSuffix("%") {
@@ -109,29 +116,50 @@ final class MoonReading: NSButton {
         pinMark.setAccessibilityElement(false)
         [caption, pinMark, valueLabel, resetLabel, meter].forEach { addSubview($0) }
         let inset: CGFloat = hero ? 21 : 0
-        for field in [caption, valueLabel, resetLabel] {
-            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset).isActive = true
-            field.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -inset).isActive = true
-            field.setAccessibilityElement(false)
-        }
+        [caption, valueLabel, resetLabel].forEach { $0.setAccessibilityElement(false) }
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: hero ? 153 : 91),
-            caption.topAnchor.constraint(equalTo: topAnchor, constant: hero ? 14 : 0),
-            pinMark.leadingAnchor.constraint(equalTo: caption.trailingAnchor, constant: 4),
-            pinMark.centerYAnchor.constraint(equalTo: caption.centerYAnchor),
-            // 100% 的字号略小，使用固定基线使各状态切换时不推挤重置时间和标尺。
-            valueLabel.firstBaselineAnchor.constraint(equalTo: topAnchor, constant: hero ? 82 : 44),
-            resetLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: hero ? -41 : 0),
+            caption.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
             meter.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            meter.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
-            meter.bottomAnchor.constraint(equalTo: bottomAnchor, constant: hero ? -6 : -18)
+            meter.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset)
         ])
+        if layout == .fullWidth {
+            // 保留固定图钉的位置，悬停与钉选不移动百分比或重置时间。
+            resetLabel.alignment = .right
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 53),
+                valueLabel.leadingAnchor.constraint(equalTo: caption.trailingAnchor, constant: 7),
+                valueLabel.firstBaselineAnchor.constraint(equalTo: topAnchor, constant: 25),
+                caption.firstBaselineAnchor.constraint(equalTo: valueLabel.firstBaselineAnchor, constant: -2),
+                pinMark.leadingAnchor.constraint(equalTo: valueLabel.trailingAnchor, constant: 3),
+                pinMark.centerYAnchor.constraint(equalTo: caption.centerYAnchor),
+                resetLabel.leadingAnchor.constraint(greaterThanOrEqualTo: pinMark.trailingAnchor, constant: 5),
+                resetLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
+                resetLabel.firstBaselineAnchor.constraint(equalTo: caption.firstBaselineAnchor),
+                meter.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+        } else {
+            for field in [caption, valueLabel, resetLabel] {
+                field.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -inset).isActive = true
+            }
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: hero ? 153 : 91),
+                caption.topAnchor.constraint(equalTo: topAnchor, constant: hero ? 14 : 0),
+                pinMark.leadingAnchor.constraint(equalTo: caption.trailingAnchor, constant: 4),
+                pinMark.centerYAnchor.constraint(equalTo: caption.centerYAnchor),
+                // 100% 的字号略小，使用固定基线使各状态切换时不推挤重置时间和标尺。
+                valueLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+                valueLabel.firstBaselineAnchor.constraint(equalTo: topAnchor, constant: hero ? 82 : 44),
+                resetLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+                resetLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: hero ? -41 : 0),
+                meter.bottomAnchor.constraint(equalTo: bottomAnchor, constant: hero ? -6 : -18)
+            ])
+        }
         setAccessibilityLabel(quota.title + "剩余额度")
         display(comparing: false, pinned: false, highContrast: meter.increasedContrast)
         setAccessibilityHelp(([quota.allowanceHelp] + quota.notices.map(\.text)).joined(separator: "\n"))
     }
 
-    /// 在半宽列省略星期，临近重置时保留分钟数。辅助功能仍提供完整日期。
+    /// 省略星期，临近重置时保留分钟数。辅助功能仍提供完整日期。
     private static func shortReset(_ q: UsagePanelModel.Quota) -> String {
         if q.resetPresentation?.phase == .approaching {
             let parts = q.resetDisplayText.components(separatedBy: " · ")
@@ -151,7 +179,7 @@ final class MoonReading: NSButton {
         guard let parent = superview, !isHidden, bounds.contains(convert(point, from: parent)) else { return nil }
         return self
     }
-    override func draw(_ dirtyRect: NSRect) {} // 三窗共用父视图的夜空底色。
+    override func draw(_ dirtyRect: NSRect) {} // 各窗口共用父视图的夜空底色。
 
     func display(comparing: Bool, pinned: Bool, highContrast: Bool) {
         meter.comparing = comparing
@@ -191,7 +219,7 @@ final class MoonReading: NSButton {
     @objc private func pin() { if quota.comparison != nil { onPin?() } }
 }
 
-/// 只消费已有的三个窗口，不按告警或余额重排。顶端与头部连续，下方两列等宽。
+/// 5 小时主读数下方为通栏月度。仅在模型明确提供周额度时把下方分成两列。
 final class MoonQuotaSection: NSView {
     let readings: [MoonReading]
     let explanation = PanelUI.label("", size: 11.5, wrapping: false, monospacedDigits: true)
@@ -207,14 +235,18 @@ final class MoonQuotaSection: NSView {
     init(quotas: [UsagePanelModel.Quota], pinned: String?, onPin: @escaping (String?) -> Void) {
         self.onPin = onPin
         self.pinned = pinned
-        readings = quotas.map { MoonReading($0, hero: $0.windowDuration == QuotaPace.fiveHourDuration) }
+        let hasWeek = quotas.contains { $0.windowDuration == QuotaPace.sevenDayDuration }
+        readings = quotas.map { quota in
+            let layout: MoonReading.Layout = quota.windowDuration == QuotaPace.fiveHourDuration
+                ? .hero : (hasWeek ? .column : .fullWidth)
+            return MoonReading(quota, layout: layout)
+        }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let stack = PanelUI.stack(spacing: 0)
         addSubview(stack)
         PanelUI.pin(stack, to: self)
         guard let hero = readings.first(where: { $0.moon != nil }),
-              let week = readings.first(where: { $0.quota.windowDuration == QuotaPace.sevenDayDuration }),
               let month = readings.first(where: { $0.quota.windowDuration == QuotaPace.monthDuration }) else { return }
         PanelUI.addFullWidth(hero, to: stack)
         let body = PanelUI.stack(spacing: 11)
@@ -222,29 +254,14 @@ final class MoonQuotaSection: NSView {
         let pad: CGFloat = showsComparison && quotas.allSatisfy({ $0.notices.isEmpty }) ? 0 : 12
         body.edgeInsets = NSEdgeInsets(top: 12, left: 21, bottom: pad, right: 21)
         body.alignment = .leading
-        let pair = NSView()
-        pair.translatesAutoresizingMaskIntoConstraints = false
         for line in [rule, divider] {
             line.translatesAutoresizingMaskIntoConstraints = false
             line.wantsLayer = true
             line.setAccessibilityElement(false)
         }
-        [week, rule, month].forEach { pair.addSubview($0) }
-        NSLayoutConstraint.activate([
-            week.leadingAnchor.constraint(equalTo: pair.leadingAnchor),
-            week.trailingAnchor.constraint(equalTo: pair.centerXAnchor, constant: -17),
-            month.leadingAnchor.constraint(equalTo: pair.centerXAnchor, constant: 17),
-            month.trailingAnchor.constraint(equalTo: pair.trailingAnchor),
-            week.topAnchor.constraint(equalTo: pair.topAnchor),
-            week.bottomAnchor.constraint(equalTo: pair.bottomAnchor),
-            month.topAnchor.constraint(equalTo: week.topAnchor),
-            rule.centerXAnchor.constraint(equalTo: pair.centerXAnchor),
-            rule.widthAnchor.constraint(equalToConstant: 1),
-            rule.topAnchor.constraint(equalTo: pair.topAnchor),
-            rule.bottomAnchor.constraint(equalTo: pair.bottomAnchor)
-        ])
-        body.addArrangedSubview(pair)
-        pair.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -42).isActive = true
+        let secondary = secondaryRow(month: month)
+        body.addArrangedSubview(secondary)
+        secondary.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -42).isActive = true
         for row in readings {
             row.onInspect = { [weak self, weak row] active in
                 guard let self, let row, row.quota.comparison != nil else { return }
@@ -267,7 +284,7 @@ final class MoonQuotaSection: NSView {
             [divider, indicator, explanation].forEach { hint.addSubview($0) }
             body.addArrangedSubview(hint)
             NSLayoutConstraint.activate([
-                hint.widthAnchor.constraint(equalTo: pair.widthAnchor),
+                hint.widthAnchor.constraint(equalTo: secondary.widthAnchor),
                 hint.heightAnchor.constraint(equalToConstant: 38),
                 divider.leadingAnchor.constraint(equalTo: hint.leadingAnchor),
                 divider.trailingAnchor.constraint(equalTo: hint.trailingAnchor),
@@ -291,11 +308,33 @@ final class MoonQuotaSection: NSView {
                 }
                 let view = PanelUI.label(quota.title + " · " + notice.text, size: 11, color: color)
                 body.addArrangedSubview(view)
-                view.widthAnchor.constraint(equalTo: pair.widthAnchor).isActive = true
+                view.widthAnchor.constraint(equalTo: secondary.widthAnchor).isActive = true
             }
         }
         PanelUI.addFullWidth(body, to: stack)
         applyContrast(highContrast)
+    }
+
+    private func secondaryRow(month: MoonReading) -> NSView {
+        guard let week = readings.first(where: { $0.quota.windowDuration == QuotaPace.sevenDayDuration })
+            else { return month }
+        let pair = NSView()
+        pair.translatesAutoresizingMaskIntoConstraints = false
+        [week, rule, month].forEach { pair.addSubview($0) }
+        NSLayoutConstraint.activate([
+            week.leadingAnchor.constraint(equalTo: pair.leadingAnchor),
+            week.trailingAnchor.constraint(equalTo: pair.centerXAnchor, constant: -17),
+            month.leadingAnchor.constraint(equalTo: pair.centerXAnchor, constant: 17),
+            month.trailingAnchor.constraint(equalTo: pair.trailingAnchor),
+            week.topAnchor.constraint(equalTo: pair.topAnchor),
+            week.bottomAnchor.constraint(equalTo: pair.bottomAnchor),
+            month.topAnchor.constraint(equalTo: week.topAnchor),
+            rule.centerXAnchor.constraint(equalTo: pair.centerXAnchor),
+            rule.widthAnchor.constraint(equalToConstant: 1),
+            rule.topAnchor.constraint(equalTo: pair.topAnchor),
+            rule.bottomAnchor.constraint(equalTo: pair.bottomAnchor)
+        ])
+        return pair
     }
 
     func applyContrast(_ increased: Bool) {

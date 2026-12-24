@@ -83,19 +83,33 @@ extension UsagePanelController {
         guard arrangedContentViewsForTest.count == 2,
               let card = arrangedContentViewsForTest.first as? MoonQuotaSection,
               let hero = card.readings.first(where: { $0.quota.windowDuration == QuotaPace.fiveHourDuration }),
-              let week = card.readings.first(where: { $0.quota.windowDuration == QuotaPace.sevenDayDuration }),
               let month = card.readings.first(where: { $0.quota.windowDuration == QuotaPace.monthDuration }),
-              hero.moon?.window === window, week.moon == nil, month.moon == nil,
-              card.readings.count == 3 else { return fail("three windows and one moon") }
+              hero.moon?.window === window, month.moon == nil,
+              card.readings.count == 2 else { return fail("5h, month and one moon") }
         // 转到未翻转的窗口坐标。这样即使父栈和子视图的 isFlipped 不同也能比较上下关系。
         let top = hero.convert(hero.bounds, to: nil)
-        let left = week.convert(week.bounds, to: nil)
-        let right = month.convert(month.bounds, to: nil)
-        guard top.minY >= max(left.maxY, right.maxY), left.maxX < right.minX,
-              abs(left.midY - right.midY) < 1, abs(left.width - right.width) < 1,
-              top.minX <= left.minX, top.maxX >= right.maxX else {
-            return fail("placement 5h=\(top) 7d=\(left) month=\(right)")
+        let bottom = month.convert(month.bounds, to: nil)
+        let fiveBar = hero.meter.convert(hero.meter.bounds, to: nil)
+        let monthBar = month.meter.convert(month.meter.bounds, to: nil)
+        let value = month.valueLabel.convert(month.valueLabel.bounds, to: nil)
+        // NSTextField 的边框可能超出文字对齐区 2pt，和约束一样按对齐区核对最右端。
+        let reset = month.convert(month.resetLabel.alignmentRect(forFrame: month.resetLabel.frame), to: nil)
+        guard top.minY >= bottom.maxY, abs(fiveBar.minX - monthBar.minX) < 1,
+              abs(fiveBar.maxX - monthBar.maxX) < 1, abs(reset.maxX - monthBar.maxX) < 1,
+              value.maxX < reset.minX, value.minY >= monthBar.maxY, reset.minY >= monthBar.maxY,
+              value.width + 1 >= month.valueLabel.intrinsicContentSize.width else {
+            return fail("placement 5h=\(top) month=\(bottom) value=\(value) reset=\(reset) meter=\(monthBar)")
         }
+        // 企业账号显式返回周额度时，保留左右两列，避免旧布局退化成空白。
+        var week = month.quota
+        week.title = "7 天"
+        week.windowDuration = QuotaPace.sevenDayDuration
+        let enterprise = MoonQuotaSection(quotas: [hero.quota, week, month.quota], pinned: nil, onPin: { _ in })
+        enterprise.setFrameSize(NSSize(width: top.width, height: enterprise.fittingSize.height))
+        enterprise.layoutSubtreeIfNeeded()
+        let left = enterprise.readings[1].frame, right = enterprise.readings[2].frame
+        guard left.width > 0, left.maxX < right.minX, abs(left.width - right.width) < 1,
+              abs(left.midY - right.midY) < 1 else { return fail("weekly layout \(left) \(right)") }
         func usesInlineHelp(_ section: MoonQuotaSection) -> Bool {
             section.explanation.toolTip == nil && !section.explanation.allowsExpansionToolTips
                 && section.readings.allSatisfy { row in
@@ -120,7 +134,7 @@ extension UsagePanelController {
                   !row.resetLabel.stringValue.isEmpty else { return fail("\(row.quota.title) meter or text") }
         }
         // 固定几何夹具，避免取决于预览启动时距离重置还有多久。
-        for (row, divisions) in [(hero, 5), (week, 7), (month, 4)] {
+        for (row, divisions) in [(hero, 5), (enterprise.readings[1], 7), (month, 4)] {
             func sample(_ reference: Double?) -> MoonQuotaMeter {
                 var quota = row.quota
                 quota.pace = reference.map { QuotaPace(referenceRatio: $0) }
@@ -138,14 +152,14 @@ extension UsagePanelController {
             else { return fail("\(row.quota.title) dots, endpoints or fractional fill") }
         }
         let resets = card.readings.map { $0.resetLabel.stringValue }
-        guard crossing(week, enter: true), week.meter.comparing, usesInlineHelp(card),
-              card.explanation.stringValue.contains(week.quota.title),
-              card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("7d hover") }
-        week.performClick(nil)
-        guard crossing(week, enter: false), crossing(month, enter: true), month.meter.comparing,
-              !week.meter.comparing, crossing(month, enter: false), week.meter.comparing,
-              card.isComparisonPinned, (week.accessibilityValue() as? String)?.contains("已固定") == true, usesInlineHelp(card),
-              card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("pin 7d and inspect month") }
+        guard crossing(month, enter: true), month.meter.comparing, usesInlineHelp(card),
+              card.explanation.stringValue.contains(month.quota.title),
+              card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("month hover") }
+        month.performClick(nil)
+        guard crossing(month, enter: false), crossing(hero, enter: true), hero.meter.comparing,
+              !month.meter.comparing, crossing(hero, enter: false), month.meter.comparing,
+              card.isComparisonPinned, (month.accessibilityValue() as? String)?.contains("已固定") == true, usesInlineHelp(card),
+              card.readings.map({ $0.resetLabel.stringValue }) == resets else { return fail("pin month and inspect 5h") }
         guard window.makeFirstResponder(hero), hero.meter.comparing, crossing(month, enter: true),
               month.meter.comparing, crossing(month, enter: false), hero.meter.comparing,
               key(49, " "), hero.meter.comparing,

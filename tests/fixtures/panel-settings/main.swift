@@ -88,8 +88,13 @@ case "presentation":
     check(compare(before, [.init(title: "5 小时", remaining: 0, valid: false)]) == nil, "no receipt on stale")
     let week = Result.Window(title: "7 天", remaining: 0.45)
     let multiple = compare(before + [week], after + [.init(title: "7 天", remaining: 0.44)])
-    check(multiple?.text == "5h/7d 已变" && multiple?.changedWindows == ["5 小时", "7 天"],
+    check(multiple?.text == "5H/7D 已变" && multiple?.changedWindows == ["5 小时", "7 天"],
           "multiple changed windows must be named")
+    let month = Result.Window(title: "月度", remaining: 0.58)
+    let personal = compare(before + [month], after + [.init(title: "月度", remaining: 0.579)])
+    check(personal?.text == "5H/1M 已变" && personal?.changedWindows == ["5 小时", "月度"],
+          "personal month receipt must retain changes below display precision")
+    check(compare(before + [week], after + [month]) == nil, "different windows cannot be compared")
     print("PASS: presentation")
 
 case "chipSizing":

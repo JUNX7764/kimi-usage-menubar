@@ -12,7 +12,7 @@ enum KimiPanelCardID: String, CaseIterable, Codable {
         case .quota: return "剩余额度"
         case .usage: return "本机用量"
         case .brief: return "每日趋势 · 本机"
-        case .history: return "额度周期回顾"
+        case .history: return "月度额度回顾"
         case .tools: return "工具明细"
         case .cache: return "缓存命中"
         }

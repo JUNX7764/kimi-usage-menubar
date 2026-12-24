@@ -1,6 +1,6 @@
 import Foundation
 
-/// Serial load → reduce → persist coordinator for the 7-day quota cycle
+/// Serial load → reduce → persist coordinator for the monthly quota cycle
 /// history.
 ///
 /// One private utility queue serializes every store access, so a scope
@@ -40,6 +40,14 @@ final class QuotaCycleCoordinator {
         /// 「历史未保存」 notice for the UI; set on load/write failure and
         /// cleared by the next successful save.
         var persistenceFailed: Bool
+        var archivedWeeks: [ArchivedQuotaWeek]? = []
+
+        func shouldResume(reloadFailed: Bool) -> Bool {
+            // Without a known baseline, continue in memory only while the
+            // file remains unreadable. A restored file takes precedence.
+            guard let diskState else { return reloadFailed && state.current != nil }
+            return persistenceFailed || state != diskState
+        }
     }
 
     private var active: ScopeContext?
@@ -71,7 +79,7 @@ final class QuotaCycleCoordinator {
         }
     }
 
-    /// Fold one accepted 7-day observation into its credential scope and
+    /// Fold one accepted monthly observation into its credential scope and
     /// persist at the dedup/heartbeat cadence. A sample for a different,
     /// superseded apiKey still reaches its own stale partition but is never
     /// delivered to the UI. A sample for the active apiKey with a stale
@@ -86,13 +94,11 @@ final class QuotaCycleCoordinator {
     // MARK: - Queue-private
 
     private func activateOnQueue(apiKey: String, generation: Int) {
-        if let current = active,
-           current.apiKey != apiKey || current.generation != generation {
+        if let current = active {
+            guard generation > current.generation ||
+                (generation == current.generation && current.apiKey == apiKey) else { return }
             staleScopes[current.apiKey] = current
         }
-        // A re-activated key supersedes any stale context of its own earlier
-        // generations; those samples are fully rejected from now on.
-        staleScopes.removeValue(forKey: apiKey)
 
         let scopeKey: String
         do {
@@ -115,6 +121,22 @@ final class QuotaCycleCoordinator {
         } catch {
             loadFailed = true
         }
+        let archive = try? store.archivedWeeks(scopeKey: scopeKey)
+        // A rotated Web credential changes the generation without changing
+        // the history partition. Keep unsaved observations (including a
+        // pending heartbeat) and the last successful save time for this key.
+        if var previous = staleScopes.removeValue(forKey: apiKey),
+           previous.scopeKey == scopeKey, previous.shouldResume(reloadFailed: loadFailed) {
+            previous.generation = generation
+            previous.archivedWeeks = archive
+            // A failed or externally changed load must never be overwritten
+            // with the in-memory copy. Retain that copy with its warning.
+            previous.loadFailed = loadFailed || (loaded != previous.diskState && loaded != previous.state)
+            if previous.loadFailed { previous.persistenceFailed = true }
+            active = previous
+            deliver(snapshot(of: previous))
+            return
+        }
         let context = ScopeContext(
             apiKey: apiKey, scopeKey: scopeKey, generation: generation,
             state: loaded, diskState: loadFailed ? nil : loaded,
@@ -122,7 +144,8 @@ final class QuotaCycleCoordinator {
             // unchanged history is not rewritten until the heartbeat.
             lastSaveAt: loadFailed ? nil : now(),
             loadFailed: loadFailed,
-            persistenceFailed: loadFailed)
+            persistenceFailed: loadFailed,
+            archivedWeeks: archive)
         active = context
         if loadFailed {
             // Never show another scope's data; the UI renders a neutral
@@ -130,7 +153,8 @@ final class QuotaCycleCoordinator {
             deliver(QuotaCycleSnapshot(
                 loaded: false, closed: [], current: nil,
                 pendingTransition: nil, generation: generation,
-                persistenceFailed: true))
+                persistenceFailed: true,
+                archivedWeeks: context.archivedWeeks))
         } else {
             deliver(snapshot(of: context))
         }
@@ -139,10 +163,8 @@ final class QuotaCycleCoordinator {
     private func observeOnQueue(
         _ sample: QuotaObservation, apiKey: String, generation: Int
     ) {
-        guard active != nil else { return }
-        guard let scopeKey = try? cachedScopeKey(apiKey: apiKey) else { return }
-
-        if let current = active, current.apiKey == apiKey {
+        guard let current = active else { return }
+        if current.apiKey == apiKey {
             // Same key, stale generation: the sample belongs to a request
             // round that was already superseded (e.g. A → B → A). It is
             // fully rejected — no reduce, no write, no delivery — so an old
@@ -156,32 +178,12 @@ final class QuotaCycleCoordinator {
             return
         }
 
-        // A different superseded apiKey: keep its own partition up to date,
-        // never UI.
-        var context = staleScopes[apiKey]
-            ?? loadStaleContext(apiKey: apiKey, scopeKey: scopeKey,
-                                generation: generation)
+        // Only the most recently active generation of an inactive key may
+        // finish an outstanding request into that key's own partition.
+        guard var context = staleScopes[apiKey], context.generation == generation else { return }
         reducer.ingest(sample, into: &context.state)
         persistIfNeeded(&context)
         staleScopes[apiKey] = context
-    }
-
-    private func loadStaleContext(
-        apiKey: String, scopeKey: String, generation: Int
-    ) -> ScopeContext {
-        var loaded = QuotaCycleState()
-        var loadFailed = false
-        if let onDisk = try? store.load(scopeKey: scopeKey) {
-            loaded = onDisk
-        } else {
-            loadFailed = true
-        }
-        return ScopeContext(
-            apiKey: apiKey, scopeKey: scopeKey, generation: generation,
-            state: loaded, diskState: loadFailed ? nil : loaded,
-            lastSaveAt: loadFailed ? nil : now(),
-            loadFailed: loadFailed,
-            persistenceFailed: loadFailed)
     }
 
     /// Persist through the injected writer only when the save scheduler says
@@ -213,7 +215,8 @@ final class QuotaCycleCoordinator {
             current: context.state.current,
             pendingTransition: context.state.pendingTransition,
             generation: context.generation,
-            persistenceFailed: context.persistenceFailed)
+            persistenceFailed: context.persistenceFailed,
+            archivedWeeks: context.archivedWeeks)
     }
 
     private func cachedScopeKey(apiKey: String) throws -> String {

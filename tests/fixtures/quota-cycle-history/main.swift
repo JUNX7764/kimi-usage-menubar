@@ -5,8 +5,11 @@ func check(_ value: @autoclosure () -> Bool, _ message: String) {
 }
 
 let t = Date(timeIntervalSince1970: 1_800_000_000)
+// Vary period lengths so a fixed 30-day calendar cannot pass the tests.
+let firstReset: TimeInterval = 30 * 86_400
+let nextReset: TimeInterval = firstReset + 28 * 86_400
 
-func sample(_ seconds: Double, _ used: Double, _ reset: Double = 604800) -> QuotaObservation {
+func sample(_ seconds: Double, _ used: Double, _ reset: Double = firstReset) -> QuotaObservation {
     QuotaObservation(requestStartedAt: t.addingTimeInterval(seconds - 1),
         observedAt: t.addingTimeInterval(seconds), usedPercent: used,
         resetAt: t.addingTimeInterval(reset))
@@ -98,35 +101,35 @@ case "proportionFixContinuity":
           "the latest same-window observation records continuity")
     try! store.save(state, scopeKey: scope)
     state = try! store.load(scopeKey: scope)
-    reducer.ingest(sample(930, 1, 605800), into: &state)
+    reducer.ingest(sample(930, 1, firstReset + 1000), into: &state)
     check(state.closed.isEmpty && state.pendingTransition?.isProportionFix == false,
           "continuous old-window observations prevent a fabricated gap")
     check(state.anomalousObservations.count == 1, "superseded correction remains one event")
     try! store.save(state, scopeKey: scope)
     state = try! store.load(scopeKey: scope)
-    reducer.ingest(sample(940, 2, 605800), into: &state)
+    reducer.ingest(sample(940, 2, firstReset + 1000), into: &state)
     check(state.closed.count == 1 && state.closed[0].end == .windowChanged,
           "the second new-window reading confirms after restart, rather than creating a gap")
     check(state.current?.startKind == .observedTransition, "confirmed new window has observed start")
 
     var threshold = QuotaCycleState()
     reducer.ingest(sample(0, 80), into: &threshold)
-    reducer.ingest(sample(895, 1, 605800), into: &threshold)
-    reducer.ingest(sample(905, 2, 605800), into: &threshold)
+    reducer.ingest(sample(895, 1, firstReset + 1000), into: &threshold)
+    reducer.ingest(sample(905, 2, firstReset + 1000), into: &threshold)
     check(threshold.closed.count == 1 && threshold.closed[0].end == .windowChanged,
           "confirmation past fifteen minutes uses the pending window's latest valid sample")
 
     var interrupted = QuotaCycleState()
     reducer.ingest(sample(0, 80), into: &interrupted)
-    reducer.ingest(sample(100, 1, 605800), into: &interrupted)
-    reducer.ingest(sample(1001, 2, 605800), into: &interrupted)
+    reducer.ingest(sample(100, 1, firstReset + 1000), into: &interrupted)
+    reducer.ingest(sample(1001, 2, firstReset + 1000), into: &interrupted)
     check(interrupted.closed.count == 1 && interrupted.closed[0].end == .gap,
           "a genuine long silence in a pending new window remains a gap")
 
     var unrelated = QuotaCycleState()
     reducer.ingest(sample(0, 80), into: &unrelated)
-    reducer.ingest(sample(100, 1, 605800), into: &unrelated)
-    reducer.ingest(sample(1000, 2, 607000), into: &unrelated)
+    reducer.ingest(sample(100, 1, firstReset + 1000), into: &unrelated)
+    reducer.ingest(sample(1000, 2, firstReset + 2200), into: &unrelated)
     check(unrelated.closed.count == 1 && unrelated.closed[0].end == .gap,
           "a candidate from a different new window cannot extend continuity")
 
@@ -134,7 +137,7 @@ case "proportionFixContinuity":
     reducer.ingest(sample(0, 80), into: &quick)
     reducer.ingest(sample(890, 60), into: &quick)
     reducer.ingest(sample(895, 60), into: &quick)
-    reducer.ingest(sample(1792, 1, 605800), into: &quick)
+    reducer.ingest(sample(1792, 1, firstReset + 1000), into: &quick)
     check(quick.closed.isEmpty && quick.pendingTransition?.isProportionFix == false,
           "valid too-fast correction samples still establish same-window continuity")
     print("PASS: proportionFixContinuity")
@@ -176,7 +179,7 @@ case "proportionFixConfirmationBoundaries":
     check(state.pendingTransition != nil && state.current?.lastObservedUsedPercent == 72,
           "replay and early requests cannot confirm")
     let overlapping = QuotaObservation(requestStartedAt: t.addingTimeInterval(9.5),
-        observedAt: t.addingTimeInterval(20), usedPercent: 70, resetAt: t.addingTimeInterval(604800))
+        observedAt: t.addingTimeInterval(20), usedPercent: 70, resetAt: t.addingTimeInterval(firstReset))
     reducer.ingest(overlapping, into: &state) // rejected as out of order
     reducer.ingest(sample(20, 70.5), into: &state)
     check(state.current?.id == id && state.closed.isEmpty, "correction keeps the same cycle")
@@ -189,9 +192,9 @@ case "proportionFixConfirmationBoundaries":
     var overlappingState = QuotaCycleState()
     reducer.ingest(sample(0, 72), into: &overlappingState)
     let slowFirst = QuotaObservation(requestStartedAt: t.addingTimeInterval(1),
-        observedAt: t.addingTimeInterval(10), usedPercent: 70, resetAt: t.addingTimeInterval(604800))
+        observedAt: t.addingTimeInterval(10), usedPercent: 70, resetAt: t.addingTimeInterval(firstReset))
     let overlappingSecond = QuotaObservation(requestStartedAt: t.addingTimeInterval(5),
-        observedAt: t.addingTimeInterval(20), usedPercent: 70, resetAt: t.addingTimeInterval(604800))
+        observedAt: t.addingTimeInterval(20), usedPercent: 70, resetAt: t.addingTimeInterval(firstReset))
     reducer.ingest(slowFirst, into: &overlappingState)
     reducer.ingest(overlappingSecond, into: &overlappingState)
     check(overlappingState.pendingTransition != nil && overlappingState.current?.lastObservedUsedPercent == 72,
@@ -234,7 +237,7 @@ case "proportionFixRestartAndWindowChange":
     var state = QuotaCycleState()
     reducer.ingest(sample(0, 72), into: &state)
     reducer.ingest(sample(10, 70), into: &state)
-    // Schema 1 without the new optional property remains readable.
+    // The first candidate does not need a re-anchoring sample.
     let oldData = try! JSONEncoder().encode(state)
     let oldState = try! JSONDecoder().decode(QuotaCycleState.self, from: oldData)
     check(oldState.pendingTransition?.initialProportionFixSample == nil, "old state decodes")
@@ -254,19 +257,19 @@ case "proportionFixRestartAndWindowChange":
     var switched = QuotaCycleState()
     reducer.ingest(sample(0, 72), into: &switched)
     reducer.ingest(sample(10, 70), into: &switched)
-    reducer.ingest(sample(20, 1, 604921), into: &switched) // drift 121s
+    reducer.ingest(sample(20, 1, firstReset + 121), into: &switched) // drift 121s
     check(switched.pendingTransition?.isProportionFix == false,
           "a real forward reset supersedes the correction even with overlapping jitter")
     check(switched.anomalousObservations.count == 1 && switched.closed.isEmpty,
           "superseded correction keeps its original event")
-    reducer.ingest(sample(30, 2, 604921), into: &switched)
+    reducer.ingest(sample(30, 2, firstReset + 121), into: &switched)
     check(switched.closed.count == 1 && switched.current?.lastObservedUsedPercent == 2,
           "new window still requires confirmation")
 
     var backwards = QuotaCycleState()
     reducer.ingest(sample(0, 72), into: &backwards)
     reducer.ingest(sample(10, 70), into: &backwards)
-    reducer.ingest(sample(20, 70, 604679), into: &backwards)
+    reducer.ingest(sample(20, 70, firstReset - 121), into: &backwards)
     check(backwards.pendingTransition?.isProportionFix == true && backwards.current?.lastObservedUsedPercent == 72,
           "backward reset is rejected without resolving the correction")
     reducer.ingest(sample(30, 70), into: &backwards)
@@ -320,7 +323,7 @@ case "firstObservation":
     check(state.current != nil, "first sample must create current")
     check(state.current?.lastObservedUsedPercent == 43, "used percentage must survive")
     check(state.current?.remainingAtLastObservation == 57, "remaining is percentage")
-    check(state.current?.startKind == .inferred, "first start is inferred")
+    check(state.current?.startKind == .firstObservation, "first sample has no known start")
     check(state.closed.isEmpty, "must not fabricate old cycles")
     print("PASS: firstObservation")
 
@@ -368,14 +371,16 @@ case "resetDriftWithinTolerance":
     let reducer = makeReducer()
     reducer.ingest(sample(0, 43), into: &state)
     let id = state.current?.id
-    reducer.ingest(sample(600, 50, 604830), into: &state)   // +30s
+    reducer.ingest(sample(600, 50, firstReset + 30), into: &state)   // +30s
     check(state.current?.id == id, "30s drift keeps cycle id")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(604800),
-          "drift keeps original expected reset")
-    reducer.ingest(sample(900, 55, 604680), into: &state)   // -120s
+    check(state.current?.resetAnchor == t.addingTimeInterval(firstReset)
+          && state.current?.expectedResetAt == t.addingTimeInterval(firstReset + 30),
+          "drift updates the deadline without moving the original anchor")
+    reducer.ingest(sample(900, 55, firstReset - 120), into: &state)   // -120s
     check(state.current?.id == id, "120s drift keeps cycle id")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(604800),
-          "boundary jitter keeps original expected reset")
+    check(state.current?.resetAnchor == t.addingTimeInterval(firstReset)
+          && state.current?.expectedResetAt == t.addingTimeInterval(firstReset - 120),
+          "boundary jitter also uses the original anchor")
     check(state.current?.lastObservedUsedPercent == 55, "jittered sample still updates percent")
     check(state.closed.isEmpty, "jitter must not close a cycle")
     print("PASS: resetDriftWithinTolerance")
@@ -385,19 +390,90 @@ case "resetDriftBeyondTolerance":
     let reducer = makeReducer()
     reducer.ingest(sample(0, 43), into: &state)
     let id = state.current?.id
-    reducer.ingest(sample(600, 50, 604830), into: &state)   // +30s <= 120s jitter
-    check(state.current?.id == id, "100s drift stays same cycle")
+    reducer.ingest(sample(600, 50, firstReset + 30), into: &state)   // +30s <= 120s jitter
+    check(state.current?.id == id, "30s drift stays same cycle")
     check(state.current?.lastObservedUsedPercent == 50, "in-window growth still applies")
-    reducer.ingest(sample(900, 50, 604930), into: &state)   // +130s > 120s
+    reducer.ingest(sample(900, 50, firstReset + 130), into: &state)   // +130s > 120s
     check(state.current?.id == id, "beyond-tolerance drift must not silently merge into current")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(604800),
-          "beyond-tolerance drift must not overwrite expected reset")
+    check(state.current?.resetAnchor == t.addingTimeInterval(firstReset)
+          && state.current?.expectedResetAt == t.addingTimeInterval(firstReset + 30),
+          "beyond-tolerance drift must not overwrite the last confirmed deadline")
     check(state.current?.lastObservedUsedPercent == 50,
           "ambiguous drift keeps percent from the last in-window sample")
     check(state.pendingTransition != nil, "beyond-tolerance forward drift becomes a candidate")
     check(state.pendingTransition?.isProportionFix == false, "window drift is not a proportion fix")
     check(state.closed.isEmpty, "candidate must not close a cycle before confirmation")
     print("PASS: resetDriftBeyondTolerance")
+
+case "jitteredMonthlyRollover":
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: "fake-drift")
+    let reducer = makeReducer()
+    for shift in [-30.0, 30.0] {
+        for used in [78.0, 79.0] {
+            let deadline = firstReset + shift
+            var state = QuotaCycleState()
+            reducer.ingest(sample(firstReset - 60, 78), into: &state)
+            let first = state
+            reducer.ingest(sample(deadline - 20, used, deadline), into: &state)
+            if used == 78 {
+                check(state.current?.evidence.count == 1, "jitter alone never grows evidence")
+                check(!QuotaCycleSaveScheduler().shouldSave(
+                    state: state, diskState: first, now: t.addingTimeInterval(60), lastSaveAt: t),
+                    "an unchanged percentage with reset jitter remains a heartbeat")
+            }
+            reducer.ingest(sample(deadline + 1, 1, nextReset), into: &state)
+            try! store.save(state, scopeKey: scope)
+            state = try! store.load(scopeKey: scope)
+            reducer.ingest(sample(deadline + 12, 2, nextReset + 20), into: &state)
+            check(state.closed.count == 1 && state.closed[0].end == .natural,
+                  "a shifted deadline still permits a natural rollover")
+            check(state.current?.startedAt == t.addingTimeInterval(deadline)
+                  && state.closed[0].lastObservedAt < state.current!.startedAt!,
+                  "the new start follows the latest confirmed deadline without overlap")
+            check(state.current?.expectedResetAt == t.addingTimeInterval(nextReset + 20),
+                  "the second confirmation updates the new window's deadline")
+            try! store.save(state, scopeKey: scope)
+            check(try! store.load(scopeKey: scope) == state, "the corrected boundary survives persistence")
+        }
+    }
+    var early = QuotaCycleState()
+    reducer.ingest(sample(firstReset - 60, 10), into: &early)
+    reducer.ingest(sample(firstReset - 10, 10, firstReset + 30), into: &early)
+    reducer.ingest(sample(firstReset + 1, 0, nextReset), into: &early)
+    reducer.ingest(sample(firstReset + 12, 1, nextReset), into: &early)
+    check(early.closed.first?.end == .windowChanged && early.current?.startedAt == nil,
+          "crossing only the original anchor does not prove a natural rollover")
+    print("PASS: jitteredMonthlyRollover")
+
+case "legacyMonthlyOverlap":
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: "fake-overlap")
+    let reducer = makeReducer()
+    var state = QuotaCycleState()
+    reducer.ingest(sample(firstReset - 30, 78), into: &state)
+    reducer.ingest(sample(firstReset + 10, 78, firstReset + 30), into: &state)
+    reducer.ingest(sample(firstReset + 31, 1, nextReset), into: &state)
+    reducer.ingest(sample(firstReset + 42, 2, nextReset), into: &state)
+    try! store.save(state, scopeKey: scope)
+    // Recreate an earlier schema-2 record with a deduplicated last reading.
+    // The old file has no proof of the exact corrected reset instant.
+    state.closed[0].expectedResetAt = t.addingTimeInterval(firstReset)
+    state.current?.startedAt = t.addingTimeInterval(firstReset)
+    let file = root.appendingPathComponent(scope).appendingPathComponent(QuotaCycleStore.historyFileName)
+    let legacy = try! JSONEncoder().encode(state)
+    try! legacy.write(to: file)
+    let restored = try! store.load(scopeKey: scope)
+    check(restored.current?.incomplete == true && restored.current?.startedAt == nil,
+          "an overlapping legacy start must not drive monthly pace")
+    check(restored.current?.id == state.current?.id && restored.closed == state.closed,
+          "the existing history remains readable without inventing a reset")
+    check(try! Data(contentsOf: file) == legacy, "loading never rewrites old data")
+    print("PASS: legacyMonthlyOverlap")
 
 case "nonFiniteRejected":
     var state = QuotaCycleState()
@@ -444,20 +520,21 @@ case "windowChangedCandidateConfirms":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(100, 2, 605800), into: &state)
+    reducer.ingest(sample(100, 2, firstReset + 1000), into: &state)
     check(state.closed.isEmpty && state.pendingTransition != nil,
           "new window needs independent confirmation")
     check(state.current?.lastObservedUsedPercent == 72,
           "candidate sample must not pollute confirmed current")
-    reducer.ingest(sample(120, 3, 605800), into: &state)
+    reducer.ingest(sample(120, 3, firstReset + 1000), into: &state)
     check(state.closed.count == 1, "stable new window splits once")
     check(state.closed[0].end == .windowChanged, "reason remains unknown")
     check(state.closed[0].lastObservedUsedPercent == 72,
           "do not overwrite old use with new-window value")
     check(state.current?.lastObservedUsedPercent == 3, "new current uses new window")
     check(state.current?.startKind == .observedTransition, "confirmed transition has observed start")
-    check(state.current?.incomplete == false, "observed transition start is complete")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(605800),
+    check(state.current?.incomplete == true && state.current?.startedAt == nil,
+          "a change before the deadline cannot establish a natural monthly boundary")
+    check(state.current?.expectedResetAt == t.addingTimeInterval(firstReset + 1000),
           "new current tracks the new reset")
     check(state.current?.evidence.count == 2, "new current keeps both new-window samples")
     check(state.closed[0].boundaryLower == t.addingTimeInterval(0),
@@ -471,7 +548,7 @@ case "windowChangedCandidateRollsBack":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(100, 2, 605800), into: &state)
+    reducer.ingest(sample(100, 2, firstReset + 1000), into: &state)
     reducer.ingest(sample(120, 80), into: &state)   // back to the old window
     check(state.pendingTransition == nil, "returning to the old window rolls back the candidate")
     check(state.closed.isEmpty, "rollback leaves no fabricated closed cycle")
@@ -485,30 +562,55 @@ case "windowChangedCandidateExpires":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(100, 2, 605800), into: &state)
-    reducer.ingest(sample(300, 3, 605800), into: &state)   // 200s later > 180s
+    reducer.ingest(sample(100, 2, firstReset + 1000), into: &state)
+    reducer.ingest(sample(300, 3, firstReset + 1000), into: &state)   // 200s later > 180s
     check(state.closed.isEmpty, "late sample must not confirm the candidate")
     check(state.pendingTransition != nil, "expired candidate stays pending via a fresh anchor")
     check(state.expiredCandidateCount == 1, "expiry is counted")
     check(state.pendingTransition?.firstNewWindowSample.observedAt == t.addingTimeInterval(300),
           "late sample re-anchors the candidate")
-    reducer.ingest(sample(320, 4, 605800), into: &state)
+    reducer.ingest(sample(320, 4, firstReset + 1000), into: &state)
     check(state.closed.count == 1, "re-anchored candidate confirms with an independent request")
     check(state.closed[0].end == .windowChanged, "re-anchored split still has unknown reason")
     check(state.closed[0].lastObservedUsedPercent == 72, "old segment keeps its last in-window use")
     check(state.current?.lastObservedUsedPercent == 4, "new current uses the re-anchored window")
     print("PASS: windowChangedCandidateExpires")
 
+case "expiredThirdWindow":
+    let reducer = makeReducer()
+    var state = QuotaCycleState()
+    reducer.ingest(sample(firstReset - 60, 87), into: &state)
+    let wrong = sample(firstReset - 10, 99, nextReset + 86400)
+    reducer.ingest(wrong, into: &state)
+    for step in 0...17 {
+        reducer.ingest(sample(firstReset + Double(step) * 10, 1, nextReset), into: &state)
+    }
+    check(state.closed.isEmpty && state.pendingTransition?.firstNewWindowSample == wrong,
+          "conflicts cannot confirm or replace an unexpired candidate")
+    let fresh = sample(firstReset + 180, 2, nextReset)
+    reducer.ingest(fresh, into: &state)
+    check(state.closed.isEmpty && state.pendingTransition?.firstNewWindowSample == fresh
+          && state.expiredCandidateCount == 1 && state.anomalousObservations == [wrong],
+          "the expired conflicting window is archived and the third starts a fresh candidate")
+    reducer.ingest(sample(firstReset + 185, 3, nextReset), into: &state)
+    check(state.closed.isEmpty, "the new candidate must wait for independent confirmation")
+    reducer.ingest(sample(firstReset + 190, 4, nextReset), into: &state)
+    check(state.closed.count == 1 && state.closed.first?.end == .natural
+          && state.current?.startedAt == t.addingTimeInterval(firstReset),
+          "expiry of a different window cannot force a gap or inherit its pre-reset reason")
+    check(state.current?.evidence.map(\.usedPercent) == [2, 4], "no unconfirmed reading enters the new month")
+    print("PASS: expiredThirdWindow")
+
 case "replayDoesNotConfirm":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(100, 2, 605800), into: &state)
-    reducer.ingest(sample(100, 2, 605800), into: &state)   // identical replay
+    reducer.ingest(sample(100, 2, firstReset + 1000), into: &state)
+    reducer.ingest(sample(100, 2, firstReset + 1000), into: &state)   // identical replay
     check(state.rejectedOutOfOrderCount == 1, "identical replay is rejected as out-of-order")
     check(state.closed.isEmpty && state.pendingTransition != nil,
           "replay must not confirm the candidate")
-    reducer.ingest(sample(105, 2, 605800), into: &state)   // only 5s after the candidate
+    reducer.ingest(sample(105, 2, firstReset + 1000), into: &state)   // only 5s after the candidate
     check(state.closed.isEmpty && state.pendingTransition != nil,
           "a too-fast sample is not an independent confirmation")
     check(state.rejectedAmbiguousCount == 1, "too-fast confirmation attempt is counted ambiguous")
@@ -518,18 +620,20 @@ case "naturalRotationZeroToZero":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 0), into: &state)
-    reducer.ingest(sample(604700, 0), into: &state)
-    reducer.ingest(sample(604900, 0, 1_209_600), into: &state)   // crossed the old deadline
+    reducer.ingest(sample(firstReset - 100, 0), into: &state)
+    reducer.ingest(sample(firstReset + 100, 0, nextReset), into: &state)   // crossed the old deadline
     check(state.pendingTransition != nil, "natural rotation also waits for confirmation")
     check(state.pendingTransition?.reason == .natural, "crossed deadline means natural rotation")
     check(state.closed.isEmpty, "unconfirmed natural rotation closes nothing")
-    reducer.ingest(sample(604920, 0, 1_209_600), into: &state)
+    reducer.ingest(sample(firstReset + 120, 0, nextReset), into: &state)
     check(state.closed.count == 1, "second new-window sample confirms natural rotation")
     check(state.closed[0].end == .natural, "natural expiry keeps its own end kind")
     check(state.closed[0].lastObservedUsedPercent == 0, "0->0 still seals the old segment")
     check(state.current?.lastObservedUsedPercent == 0, "new current starts from zero")
     check(state.current?.startKind == .observedTransition, "natural rotation start is observed")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(1_209_600),
+    check(state.current?.startedAt == t.addingTimeInterval(firstReset) && state.current?.incomplete == false,
+          "the actual prior deadline, not a fixed duration, establishes the next start")
+    check(state.current?.expectedResetAt == t.addingTimeInterval(nextReset),
           "new current tracks the rotated reset")
     print("PASS: naturalRotationZeroToZero")
 
@@ -537,9 +641,9 @@ case "fullCycleNatural":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 100), into: &state)
-    reducer.ingest(sample(604700, 100), into: &state)
-    reducer.ingest(sample(604900, 4, 1_209_600), into: &state)
-    reducer.ingest(sample(604920, 5, 1_209_600), into: &state)
+    reducer.ingest(sample(firstReset - 100, 100), into: &state)
+    reducer.ingest(sample(firstReset + 100, 4, nextReset), into: &state)
+    reducer.ingest(sample(firstReset + 120, 5, nextReset), into: &state)
     check(state.closed.count == 1, "one natural rotation closes one cycle")
     check(state.closed[0].end == .natural, "expired cycle ends naturally")
     check(state.closed[0].wasObservedFull == true, "raw 100 before rotation counts as observed full")
@@ -551,9 +655,9 @@ case "resetMovedBackwardRejected":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 50), into: &state)
-    reducer.ingest(sample(600, 50, 604000), into: &state)   // reset moved back 800s
+    reducer.ingest(sample(600, 50, firstReset - 800), into: &state)   // reset moved back 800s
     check(state.rejectedAmbiguousCount == 1, "backward reset is counted ambiguous")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(604800),
+    check(state.current?.expectedResetAt == t.addingTimeInterval(firstReset),
           "backward reset must not move the expected reset")
     check(state.current?.lastObservedUsedPercent == 50, "backward reset must not touch percent")
     check(state.closed.isEmpty, "backward reset closes nothing")
@@ -567,13 +671,13 @@ case "forwardResetMoveWithoutDrop":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 43), into: &state)
-    reducer.ingest(sample(100, 43, 605800), into: &state)   // reset moved, percent unchanged
+    reducer.ingest(sample(100, 43, firstReset + 1000), into: &state)   // reset moved, percent unchanged
     check(state.pendingTransition != nil, "reset-only change is a pending time-change candidate")
     check(state.pendingTransition?.reason == .windowChanged,
           "pre-deadline reset move stays reason-unknown")
     check(state.closed.isEmpty, "time-change candidate closes nothing before confirmation")
     check(state.current?.lastObservedUsedPercent == 43, "candidate must not pollute confirmed current")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(604800),
+    check(state.current?.expectedResetAt == t.addingTimeInterval(firstReset),
           "candidate must not move the expected reset")
     print("PASS: forwardResetMoveWithoutDrop")
 
@@ -595,39 +699,122 @@ case "proportionFixCandidate":
     check(state.closed.isEmpty, "proportion fix never fabricates a closed cycle")
     print("PASS: proportionFixCandidate")
 
-case "gapAcrossThreeWeeks":
+case "gapAcrossThreeMonths":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 50), into: &state)
-    reducer.ingest(sample(2_000_000, 30, 2_419_200), into: &state)   // ~23 days of silence
+    reducer.ingest(sample(3 * firstReset, 30, 4 * firstReset), into: &state)   // three months of silence
     check(state.closed.count == 1, "a long silence closes exactly one old segment")
     check(state.closed[0].end == .gap, "unobserved window change is a gap")
     check(state.closed[0].lastObservedUsedPercent == 50, "gap segment keeps its last seen use")
     check(state.closed[0].boundaryLower == t.addingTimeInterval(0),
           "gap boundary starts at the last observation")
-    check(state.closed[0].boundaryUpper == t.addingTimeInterval(1_999_999),
+    check(state.closed[0].boundaryUpper == t.addingTimeInterval(3 * firstReset - 1),
           "gap boundary ends before the first new-window request started")
     check(state.current?.startKind == .afterGap, "post-gap cycle starts after a gap")
     check(state.current?.incomplete == true, "post-gap cycle start is unknown")
-    check(state.current?.inferredStartAt == nil, "post-gap cycle must not invent a start time")
+    check(state.current?.startedAt == nil, "post-gap cycle must not invent a start time")
     check(state.current?.lastObservedUsedPercent == 30, "post-gap cycle keeps the first new value")
-    check(state.current?.expectedResetAt == t.addingTimeInterval(2_419_200),
+    check(state.current?.expectedResetAt == t.addingTimeInterval(4 * firstReset),
           "post-gap cycle tracks the new reset")
     check(state.pendingTransition == nil, "gap closes immediately without a candidate")
-    print("PASS: gapAcrossThreeWeeks")
+    print("PASS: gapAcrossThreeMonths")
 
 case "firstObservationMidCycle":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)   // first-ever sample is already mid-cycle
-    check(state.current?.startKind == .inferred, "first-ever start is inferred")
+    check(state.current?.startKind == .firstObservation, "first sample has no known start")
     check(state.current?.incomplete == true, "first-ever observation mid-cycle is incomplete")
-    check(state.current?.inferredStartAt == t,
-          "inferred start is reset minus seven days")
+    check(state.current?.startedAt == nil,
+          "a first observation cannot establish the subscription start")
     check(state.current?.lastObservedUsedPercent == 72, "mid-cycle percent is stored raw")
     check(state.current?.remainingAtLastObservation == 28, "remaining follows raw percent")
     check(state.current?.wasObservedFull == false, "72% is not observed full")
     print("PASS: firstObservationMidCycle")
+
+case "monthlySampleGate":
+    let observed = t.addingTimeInterval(1)
+    func gate(_ reset: Date?) -> QuotaObservation? {
+        QuotaObservation.accepted(requestStartedAt: t, observedAt: observed,
+                                  usedRatio: 0.0067, reset: reset, error: nil)
+    }
+    check(gate(t) == nil && gate(observed) == nil && gate(nil) == nil,
+          "absent and expired monthly reset times cannot produce history")
+    let deadline = t.addingTimeInterval(24 * 86_400 + 321)
+    let current = gate(deadline)!
+    check(current.resetAt == deadline && abs(current.usedPercent - 0.67) < 1e-9,
+          "record the unrounded monthly ratio and the exact server deadline")
+    var state = QuotaCycleState()
+    let reducer = makeReducer()
+    reducer.ingest(current, into: &state)
+    reducer.ingest(sample(2, 0, 2), into: &state)
+    check(state.rejectedInvalidCount == 1 && state.current?.startedAt == nil,
+          "a stale reset cannot create or change the first month's boundaries")
+    let change = sample(20, 1, nextReset)
+    reducer.ingest(change, into: &state)
+    let overlap = QuotaObservation(requestStartedAt: change.observedAt.addingTimeInterval(-0.5),
+        observedAt: t.addingTimeInterval(35), usedPercent: 2, resetAt: change.resetAt)
+    reducer.ingest(overlap, into: &state)
+    check(state.closed.isEmpty && state.pendingTransition != nil,
+          "an overlapping request cannot confirm a new subscription window")
+    print("PASS: monthlySampleGate")
+
+case "weeklyArchiveIsolated":
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: "fake-a")
+    let partition = root.appendingPathComponent(scope)
+    try! FileManager.default.createDirectory(at: partition, withIntermediateDirectories: true)
+    let week = partition.appendingPathComponent("history-v1.json")
+    let month = partition.appendingPathComponent("monthly-history-v2.json")
+    let legacy = Data("""
+        {"schemaVersion":1,
+         "closed":[{"firstObservedAt":10,"lastObservedAt":100,"lastObservedUsedPercent":87.3,"end":"natural"}],
+         "current":{"firstObservedAt":101,"lastObservedAt":200,"lastObservedUsedPercent":0}}
+        """.utf8)
+    try! legacy.write(to: week)
+    let originalMode = posixMode(week)
+    let recorder = SnapshotRecorder()
+    let sem = DispatchSemaphore(value: 0)
+    let coordinator = makeCoordinator(root: root, writer: atomicWriter,
+        onDeliver: { snap in recorder.append(snap); sem.signal() }, now: { t })
+    coordinator.activate(apiKey: "fake-a", generation: 1)
+    awaitDelivery(sem, "activate legacy scope")
+    let loaded = recorder.last!
+    check(loaded.recordCount == 0 && loaded.archivedWeeks?.count == 2,
+          "the weekly archive cannot supply a current monthly value")
+    check(loaded.archivedWeeks?.first?.lastObservedUsedPercent == 87.3 &&
+          loaded.archivedWeeks?.last?.end == nil, "the interrupted week has no final result")
+    coordinator.observe(sample(0, 0.67), apiKey: "fake-a", generation: 1)
+    awaitDelivery(sem, "first monthly reading")
+    check(recorder.last?.recordCount == 1 && recorder.last?.archivedWeeks == loaded.archivedWeeks,
+          "only the monthly reading belongs on the chart")
+    check(try! Data(contentsOf: week) == legacy && posixMode(week) == originalMode,
+          "the weekly file and permissions stay untouched")
+    let disk = try! store.load(scopeKey: scope)
+    check(disk.schemaVersion == 2 && disk.closed.isEmpty && disk.current?.lastObservedUsedPercent == 0.67,
+          "monthly history is saved with an independent schema")
+    check(FileManager.default.fileExists(atPath: month.path), "independent monthly file exists")
+    coordinator.activate(apiKey: "fake-b", generation: 2)
+    awaitDelivery(sem, "switch from legacy scope")
+    check(recorder.last?.archivedWeeks == [] && recorder.last?.recordCount == 0,
+          "a different account cannot read old weekly or current monthly usage")
+    let malformed = Data("invalid legacy file".utf8)
+    try! malformed.write(to: week)
+    coordinator.activate(apiKey: "fake-a", generation: 3)
+    awaitDelivery(sem, "return to damaged legacy scope")
+    check(recorder.last?.archivedWeeks == nil && recorder.last?.persistenceFailed == false &&
+          recorder.last?.current?.lastObservedUsedPercent == 0.67, "archive damage cannot break monthly loading")
+    coordinator.observe(sample(10, 0.8), apiKey: "fake-a", generation: 3)
+    awaitDelivery(sem, "monthly update with damaged archive")
+    check(try! store.load(scopeKey: scope).current?.lastObservedUsedPercent == 0.8,
+          "archive damage cannot break monthly saving")
+    check(try! Data(contentsOf: week) == malformed, "a damaged weekly file stays untouched")
+    try! legacy.write(to: month)
+    check(loadFails(store, scope), "the monthly store must reject a relocated weekly file")
+    print("PASS: weeklyArchiveIsolated")
 
 case "scopeRoundTrip":
     let root = makeTempRoot()
@@ -642,7 +829,7 @@ case "scopeRoundTrip":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(100, 2, 605800), into: &state)   // pending window-change candidate
+    reducer.ingest(sample(100, 2, firstReset + 1000), into: &state)   // pending window-change candidate
     try! store.save(state, scopeKey: scopeA)
     // Restart: a brand-new store instance over the same root must restore
     // the exact state, including a still-unconfirmed candidate.
@@ -679,7 +866,7 @@ case "scopeIsolation":
     let loadedA = try! store.load(scopeKey: scopeA)
     check(loadedA.current?.lastObservedUsedPercent == 43, "own scope sees its own history")
     // Credential material must never land in the history JSON.
-    let file = root.appendingPathComponent(scopeA).appendingPathComponent("history-v1.json")
+    let file = root.appendingPathComponent(scopeA).appendingPathComponent(QuotaCycleStore.historyFileName)
     let json = String(data: try! Data(contentsOf: file), encoding: .utf8)!
     check(!json.contains(keyA), "api key must not appear in the history JSON")
     check(!json.contains(keyB), "other api key must not appear either")
@@ -701,7 +888,7 @@ case "scopePermissions":
     let partition = root.appendingPathComponent(scope)
     try! store.save(QuotaCycleState(), scopeKey: scope)
     check(posixMode(partition) == 0o700, "credential partition directory is 0700")
-    let file = partition.appendingPathComponent("history-v1.json")
+    let file = partition.appendingPathComponent(QuotaCycleStore.historyFileName)
     check(posixMode(file) == 0o600, "history file is enforced to 0600")
     // Only fixed-length hex scope keys are accepted; traversal is rejected.
     for bad in ["", "../evil", scope + "x", String(repeating: "z", count: 64),
@@ -718,10 +905,10 @@ case "corruptAndFuturePreserved":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(604900, 3, 1_209_600), into: &state)
-    reducer.ingest(sample(604920, 4, 1_209_600), into: &state)
+    reducer.ingest(sample(firstReset + 100, 3, nextReset), into: &state)
+    reducer.ingest(sample(firstReset + 120, 4, nextReset), into: &state)
     try! store.save(state, scopeKey: scope)
-    let file = root.appendingPathComponent(scope).appendingPathComponent("history-v1.json")
+    let file = root.appendingPathComponent(scope).appendingPathComponent(QuotaCycleStore.historyFileName)
     let original = try! JSONSerialization.jsonObject(with: try! Data(contentsOf: file)) as! [String: Any]
 
     // Garbage bytes: load fails, file untouched.
@@ -732,14 +919,14 @@ case "corruptAndFuturePreserved":
 
     // A future schema version is reported, never downgraded or overwritten.
     var future = original
-    future["schemaVersion"] = 2
+    future["schemaVersion"] = 3
     let futureData = try! JSONSerialization.data(withJSONObject: future, options: [.sortedKeys])
     try! futureData.write(to: file)
     do {
         _ = try store.load(scopeKey: scope)
         check(false, "future schema must not load")
     } catch QuotaCycleStoreError.unsupportedSchema(let found) {
-        check(found == 2, "the future schema version is reported")
+        check(found == 3, "the future schema version is reported")
     } catch {
         check(false, "future schema must surface as unsupportedSchema, got \(error)")
     }
@@ -893,14 +1080,14 @@ case "equivalentSampleDedup":
     var rotated = QuotaCycleState()
     let rotationReducer = makeReducer()
     rotationReducer.ingest(sample(0, 10), into: &rotated)
-    rotationReducer.ingest(sample(604700, 20), into: &rotated)
+    rotationReducer.ingest(sample(firstReset - 100, 20), into: &rotated)
     let rotationDisk = rotated
-    rotationReducer.ingest(sample(604900, 1, 1_209_600), into: &rotated)
-    rotationReducer.ingest(sample(604950, 2, 1_209_600), into: &rotated)
+    rotationReducer.ingest(sample(firstReset + 100, 1, nextReset), into: &rotated)
+    rotationReducer.ingest(sample(firstReset + 150, 2, nextReset), into: &rotated)
     check(rotated.closed.count == 1, "rotation closes the old cycle")
     check(rotated.closed[0].end == .natural, "crossed deadline is a natural rotation")
     check(scheduler.shouldSave(state: rotated, diskState: rotationDisk,
-                               now: t.addingTimeInterval(604950), lastSaveAt: t),
+                               now: t.addingTimeInterval(firstReset + 150), lastSaveAt: t),
           "a rotation still saves immediately")
     print("PASS: equivalentSampleDedup")
 
@@ -912,7 +1099,7 @@ case "loadFixesFilePermissions":
     var state = QuotaCycleState()
     makeReducer().ingest(sample(0, 43), into: &state)
     try! store.save(state, scopeKey: scope)
-    let file = root.appendingPathComponent(scope).appendingPathComponent("history-v1.json")
+    let file = root.appendingPathComponent(scope).appendingPathComponent(QuotaCycleStore.historyFileName)
     // Simulate a history file left with looser permissions by an older build.
     try! FileManager.default.setAttributes(
         [.posixPermissions: NSNumber(value: 0o644)], ofItemAtPath: file.path)
@@ -929,8 +1116,8 @@ case "snapshotStableValues":
     var state = QuotaCycleState()
     let reducer = makeReducer()
     reducer.ingest(sample(0, 72), into: &state)
-    reducer.ingest(sample(604700, 80), into: &state)
-    reducer.ingest(sample(604900, 3, 1_209_600), into: &state)
+    reducer.ingest(sample(firstReset - 100, 80), into: &state)
+    reducer.ingest(sample(firstReset + 100, 3, nextReset), into: &state)
     check(state.pendingTransition != nil, "fixture expects a pending candidate")
     let snapshot = QuotaCycleSnapshot(
         loaded: true, closed: state.closed, current: state.current,
@@ -943,7 +1130,7 @@ case "snapshotStableValues":
     check(!snapshot.persistenceFailed, "snapshot starts without a failure notice")
     check(snapshot.recordCount == 1, "recordCount counts current and closed")
     // Value semantics: later state mutations must not leak into the snapshot.
-    reducer.ingest(sample(604920, 4, 1_209_600), into: &state)
+    reducer.ingest(sample(firstReset + 120, 4, nextReset), into: &state)
     check(state.closed.count == 1, "fixture setup: confirmation closes the old cycle")
     check(snapshot.closed.isEmpty && snapshot.recordCount == 1,
           "a snapshot is a stable value independent of later state changes")
@@ -953,6 +1140,24 @@ case "snapshotStableValues":
         loaded: true, closed: [], current: snapshot.current,
         pendingTransition: snapshot.pendingTransition, persistenceFailed: false)
     check(snapshot == same, "snapshots compare by value")
+    let reset = t.addingTimeInterval(17 * 86_400 + 320)
+    let aligned = QuotaCycleSnapshot.previewFixture.alignedToMonthlyReset(reset, used: 0.90)
+    check(aligned.recordCount == 13 && aligned.current?.lastObservedUsedPercent == 90 &&
+          aligned.current?.expectedResetAt == reset &&
+          aligned.closed.last?.expectedResetAt == aligned.current?.startedAt,
+          "preview history must line up with the same monthly reset and raw use as the header")
+    let correction = QuotaCycleSnapshot.previewCorrectionFixture.alignedToMonthlyReset(reset, used: 0.70)
+    check(correction.current?.lastObservedUsedPercent == 72 &&
+          correction.pendingTransition?.isProportionFix == true,
+          "a correction preview must preserve the prior confirmed percentage")
+    let upgraded = QuotaCycleSnapshot.previewOneFixture.alignedToMonthlyReset(reset, used: 0.42)
+    check(upgraded.archivedWeeks?.count == 2 && upgraded.recordCount == 1,
+          "aligning a preview cannot import weekly archive items into the monthly chart")
+    for fixture in [QuotaCycleSnapshot.previewOneFixture, upgraded] {
+        check(fixture.current?.startKind == .firstObservation && fixture.current?.incomplete == true
+              && fixture.current?.startedAt == nil,
+              "the upgrade preview must match a real first observation without a monthly start")
+    }
     print("PASS: snapshotStableValues")
 
 case "browserPagingBounds":
@@ -1211,6 +1416,88 @@ case "coordinatorWriteFailureNotice":
           "the recovered save persists the latest in-memory state")
     print("PASS: coordinatorWriteFailureNotice")
 
+case "coordinatorUnsavedRollover":
+    let root = makeTempRoot()
+    defer { removeTempRoot(root) }
+    let recorder = SnapshotRecorder()
+    let sem = DispatchSemaphore(value: 0)
+    var failWrites = false
+    let coordinator = makeCoordinator(root: root, writer: { data, url in
+        if failWrites { throw NSError(domain: "TestWriter", code: 1) }
+        try atomicWriter(data, url)
+    }, onDeliver: { snap in recorder.append(snap); sem.signal() }, now: { t })
+    let key = "fake-key-A"
+    coordinator.activate(apiKey: key, generation: 1)
+    awaitDelivery(sem, "activate A")
+    coordinator.observe(sample(firstReset - 60, 87), apiKey: key, generation: 1)
+    awaitDelivery(sem, "last good save")
+    failWrites = true
+    coordinator.observe(sample(firstReset + 10, 1, nextReset), apiKey: key, generation: 1)
+    awaitDelivery(sem, "unsaved candidate")
+    coordinator.observe(sample(firstReset + 21, 2, nextReset), apiKey: key, generation: 1)
+    awaitDelivery(sem, "unsaved natural rollover")
+    let rolled = recorder.last!
+    check(rolled.closed.first?.end == .natural && rolled.persistenceFailed,
+          "the confirmed rollover is only in memory")
+    let store = QuotaCycleStore(root: root, writer: atomicWriter)
+    let scope = try! store.scopeKey(apiKey: key)
+    let file = root.appendingPathComponent(scope).appendingPathComponent(QuotaCycleStore.historyFileName)
+    let baseline = try! Data(contentsOf: file)
+    coordinator.activate(apiKey: key, generation: 2)
+    awaitDelivery(sem, "web credential rotation")
+    check(recorder.last?.generation == 2 && recorder.last?.current == rolled.current
+          && recorder.last?.closed == rolled.closed && recorder.last?.persistenceFailed == true,
+          "same-key activation preserves the unsaved state and warning")
+    coordinator.activate(apiKey: "fake-key-B", generation: 3)
+    awaitDelivery(sem, "activate B")
+    check(recorder.last?.recordCount == 0 && recorder.last?.persistenceFailed == false,
+          "the unsaved rollover does not follow the user to another key")
+    let count = recorder.count
+    coordinator.observe(sample(firstReset + 30, 66, nextReset), apiKey: key, generation: 1)
+    coordinator.activate(apiKey: key, generation: 4)
+    awaitDelivery(sem, "back to A")
+    check(recorder.count == count + 1 && recorder.last?.current == rolled.current
+          && recorder.last?.persistenceFailed == true,
+          "a superseded generation cannot change the inactive unsaved partition")
+    failWrites = false
+    // A corrupt file appearing while the context is unsaved must still be
+    // protected, even if the injected writer would now succeed.
+    let damaged = Data("invalid".utf8)
+    try! damaged.write(to: file)
+    coordinator.activate(apiKey: key, generation: 5)
+    awaitDelivery(sem, "temporarily unreadable file")
+    coordinator.observe(sample(firstReset + 35, 2, nextReset), apiKey: key, generation: 5)
+    awaitDelivery(sem, "observe while disk is protected")
+    check(try! Data(contentsOf: file) == damaged, "do not overwrite a damaged partition")
+    check(recorder.last?.current?.id == rolled.current?.id && recorder.last?.persistenceFailed == true,
+          "preserve the unsaved month while the old disk state cannot be verified")
+    let coldRecorder = SnapshotRecorder()
+    let cold = makeCoordinator(root: root, writer: atomicWriter,
+        onDeliver: { snap in coldRecorder.append(snap); sem.signal() }, now: { t })
+    cold.activate(apiKey: key, generation: 1)
+    awaitDelivery(sem, "cold load with damaged history")
+    cold.observe(sample(0, 13), apiKey: key, generation: 1)
+    awaitDelivery(sem, "in-memory sample without a baseline")
+    cold.activate(apiKey: key, generation: 2)
+    awaitDelivery(sem, "repeat the failed initial load after rotation")
+    check(coldRecorder.last?.current?.lastObservedUsedPercent == 13
+          && coldRecorder.last?.persistenceFailed == true,
+          "a second failed read must not erase a new in-memory observation")
+    check(try! Data(contentsOf: file) == damaged, "a cold start also protects the damaged file")
+    try! baseline.write(to: file)
+    coordinator.activate(apiKey: key, generation: 6)
+    awaitDelivery(sem, "disk readable again")
+    let beforeRecovery = recorder.count
+    coordinator.observe(sample(firstReset + 40, 77, nextReset), apiKey: key, generation: 2)
+    coordinator.observe(sample(firstReset + 1100, 3, nextReset), apiKey: key, generation: 6)
+    awaitDelivery(sem, "recovered save after rotation")
+    check(recorder.count == beforeRecovery + 1 && recorder.last?.persistenceFailed == false,
+          "only the new generation may clear the warning after saving")
+    let disk = try! store.load(scopeKey: scope)
+    check(disk.closed == rolled.closed && disk.current?.evidence.map(\.usedPercent) == [1, 2, 3],
+          "the recovered disk retains the original natural boundary and ignores stale callbacks")
+    print("PASS: coordinatorUnsavedRollover")
+
 case "coordinatorHeartbeatNotDegraded":
     let root = makeTempRoot()
     defer { removeTempRoot(root) }
@@ -1323,7 +1610,7 @@ case "coordinatorRejectsStaleGenerationAfterRoundTrip":
     let store = QuotaCycleStore(root: root, writer: atomicWriter)
     let scopeA = try! store.scopeKey(apiKey: "fake-key-A")
     let bytesBefore = try! Data(contentsOf:
-        root.appendingPathComponent(scopeA).appendingPathComponent("history-v1.json"))
+        root.appendingPathComponent(scopeA).appendingPathComponent(QuotaCycleStore.historyFileName))
     // A late request from the superseded generation 1 round arrives now.
     coordinator.observe(sample(600, 91), apiKey: "fake-key-A", generation: 1)
     // FIFO: the generation-3 observation's delivery proves the stale sample
@@ -1335,7 +1622,7 @@ case "coordinatorRejectsStaleGenerationAfterRoundTrip":
     check(writerCalls == callsAfterReactivate + 1,
           "exactly one write: only the generation-3 observation persists")
     let bytesAfter = try! Data(contentsOf:
-        root.appendingPathComponent(scopeA).appendingPathComponent("history-v1.json"))
+        root.appendingPathComponent(scopeA).appendingPathComponent(QuotaCycleStore.historyFileName))
     check(bytesAfter != bytesBefore,
           "the generation-3 observation rewrote the partition once")
     let disk = try! store.load(scopeKey: scopeA)
@@ -1356,7 +1643,7 @@ case "observedTimeRegressionRejected":
         requestStartedAt: t.addingTimeInterval(599.5),
         observedAt: t.addingTimeInterval(599.6),
         usedPercent: 91,
-        resetAt: t.addingTimeInterval(604800))
+        resetAt: t.addingTimeInterval(firstReset))
     reducer.ingest(regressed, into: &state)
     check(state.current?.id == id, "time regression must keep the confirmed cycle")
     check(state.current?.lastObservedUsedPercent == 50,

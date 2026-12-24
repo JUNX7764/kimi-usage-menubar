@@ -99,18 +99,25 @@ if cliArgs.contains("--once") {
     // 月度 401 时存在 刷新→重试 串行链（每段最长 15s），45s 内应全部返回
     let timedOut = group.wait(timeout: .now() + 45) == .timedOut
     onceLock.lock()
-    var snapshot = merged
+    let snapshot = merged
     onceLock.unlock()
-    _ = MonthFallbackPolicy.resolve(&snapshot, previousSuccessAt: nil, at: Date())
     let detailed = TokenAggregator.aggregateBothDetailed()
     let diagnostics = detailed.scanDiagnostics
     diagnostics.forEach { print($0) }
-    let five = UsageNumber.remaining(snapshot.fiveHourUsed)
-    let seven = UsageNumber.remaining(snapshot.sevenDayUsed)
-    print("menubar: 5H \(Fmt.pct(five)) / 7D \(Fmt.pct(seven))")
+    let now = Date()
+    let five = UsageNumber.remaining(snapshot.fiveHourUsed, reset: snapshot.fiveHourReset, now: now)
+    let month = UsageNumber.remaining(snapshot.monthUsed, reset: snapshot.monthReset, now: now)
+    let bars = [("5H", snapshot.fiveHourUsed, snapshot.fiveHourReset),
+                ("1M", snapshot.monthUsed, snapshot.monthReset)].map { label, used, reset in
+        let line = StackImage.Line.quota(label: label, used: used, stale: false, reset: reset, now: now)
+        return "\(line.label) \(line.value)"
+    }
+    print("menubar: " + bars.joined(separator: " / "))
     print("5h remaining=\(Fmt.pctLong(five)) reset=\(Fmt.dayTime(snapshot.fiveHourReset))")
-    print("7d remaining=\(Fmt.pctLong(seven)) reset=\(Fmt.dayTime(snapshot.sevenDayReset))")
-    print("month remaining=\(Fmt.pctLong(UsageNumber.remaining(snapshot.monthUsed))) reset=\(Fmt.dayTime(snapshot.monthReset))")
+    print("month remaining=\(Fmt.pctLong(month)) reset=\(Fmt.dayTime(snapshot.monthReset)) source=\(snapshot.monthSource?.rawValue ?? "--")")
+    if let weekly = snapshot.sevenDayUsed {
+        print("7d remaining=\(Fmt.pctLong(UsageNumber.remaining(weekly, reset: snapshot.sevenDayReset, now: now))) reset=\(Fmt.dayTime(snapshot.sevenDayReset))")
+    }
     print("plan: \(snapshot.planName ?? "none")")
     let (tt, tw, tm) = detailed.work
     print("tokens today: \(tokenSummary(tt))")
@@ -121,10 +128,9 @@ if cliArgs.contains("--once") {
     print("api tokens 7d:    \(tokenSummary(cw))")
     print("api tokens 30d:   \(tokenSummary(cm))")
     if let e = snapshot.fiveHourError { print("5h error: \(e)") }
-    if let e = snapshot.sevenDayError { print("7d error: \(e)") }
     if let e = snapshot.monthError { print("month error: \(e)") }
     if timedOut { fputs("KimiUsage --once: 等待网络结果超时（45s），以上为部分数据\n", stderr) }
-    exit(timedOut || !snapshot.hasCompleteQuota || !diagnostics.isEmpty ? 1 : 0)
+    exit(timedOut || !snapshot.hasCompleteQuota || five == nil || month == nil || !diagnostics.isEmpty ? 1 : 0)
 }
 
 let app = NSApplication.shared

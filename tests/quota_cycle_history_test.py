@@ -51,6 +51,12 @@ class QuotaCycleHistoryTest(unittest.TestCase):
     def test_reset_drift_beyond_tolerance_is_not_silently_merged(self):
         self.run_case("resetDriftBeyondTolerance")
 
+    def test_rollover_uses_latest_confirmed_reset_across_restarts(self):
+        self.run_case("jitteredMonthlyRollover")
+
+    def test_legacy_monthly_boundary_overlap_is_not_a_trusted_start(self):
+        self.run_case("legacyMonthlyOverlap")
+
     def test_non_finite_used_percent_rejected(self):
         self.run_case("nonFiniteRejected")
 
@@ -68,6 +74,9 @@ class QuotaCycleHistoryTest(unittest.TestCase):
 
     def test_window_change_candidate_expires_past_confirmation_window(self):
         self.run_case("windowChangedCandidateExpires")
+
+    def test_stable_third_window_can_replace_an_expired_candidate(self):
+        self.run_case("expiredThirdWindow")
 
     def test_replayed_or_too_fast_request_does_not_confirm_candidate(self):
         self.run_case("replayDoesNotConfirm")
@@ -102,11 +111,17 @@ class QuotaCycleHistoryTest(unittest.TestCase):
     def test_proportion_fix_decimal_threshold(self):
         self.run_case("proportionFixDecimalThreshold")
 
-    def test_gap_across_three_weeks_closes_single_cycle(self):
-        self.run_case("gapAcrossThreeWeeks")
+    def test_gap_across_three_months_closes_single_cycle(self):
+        self.run_case("gapAcrossThreeMonths")
 
     def test_first_observation_mid_cycle_is_incomplete(self):
         self.run_case("firstObservationMidCycle")
+
+    def test_monthly_sample_gate(self):
+        self.run_case("monthlySampleGate")
+
+    def test_weekly_archive_isolated(self):
+        self.run_case("weeklyArchiveIsolated")
 
     def test_scope_key_round_trip_with_restart(self):
         self.run_case("scopeRoundTrip")
@@ -152,6 +167,9 @@ class QuotaCycleHistoryTest(unittest.TestCase):
 
     def test_coordinator_write_failure_notice_clears_after_recovery(self):
         self.run_case("coordinatorWriteFailureNotice")
+
+    def test_unsaved_rollover_survives_credential_rotation_and_account_switch(self):
+        self.run_case("coordinatorUnsavedRollover")
 
     def test_coordinator_equivalent_samples_do_not_degrade_into_poll_writes(self):
         self.run_case("coordinatorHeartbeatNotDegraded")

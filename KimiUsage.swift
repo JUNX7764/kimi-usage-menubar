@@ -2294,7 +2294,7 @@ enum StackImage {
             // reset 已到时，上次剩余比例不再代表当前窗口，绝不能继续显示旧百分比。
             let remaining = UsageNumber.remaining(used, reset: reset, now: now)
             return Line(label: stale || elapsed || error != nil ? "⚠ " + label : label,
-                        value: Fmt.quotaPct(remaining),
+                        value: Fmt.barPct(remaining),
                         remaining: Fmt.quotaTierPercent(remaining))
         }
     }
@@ -2303,7 +2303,7 @@ enum StackImage {
         reset.map { $0 <= now } == true
     }
 
-    private static func attributed(_ line: Line, font: NSFont, appearance: NSAppearance? = nil) -> NSAttributedString {
+    private static func labelAttributed(_ label: String, font: NSFont, appearance: NSAppearance? = nil) -> NSAttributedString {
         // 生产保留动态 labelColor，让每条菜单栏各自解析；显式外观仅用于离线像素测试。
         // AppKit 对富文本动态墨色的离线解析不稳定，测试路径必须固定到该外观的实际墨色。
         let labelColor: NSColor
@@ -2312,29 +2312,61 @@ enum StackImage {
         } else {
             labelColor = .labelColor
         }
-        let result = NSMutableAttributedString(string: line.label + " ", attributes: [
+        return NSAttributedString(string: label, attributes: [
             .font: font,
             .foregroundColor: labelColor
         ])
-        result.append(NSAttributedString(string: line.value, attributes: [
+    }
+
+    private static func valueAttributed(_ line: Line, font: NSFont) -> NSAttributedString {
+        NSAttributedString(string: line.value, attributes: [
             .font: font,
             .foregroundColor: RemainingColorTier(remaining: line.remaining).color()
-        ]))
-        return result
+        ])
+    }
+
+    // badge 左列定位沿用 GlmUsage 几何：badge 挂在标签列左侧，仅警示时占宽。
+    static func geometry(badge1Width: CGFloat, badge2Width: CGFloat,
+                         text1Width: CGFloat, text2Width: CGFloat)
+            -> (textX: CGFloat, badge1X: CGFloat?, badge2X: CGFloat?, width: CGFloat) {
+        let margin: CGFloat = 1
+        let gap: CGFloat = 2
+        let hasBadge = badge1Width > 0 || badge2Width > 0
+        let textX = margin + (hasBadge ? ceil(max(badge1Width, badge2Width)) + gap : 0)
+        let badge1X = badge1Width > 0 ? textX - gap - ceil(badge1Width) : nil
+        let badge2X = badge2Width > 0 ? textX - gap - ceil(badge2Width) : nil
+        let width = textX + ceil(max(text1Width, text2Width)) + margin
+        return (textX, badge1X, badge2X, width)
     }
 
     static func make(line1: Line, line2: Line, appearance: NSAppearance? = nil) -> NSImage {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .semibold)
-        let s1 = attributed(line1, font: font, appearance: appearance)
-        let s2 = attributed(line2, font: font, appearance: appearance)
-        let w = max(ceil(s1.size().width), ceil(s2.size().width)) + 2
-        // 21pt 画布 / 22pt 菜单栏：两行基线按 capHeight + 1.5pt 行距落位。
-        // ⚠ 文本符号与数字/字母/百分比都按同一 10pt 字体渲染，保持两行基线且不裁切。
-        let baseline2: CGFloat = 1.5
-        let baseline1 = baseline2 + font.capHeight + 1.5
+        // Line.label 内嵌的 "⚠ " 拆为左侧 badge（同 GlmUsage 的 badge 列），正文 label 不带警示符。
+        let badge1Text = line1.label.hasPrefix("⚠ ") ? "⚠" : ""
+        let badge2Text = line2.label.hasPrefix("⚠ ") ? "⚠" : ""
+        let label1 = line1.label.hasPrefix("⚠ ") ? String(line1.label.dropFirst(2)) : line1.label
+        let label2 = line2.label.hasPrefix("⚠ ") ? String(line2.label.dropFirst(2)) : line2.label
+        let l1 = labelAttributed(label1, font: font, appearance: appearance)
+        let l2 = labelAttributed(label2, font: font, appearance: appearance)
+        let v1 = valueAttributed(line1, font: font)
+        let v2 = valueAttributed(line2, font: font)
+        let b1 = badge1Text.isEmpty ? nil : labelAttributed(badge1Text, font: font, appearance: appearance)
+        let b2 = badge2Text.isEmpty ? nil : labelAttributed(badge2Text, font: font, appearance: appearance)
+        let g = geometry(badge1Width: b1?.size().width ?? 0, badge2Width: b2?.size().width ?? 0,
+                         text1Width: l1.size().width, text2Width: l2.size().width)
+        // 固定标签槽消除 H/M 比例字宽差（1M 字宽 15.74pt，槽宽 16pt），两行数值右对齐到同一 rightEdge：
+        // 数字与 % 的字宽固定，右对齐使 %、个位、十位同时对齐（99%/99%、100%/99%、5%/99% 均对齐）。
+        // rightEdge 按当前最大数值宽定位，画布随之收紧（两位百分比 42pt，含 100% 时 49pt），不为 100% 预留空位。
+        let labelSlot = ceil(labelAttributed("1M", font: font).size().width)
+        let rightEdge = g.textX + labelSlot + max(v1.size().width, v2.size().width)
+        let w = ceil(rightEdge + 1)
         let draw = {
-            s1.draw(at: NSPoint(x: 1, y: baseline1))
-            s2.draw(at: NSPoint(x: 1, y: baseline2))
+            if let b1, let x = g.badge1X { b1.draw(at: NSPoint(x: x, y: 5.5)) }
+            if let b2, let x = g.badge2X { b2.draw(at: NSPoint(x: x, y: 0.5)) }
+            l1.draw(at: NSPoint(x: g.textX, y: 10.5))
+            l2.draw(at: NSPoint(x: g.textX, y: 0.5))
+            v1.draw(at: NSPoint(x: rightEdge - v1.size().width, y: 10.5))
+            v2.draw(at: NSPoint(x: rightEdge - v2.size().width, y: 0.5))
         }
         let img = NSImage(size: NSSize(width: w, height: 21), flipped: false) { _ in
             // 正常时不钉死绘制外观，由系统按每条菜单栏各自解析动态颜色，兼容双屏不同底色。
@@ -2372,6 +2404,13 @@ enum Fmt {
         if ratio < 1 && percent >= 99.5 { return ">99%" }
         let rounded = Int(percent.rounded(.toNearestOrEven))
         if rounded == 20 && QuotaOverview.belowWarningThreshold(ratio) { return "<20%" }
+        return "\(rounded)%"
+    }
+    /// 菜单栏专用整数百分比：不带 < / > 符号（99.5% 以上显示 100%，不足 0.5% 显示 0%）；颜色档位仍走 quotaTierPercent。
+    static func barPct(_ ratio: Double?) -> String {
+        guard let ratio, (0...1).contains(ratio) else { return "--" }
+        let percent = normalizedPercent(ratio)
+        let rounded = min(max(Int(percent.rounded(.toNearestOrEven)), 0), 100)
         return "\(rounded)%"
     }
     static func pct(_ v: Double?) -> String {
@@ -10770,15 +10809,21 @@ enum KimiOfflineRegression {
                    && notices[0].text.contains("已过期") && notices[0].text.contains("最后成功 --"),
                    "API-only failure showed a healthy Work timestamp")
         let tight = StackImage.Line.quota(label: "1M", used: 0.802, stale: false, reset: nil, now: now)
-        try expect(tight.value == "<20%" && RemainingColorTier(remaining: tight.remaining) == .red
-                   && Fmt.quotaPct(1 - 0.8) == "20%" && Fmt.pct(0.198) == "20%", "20% quota boundary or tool share")
+        try expect(tight.value == "20%" && RemainingColorTier(remaining: tight.remaining) == .red
+                   && Fmt.quotaPct(1 - 0.805) == "<20%" && Fmt.quotaPct(1 - 0.8) == "20%"
+                   && Fmt.pct(0.198) == "20%", "20% menu bar rounding or red warning tier regressed")
+        try expect(Fmt.barPct(0.9985) == "100%" && Fmt.barPct(0.995) == "100%"
+                   && Fmt.barPct(0.994) == "99%" && Fmt.barPct(1) == "100%"
+                   && Fmt.barPct(0.0001) == "0%" && Fmt.barPct(0.006) == "1%" && Fmt.barPct(nil) == "--"
+                   && Fmt.quotaPct(0.9985) == ">99%" && Fmt.quotaPct(0.0001) == "<1%",
+                   "menu bar barPct must round to integer without </> while panel quotaPct keeps boundary signs")
         for ratio in [0.0, 0.003, 0.007, 0.01, 0.198, 1.0] {
             let view = QuotaWindowView(model: .init(title: "5 小时", resetText: "--", remainingRatio: ratio, notices: []))
             func texts(_ node: NSView) -> [String] {
                 if let label = node as? NSTextField { return [label.stringValue] }
                 return node.subviews.flatMap(texts)
             }
-            try expect(texts(view).contains(Fmt.quotaPct(ratio)), "quota label and menu bar disagree")
+            try expect(texts(view).contains(Fmt.quotaPct(ratio)), "panel quota label does not match Fmt.quotaPct")
         }
         try expect(Fmt.pct(0.003) == "<1%" && Fmt.pct(0) == "0%", "low and exhausted quotas indistinguishable")
 
@@ -11087,11 +11132,11 @@ enum KimiOfflineRegression {
         let expiredMonth = StackImage.Line.quota(label: "1M", used: 0.5, stale: true,
                                              reset: now.addingTimeInterval(-1), now: now)
         try expect(normal == StackImage.Line(label: "5H", value: "75%", remaining: 75)
-                   && lowLine.value == "<1%"
+                   && lowLine.value == "0%"
                    && expired5 == StackImage.Line(label: "⚠ 5H", value: "--", remaining: nil)
                    && expiredMonth == StackImage.Line(label: "⚠ 1M", value: "--", remaining: nil)
                    && !expired5.label.contains("⚠️"),
-                   "menu bar elapsed/stale/<1% presentation mismatch")
+                   "menu bar elapsed/stale/low-ratio presentation mismatch")
 
         func inkProfile(_ image: NSImage) -> (count: Int, top: Int, bottom: Int)? {
             guard let data = image.tiffRepresentation,
@@ -11290,11 +11335,31 @@ enum KimiOfflineRegression {
             try expect(neutralInkCount(darkImage, white: true) > 0,
                        "dark appearance override did not draw light menu bar text")
 
-            // 10pt semibold 两行渲染：⚠ 5H + 100% 等宽内容在浅色/深色都能渲染、宽度合理、无裁切
+            // 菜单栏几何与 GlmUsage 一致：无 badge 时正文贴左缘；有 badge 时两行正文仍同一 x，badge 向左突出
+            let plainGeo = StackImage.geometry(badge1Width: 0, badge2Width: 0, text1Width: 30, text2Width: 30)
+            try expect(plainGeo.textX == 1 && plainGeo.badge1X == nil && plainGeo.badge2X == nil
+                       && abs(plainGeo.width - 32) < 0.01,
+                       "badge-free menubar layout drifted from GlmUsage flush-left baseline")
+            let warnFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+            let warnMarkW = NSAttributedString(string: "⚠", attributes: [.font: warnFont]).size().width
+            let markedGeo = StackImage.geometry(badge1Width: warnMarkW, badge2Width: warnMarkW,
+                                                text1Width: 30, text2Width: 26)
+            try expect(markedGeo.badge1X != nil && markedGeo.badge2X != nil && markedGeo.textX > 1
+                       && abs((markedGeo.badge1X! + ceil(warnMarkW)) - (markedGeo.badge2X! + ceil(warnMarkW))) < 0.5
+                       && markedGeo.badge1X! + ceil(warnMarkW) <= markedGeo.textX,
+                       "badge did not hang left of the aligned menubar text column")
+            let line2OnlyGeo = StackImage.geometry(badge1Width: 0, badge2Width: warnMarkW,
+                                                   text1Width: 30, text2Width: 26)
+            try expect(line2OnlyGeo.badge1X == nil && line2OnlyGeo.badge2X != nil
+                       && line2OnlyGeo.badge2X! + ceil(warnMarkW) <= line2OnlyGeo.textX,
+                       "line-2-only badge shifted the shared text column without hanging left")
+
+            // 10pt semibold 两行渲染：固定标签槽 + 数值右对齐共同右边缘；两位百分比 42pt，⚠ badge 仅在警示时占左列
             func inkProfile(_ image: NSImage) -> (count: Int, top: Int, bottom: Int,
                                                    dark: Int, light: Int, labelDark: Int, labelLight: Int)? {
                 guard let data = image.tiffRepresentation,
                       let bitmap = NSBitmapImageRep(data: data) else { return nil }
+                let scale = CGFloat(bitmap.pixelsWide) / image.size.width
                 var count = 0, top = 0, bottom = 0, dark = 0, light = 0, labelDark = 0, labelLight = 0
                 for y in 0..<bitmap.pixelsHigh {
                     for x in 0..<bitmap.pixelsWide {
@@ -11306,8 +11371,8 @@ enum KimiOfflineRegression {
                         let brightness = (c.redComponent + c.greenComponent + c.blueComponent) / 3
                         if brightness < 0.25 { dark += 1 }
                         if brightness > 0.85 { light += 1 }
-                        // 左下区域的 1M 标签独立于右侧绿色数字，避免彩色数值掩盖标签墨色回归。
-                        if x < 15 && y >= bitmap.pixelsHigh / 2 {
+                        // 左下标签区（x<28pt 且不含数值）独立于右侧绿色数字，避免彩色数值掩盖标签墨色回归。
+                        if CGFloat(x) / scale < 28 && y >= bitmap.pixelsHigh / 2 {
                             if brightness < 0.25 { labelDark += 1 }
                             if brightness > 0.85 { labelLight += 1 }
                         }
@@ -11326,7 +11391,7 @@ enum KimiOfflineRegression {
                 try expect(warnImage.size.width >= 48 && warnImage.size.width <= 120,
                            "⚠ 5H + 100% menu bar width unreasonable: \(warnImage.size.width)")
                 try expect(narrowImage.size.width < warnImage.size.width,
-                           "⚠️ prefix did not widen the menu bar image for \(name.rawValue)")
+                           "⚠️ badge did not widen the menu bar image for \(name.rawValue)")
                 guard let profile = inkProfile(warnImage) else {
                     try expect(false, "menu bar render produced no bitmap for \(name.rawValue)"); continue
                 }
@@ -11340,6 +11405,87 @@ enum KimiOfflineRegression {
                     try expect(profile.light > 20 && profile.labelLight > 0,
                                "dark appearance did not draw light menu bar labels")
                 }
+
+                // remaining 统一给 95（绿色档）只按彩色墨迹提取数值列，验证数值右边缘对齐与画布紧凑宽度。
+                func greenBands(_ image: NSImage) -> [(minX: Int, maxX: Int)] {
+                    guard let data = image.tiffRepresentation,
+                          let bitmap = NSBitmapImageRep(data: data) else { return [] }
+                    var rowHas = [Bool](repeating: false, count: bitmap.pixelsHigh)
+                    var cols = [Int](repeating: Int.max, count: bitmap.pixelsHigh)
+                    var rightCols = [Int](repeating: -1, count: bitmap.pixelsHigh)
+                    for y in 0..<bitmap.pixelsHigh {
+                        for x in 0..<bitmap.pixelsWide {
+                            guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                                  c.alphaComponent > 0.8 else { continue }
+                            if c.greenComponent - c.redComponent > 0.1 && c.greenComponent - c.blueComponent > 0.05 {
+                                rowHas[y] = true
+                                cols[y] = min(cols[y], x)
+                                rightCols[y] = max(rightCols[y], x)
+                            }
+                        }
+                    }
+                    var bands: [(minX: Int, maxX: Int)] = []
+                    for y in 0..<bitmap.pixelsHigh where rowHas[y] {
+                        if bands.isEmpty || (y > 0 && !rowHas[y - 1]) {
+                            bands.append((cols[y], rightCols[y]))
+                        } else {
+                            bands[bands.count - 1].minX = min(bands[bands.count - 1].minX, cols[y])
+                            bands[bands.count - 1].maxX = max(bands[bands.count - 1].maxX, rightCols[y])
+                        }
+                    }
+                    return bands
+                }
+                func renderPair(_ p1: (String, String), _ p2: (String, String)) -> NSImage {
+                    StackImage.make(line1: .init(label: p1.0, value: p1.1, remaining: 95),
+                                    line2: .init(label: p2.0, value: p2.1, remaining: 95),
+                                    appearance: appearance)
+                }
+                let labelSlot = ceil(NSAttributedString(
+                    string: "1M", attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)]).size().width)
+                for (pair1, pair2, expectBothEdges) in [
+                    (("5H", "99%"), ("1M", "99%"), true),
+                    (("5H", "95%"), ("1M", "99%"), true),
+                    (("5H", "5%"), ("1M", "99%"), false),
+                    (("5H", "100%"), ("1M", "99%"), false),
+                    (("⚠ 5H", "99%"), ("1M", "99%"), true)
+                ] as [((String, String), (String, String), Bool)] {
+                    let rendered = renderPair(pair1, pair2)
+                    let bands = greenBands(rendered)
+                    guard bands.count == 2, let data = rendered.tiffRepresentation,
+                          let bitmap = NSBitmapImageRep(data: data) else {
+                        try expect(false, "expected two green value bands for \(pair1)/\(pair2)"); continue
+                    }
+                    let scale = CGFloat(bitmap.pixelsWide) / rendered.size.width
+                    let hasBadge = pair1.0.hasPrefix("⚠ ") || pair2.0.hasPrefix("⚠ ")
+                    let textX: CGFloat = hasBadge ? 13 : 1
+                    let rightEdge = textX + labelSlot + max(
+                        NSAttributedString(string: pair1.1, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)]).size().width,
+                        NSAttributedString(string: pair2.1, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)]).size().width)
+                    let expectedW = ceil(rightEdge + 1)
+                    try expect(abs(rendered.size.width - expectedW) < 0.01 && (hasBadge || rendered.size.width <= 49),
+                               "menu bar canvas width mismatch for \(pair1)/\(pair2): got \(rendered.size.width), expected \(expectedW)")
+                    // 共同右边缘右对齐：% 右墨迹边缘两行差不超过 1pt（同字符串时 <=1px）。
+                    try expect(abs(CGFloat(bands[0].maxX - bands[1].maxX)) / scale <= 1.0,
+                               "value right edges (%) not aligned: \(pair1) vs \(pair2) maxXpt=\(bands.map { CGFloat($0.maxX) / scale })")
+                    if expectBothEdges {
+                        try expect(abs(CGFloat(bands[0].minX - bands[1].minX)) / scale <= 1.0,
+                                   "equal-width values left edges not aligned: \(pair1) vs \(pair2)")
+                    }
+                    for i in 0..<2 {
+                        let labelPlain = i == 0 ? (hasBadge && pair1.0.hasPrefix("⚠ ") ? String(pair1.0.dropFirst(2)) : pair1.0)
+                                               : (hasBadge && pair2.0.hasPrefix("⚠ ") ? String(pair2.0.dropFirst(2)) : pair2.0)
+                        let labelRightPt = textX + NSAttributedString(
+                            string: labelPlain, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)]).size().width
+                        try expect(CGFloat(bands[i].minX) / scale >= labelRightPt - 0.5,
+                                   "value overlaps label \(i): \(pair1)/\(pair2) minXpt=\(CGFloat(bands[i].minX) / scale) labelRight=\(labelRightPt)")
+                        try expect(bands[i].maxX < bitmap.pixelsWide - 1,
+                                   "value right-clipped on canvas: \(pair1)/\(pair2) maxX=\(bands[i].maxX)/\(bitmap.pixelsWide)")
+                    }
+                }
+                // 显式锚定方案一的常态与 100% 宽度契约（42pt / 49pt），不依赖上方公式自证。
+                try expect(abs(renderPair(("5H", "99%"), ("1M", "99%")).size.width - 42) < 0.01
+                           && abs(renderPair(("5H", "100%"), ("1M", "99%")).size.width - 49) < 0.01,
+                           "menu bar compact width contract (42pt two-digit, 49pt with 100%) regressed")
             }
 
             for (name, hex) in [("Free", 0x949BA6), ("Go", 0x16A6A1), ("Andante", 0x16A6A1),

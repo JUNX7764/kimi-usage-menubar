@@ -5562,8 +5562,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return expandedCacheSources == ["work"] && labels(stack).contains("K3.1 Pro")
     }
 
-    func previewQuotaGap(index: Int) {
+    func previewQuotaGap(surplus: Bool) {
         guard previewSuppressesPersistence else { return }
+        if let section = renderedCards[.quota] as? MoonQuotaSection {
+            // 周额度出现时月度会移到第三个位置。按周期选择节余样例。
+            let duration = surplus ? QuotaPace.monthDuration : QuotaPace.fiveHourDuration
+            section.readings.first { $0.quota.windowDuration == duration }?.onInspect?(true)
+            return
+        }
+        let index = surplus ? 1 : 0
         let bars = allDescendants(stack).compactMap { $0 as? QuotaProgressView }
         if bars.indices.contains(index) { bars[index].setRowHovered(true) }
     }
@@ -9444,6 +9451,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usage.accountName = "示例用户"; usage.accountPhone = "100****0000"
         usage.fiveHourReset = now.addingTimeInterval(0.65 * QuotaPace.fiveHourDuration)
         usage.monthReset = now.addingTimeInterval(0.50 * QuotaPace.monthDuration)
+        if args.contains("--visual-preview-moon"), args.contains("--visual-preview-moon-weekly") {
+            usage.sevenDayUsed = 0.90
+            usage.sevenDayReset = now.addingTimeInterval(0.64 * QuotaPace.sevenDayDuration)
+            lastSevenDaySuccessAt = now
+        }
         if args.contains("--visual-preview-moon-sample") {
             usage.fiveHourUsed = 0.36
             usage.fiveHourReset = now.addingTimeInterval(0.38 * QuotaPace.fiveHourDuration)
@@ -9698,7 +9710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let arg = args.first(where: { $0.hasPrefix(prefix) }) {
                 let path = String(arg.dropFirst(prefix.count))
                 if args.contains("--visual-preview-quota-gap") {
-                    self.panelController.previewQuotaGap(index: args.contains("--visual-preview-quota-gap-surplus") ? 1 : 0)
+                    self.panelController.previewQuotaGap(surplus: args.contains("--visual-preview-quota-gap-surplus"))
                 }
                 // 先滚动再等窗口合成；同一轮滚动并截图会截到上一帧的顶部内容。
                 if args.contains("--visual-preview-scroll-end") {

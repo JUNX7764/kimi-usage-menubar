@@ -115,7 +115,7 @@ final class MoonReading: NSButton {
         pinMark.isHidden = true
         pinMark.setAccessibilityElement(false)
         [caption, pinMark, valueLabel, resetLabel, meter].forEach { addSubview($0) }
-        let inset: CGFloat = hero ? 21 : 0
+        let inset: CGFloat = hero ? ExplorerQuotaBarMetrics.horizontalInset : 0
         [caption, valueLabel, resetLabel].forEach { $0.setAccessibilityElement(false) }
         NSLayoutConstraint.activate([
             caption.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
@@ -252,7 +252,8 @@ final class MoonQuotaSection: NSView {
         let body = PanelUI.stack(spacing: 11)
         let showsComparison = quotas.contains { $0.comparison != nil }
         let pad: CGFloat = showsComparison && quotas.allSatisfy({ $0.notices.isEmpty }) ? 0 : 12
-        body.edgeInsets = NSEdgeInsets(top: 12, left: 21, bottom: pad, right: 21)
+        let inset = ExplorerQuotaBarMetrics.horizontalInset
+        body.edgeInsets = NSEdgeInsets(top: 12, left: inset, bottom: pad, right: inset)
         body.alignment = .leading
         for line in [rule, divider] {
             line.translatesAutoresizingMaskIntoConstraints = false
@@ -261,7 +262,7 @@ final class MoonQuotaSection: NSView {
         }
         let secondary = secondaryRow(month: month)
         body.addArrangedSubview(secondary)
-        secondary.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -42).isActive = true
+        secondary.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -2 * inset).isActive = true
         for row in readings {
             row.onInspect = { [weak self, weak row] active in
                 guard let self, let row, row.quota.comparison != nil else { return }

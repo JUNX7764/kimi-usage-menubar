@@ -1,8 +1,22 @@
 import AppKit
 
+/// 探索版统一按主次读数区分轨道粗细，参考线尺寸包含描边。
+enum ExplorerQuotaBarMetrics {
+    static let primaryHeight: CGFloat = 7
+    static let secondaryHeight: CGFloat = 6
+    static let dotDiameter: CGFloat = 3.2
+    static let markerWidth: CGFloat = 4
+    static let markerHeight: CGFloat = 16
+    static let markerBorder: CGFloat = 1
+    static let gapHeight: CGFloat = 2
+    static let horizontalInset: CGFloat = 21
+    static let canvasHeight = markerHeight + 2 * (gapHeight + 1)
+}
+
 /// 月相面板的连续额度条。圆点等分周期，金色竖线标出匀速参考。
 /// 由整块读数接管鼠标和键盘，标尺不增加 Tab 停靠点。
 final class MoonQuotaMeter: NSView {
+    private typealias Metrics = ExplorerQuotaBarMetrics
     private let hero: Bool
     private let divisions: Int
     private let remaining: CGFloat?
@@ -19,7 +33,7 @@ final class MoonQuotaMeter: NSView {
 
     /// 绘制高度独立于读数区域的交互范围。填充和差值都按原始比例计算。
     var trackRect: NSRect {
-        let height: CGFloat = hero ? 4 : 3
+        let height = hero ? Metrics.primaryHeight : Metrics.secondaryHeight
         return NSRect(x: 0, y: bounds.midY - height / 2, width: bounds.width, height: height)
     }
     var fillWidth: CGFloat { bounds.width * (remaining ?? 0) }
@@ -27,14 +41,24 @@ final class MoonQuotaMeter: NSView {
 
     var markerRect: NSRect? {
         guard let x = markerX, bounds.width > 0 else { return nil }
-        let width = min(1.5, bounds.width)
-        let height: CGFloat = hero ? 11 : 9
-        // 端点处把线身收进轨道，0% 和 100% 都能看见完整竖线。
+        let width = min(Metrics.markerWidth, bounds.width)
+        let height = Metrics.markerHeight
+        // 端点处把描边一并收进轨道，不改变比较使用的原始比例。
         return NSRect(x: min(max(0, x - width / 2), bounds.width - width),
                       y: bounds.midY - height / 2, width: width, height: height)
     }
 
-    var dotDiameter: CGFloat { hero ? 4 : 3 }
+    var markerCoreRect: NSRect? {
+        guard let marker = markerRect, marker.width > 2 * Metrics.markerBorder else { return nil }
+        return marker.insetBy(dx: Metrics.markerBorder, dy: Metrics.markerBorder)
+    }
+
+    var gapRect: NSRect? {
+        guard comparing, let x = markerX, x != fillWidth else { return nil }
+        return NSRect(x: min(fillWidth, x), y: 0, width: abs(fillWidth - x), height: Metrics.gapHeight)
+    }
+
+    var dotDiameter: CGFloat { Metrics.dotDiameter }
 
     var dotCenters: [CGFloat] {
         // 按圆点边缘避让参考线，尺寸变化时仍留出 1pt。
@@ -58,7 +82,8 @@ final class MoonQuotaMeter: NSView {
         tier = RemainingColorTier(remaining: model.remaining)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: hero ? 22 : 18).isActive = true
+        // 居中竖线和底部差值线间保留 1pt，整块读数仍负责命中。
+        heightAnchor.constraint(equalToConstant: Metrics.canvasHeight).isActive = true
         setAccessibilityElement(false)
     }
 
@@ -109,15 +134,13 @@ final class MoonQuotaMeter: NSView {
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        guard let marker = markerRect else { return }
+        guard let marker = markerRect, let core = markerCoreRect else { return }
         // 深色细边让金线在浅色填充、低余额警示色和空轨上都可辨。
-        let outline = marker.insetBy(dx: -0.75, dy: -0.75).intersection(bounds)
         MoonPalette.sky.withAlphaComponent(increasedContrast ? 1 : 0.8).setFill()
-        NSBezierPath(roundedRect: outline, xRadius: 1.5, yRadius: 1.5).fill()
+        NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()
         MoonPalette.gold.setFill()
-        NSBezierPath(roundedRect: marker, xRadius: 0.75, yRadius: 0.75).fill()
-        guard comparing, let x = markerX, x != fillWidth else { return }
-        let gap = NSRect(x: min(fillWidth, x), y: 0, width: abs(fillWidth - x), height: 1.5)
-        NSBezierPath(roundedRect: gap, xRadius: 0.75, yRadius: 0.75).fill()
+        core.fill()
+        guard let gap = gapRect else { return }
+        NSBezierPath(roundedRect: gap, xRadius: min(gap.width, gap.height) / 2, yRadius: gap.height / 2).fill()
     }
 }

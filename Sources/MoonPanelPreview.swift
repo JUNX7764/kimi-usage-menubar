@@ -91,12 +91,16 @@ extension UsagePanelController {
         let bottom = month.convert(month.bounds, to: nil)
         let fiveBar = hero.meter.convert(hero.meter.bounds, to: nil)
         let monthBar = month.meter.convert(month.meter.bounds, to: nil)
+        // 画布边缘有透明留白，文字须避开最高的可见元素（带描边的匀速参考线）。
+        guard let marker = month.meter.markerRect else { return fail("monthly reference") }
+        let monthMarker = month.meter.convert(marker, to: nil)
         let value = month.valueLabel.convert(month.valueLabel.bounds, to: nil)
         // NSTextField 的边框可能超出文字对齐区 2pt，和约束一样按对齐区核对最右端。
         let reset = month.convert(month.resetLabel.alignmentRect(forFrame: month.resetLabel.frame), to: nil)
-        guard top.minY >= bottom.maxY, abs(fiveBar.minX - monthBar.minX) < 1,
+        guard top.minY >= bottom.maxY, abs(fiveBar.minX - top.minX - 21) < 1,
+              abs(top.maxX - fiveBar.maxX - 21) < 1, abs(fiveBar.minX - monthBar.minX) < 1,
               abs(fiveBar.maxX - monthBar.maxX) < 1, abs(reset.maxX - monthBar.maxX) < 1,
-              value.maxX < reset.minX, value.minY >= monthBar.maxY, reset.minY >= monthBar.maxY,
+              value.maxX < reset.minX, value.minY >= monthMarker.maxY, reset.minY >= monthMarker.maxY,
               value.width + 1 >= month.valueLabel.intrinsicContentSize.width else {
             return fail("placement 5h=\(top) month=\(bottom) value=\(value) reset=\(reset) meter=\(monthBar)")
         }
@@ -105,10 +109,12 @@ extension UsagePanelController {
         week.title = "7 天"
         week.windowDuration = QuotaPace.sevenDayDuration
         let enterprise = MoonQuotaSection(quotas: [hero.quota, week, month.quota], pinned: nil, onPin: { _ in })
+        enterprise.widthAnchor.constraint(equalToConstant: top.width).isActive = true
         enterprise.setFrameSize(NSSize(width: top.width, height: enterprise.fittingSize.height))
         enterprise.layoutSubtreeIfNeeded()
         let left = enterprise.readings[1].frame, right = enterprise.readings[2].frame
-        guard left.width > 0, left.maxX < right.minX, abs(left.width - right.width) < 1,
+        guard left.width > 0, abs(right.minX - left.maxX - 34) < 1, abs(left.width - right.width) < 1,
+              abs(left.width + 34 + right.width - fiveBar.width) < 1,
               abs(left.midY - right.midY) < 1 else { return fail("weekly layout \(left) \(right)") }
         func usesInlineHelp(_ section: MoonQuotaSection) -> Bool {
             section.explanation.toolTip == nil && !section.explanation.allowsExpansionToolTips
@@ -116,16 +122,20 @@ extension UsagePanelController {
                     row.toolTip == nil && row.accessibilityHelp()?.contains(row.quota.allowanceHelp) == true
                 }
         }
-        guard usesInlineHelp(card), checkTextHelp() else { return fail("summary tooltip or missing accessibility help") }
-        for row in card.readings {
+        guard card.readings.allSatisfy({ $0.window === window && !$0.isHiddenOrHasHiddenAncestor }),
+              usesInlineHelp(card), checkTextHelp() else { return fail("summary visibility or accessibility help") }
+        for row in card.readings + enterprise.readings {
             let meter = row.meter, width = meter.bounds.width
-            guard row.window === window, !row.isHiddenOrHasHiddenAncestor, width > 0,
+            let primary = row.moon != nil
+            let expectedWidth = row === month || primary ? fiveBar.width : left.width
+            guard width > 0, abs(width - expectedWidth) < 1,
                   let remaining = row.quota.remainingRatio, let pace = row.quota.pace,
                   let marker = meter.markerX, let line = meter.markerRect,
-                  meter.trackRect.width == width, meter.trackRect.height == (row === hero ? 4 : 3),
-                  meter.bounds.contains(line), line.height > meter.trackRect.height,
+                  meter.trackRect.width == width, meter.trackRect.height == (primary ? 7 : 6),
+                  meter.bounds.contains(line), line.width == 4, line.height == 16,
+                  meter.markerCoreRect == line.insetBy(dx: 1, dy: 1),
                   line.midY == meter.trackRect.midY, marker >= line.minX, marker <= line.maxX,
-                  meter.dotDiameter == (row === hero ? 4 : 3),
+                  meter.dotDiameter == 3.2,
                   meter.dotCenters.allSatisfy({ abs($0 - line.midX) > (line.width + meter.dotDiameter) / 2 + 1 }),
                   abs(meter.fillWidth - width * CGFloat(remaining)) < 0.01,
                   abs(marker - width * CGFloat(pace.referenceRatio)) < 0.01,
@@ -134,20 +144,25 @@ extension UsagePanelController {
                   !row.resetLabel.stringValue.isEmpty else { return fail("\(row.quota.title) meter or text") }
         }
         // 固定几何夹具，避免取决于预览启动时距离重置还有多久。
-        for (row, divisions) in [(hero, 5), (enterprise.readings[1], 7), (month, 4)] {
-            func sample(_ reference: Double?) -> MoonQuotaMeter {
+        for (row, divisions) in [(hero, 5), (month, 4), (enterprise.readings[1], 7), (enterprise.readings[2], 4)] {
+            func sample(_ reference: Double?, remaining: Double = 0.003) -> MoonQuotaMeter {
                 var quota = row.quota
                 quota.pace = reference.map { QuotaPace(referenceRatio: $0) }
-                quota.remainingRatio = 0.003
+                quota.remainingRatio = remaining
                 let bar = MoonQuotaMeter(model: quota, hero: row === hero)
                 bar.setFrameSize(row.meter.bounds.size)
                 return bar
             }
             let plain = sample(nil), width = plain.bounds.width
             let marks = (1..<divisions).map { width * CGFloat($0) / CGFloat(divisions) }
+            let empty = sample(1, remaining: 0), full = sample(0, remaining: 1), even = sample(0.5, remaining: 0.5)
+            for meter in [plain, empty, full, even] { meter.comparing = true }
             guard plain.markerRect == nil, plain.dotCenters == marks,
                   abs(plain.fillWidth - width * 0.003) < 0.001,
-                  sample(0).markerRect?.minX == 0, sample(1).markerRect?.maxX == width,
+                  plain.gapRect == nil, even.gapRect == nil, empty.fillWidth == 0, full.fillWidth == width,
+                  full.markerRect?.minX == 0, empty.markerRect?.maxX == width,
+                  let gap = full.gapRect, gap == NSRect(x: 0, y: 0, width: width, height: 2),
+                  empty.gapRect == gap, let marker = full.markerRect, gap.maxY < marker.minY,
                   sample(1 / Double(divisions)).dotCenters == Array(marks.dropFirst())
             else { return fail("\(row.quota.title) dots, endpoints or fractional fill") }
         }

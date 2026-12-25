@@ -61,11 +61,10 @@ extension TokenAggregator {
     }
 
     static func scanGodwit(path: String, cutoff: Date, now: Date) -> ClientUsage? {
-        var handle: OpaquePointer?
-        defer { if let handle { sqlite3_close(handle) } }
-        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-              let db = handle else { return nil }
-        sqlite3_busy_timeout(db, 250)
+        UsageDatabase.read(at: path, timeout: 250) { readGodwit(db: $0, cutoff: cutoff, now: now) }
+    }
+
+    private static func readGodwit(db: OpaquePointer, cutoff: Date, now: Date) -> ClientUsage? {
         // 每次运行一行。只取模型、时间和计数，不查询邮件、对话或连接配置。
         let sql = """
             SELECT model, created_at, input_tokens, output_tokens, cached_tokens

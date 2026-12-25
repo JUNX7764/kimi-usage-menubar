@@ -9,25 +9,8 @@ enum NowledgeUsageReader {
         "identity_extraction", "knowledge_agent", "decision", "ai_now", "ai_now_history_checkpoint"
     ]
 
-    struct Fingerprint: Codable, Equatable {
-        let device: Int32
-        let inode: UInt64
-        let size: Int64
-        let modifiedSeconds, modifiedNanoseconds, changedSeconds, changedNanoseconds: Int
-
-        init(_ info: stat) {
-            device = info.st_dev
-            inode = info.st_ino
-            size = info.st_size
-            modifiedSeconds = info.st_mtimespec.tv_sec
-            modifiedNanoseconds = info.st_mtimespec.tv_nsec
-            changedSeconds = info.st_ctimespec.tv_sec
-            changedNanoseconds = info.st_ctimespec.tv_nsec
-        }
-    }
-
     struct Snapshot: Codable, Equatable {
-        let fingerprint: Fingerprint
+        let fingerprint: UsageFileFingerprint
         let timeZone: String
         let sampleDay: String
         var models: TokenAggregator.ModelDays = [:]
@@ -103,14 +86,14 @@ enum NowledgeUsageReader {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_size >= 0, info.st_size <= 256 * 1024 * 1024 else { return result(saved, ok: false) }
-        let fingerprint = Fingerprint(info)
+        let fingerprint = UsageFileFingerprint(info)
         if saved?.fingerprint == fingerprint && saved?.sampleDay == today { return result(saved, ok: true) }
 
         // 文件可能被轮换或原位重写。只在完整读完且路径仍指向同一版本时替换快照。
         var next = Snapshot(fingerprint: fingerprint, timeZone: zone, sampleDay: today)
         guard readLines(file, oldest: oldest, calendar: calendar, into: &next),
-              fstat(fd, &info) == 0, Fingerprint(info) == fingerprint,
-              lstat(path, &info) == 0, Fingerprint(info) == fingerprint else { return result(saved, ok: false) }
+              fstat(fd, &info) == 0, UsageFileFingerprint(info) == fingerprint,
+              lstat(path, &info) == 0, UsageFileFingerprint(info) == fingerprint else { return result(saved, ok: false) }
         saved = next
         return result(next, ok: true)
     }

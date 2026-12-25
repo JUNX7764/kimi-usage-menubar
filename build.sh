@@ -48,6 +48,7 @@ swiftc -O -target arm64-apple-macos13.0 -o "$DIR/KimiUsage-bin" \
   "$DIR/Sources/MoonDetailSection.swift" \
   "$DIR/Sources/MoonPanelPreview.swift" \
   "$DIR/Sources/KimiPanelVisuals.swift" \
+  "$DIR/Sources/UsageDatabase.swift" \
   "$DIR/Sources/ClientUsage.swift" \
   "$DIR/Sources/NowledgeUsage.swift" \
   "$DIR/Sources/QuotaOverview.swift" \

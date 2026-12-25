@@ -805,24 +805,12 @@ enum TokenAggregator {
             hermesOK = scanHermes(into: &st)
         }
         var zcodeOK: Bool?    // nil = 未安装（db.sqlite 不存在），不算失败
-        // 缓存命中卡 sibling reader：与 token 扫描同趟只读查询（不动 token SQL），
-        // 同一轮聚合对同一个 zcode 库只开一次只读连接，token 扫描与缓存 reader 共用；
-        // 任一 reader 失败（nil/false，含库打不开）→ 装配层把该源 (input, cache) 同退，
-        // 不静默造 0。
+        // 一次事务配对读取 ZCode 用量和缓存。用量失败时沿用旧贡献，缓存卡排除该来源。
         var zcodeCacheDays: CacheDays?
         if FileManager.default.fileExists(atPath: zcodeDBPath) {
-            var zcodeDB: OpaquePointer?
-            if sqlite3_open_v2(zcodeDBPath, &zcodeDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
-               let zcodeDB {
-                defer { sqlite3_close(zcodeDB) }
-                let snapshot = readZCodeSnapshot(into: &st, db: zcodeDB, now: Date())
-                zcodeOK = snapshot.ok
-                zcodeCacheDays = snapshot.cache
-            } else {
-                // 打开失败也须释放句柄（sqlite 文档要求）；该源读取失败，input 与 cache 同退
-                if zcodeDB != nil { sqlite3_close(zcodeDB) }
-                zcodeOK = false
-            }
+            let snapshot = readZCodeSnapshot(into: &st, at: zcodeDBPath, now: Date())
+            zcodeOK = snapshot.ok
+            zcodeCacheDays = snapshot.cache
         }
         let aggNow = Date()
         let cutoffKey = dayString(from: aggNow.addingTimeInterval(-retainSeconds))
@@ -910,7 +898,7 @@ enum TokenAggregator {
             workError: sourceError(installed: workScan.installed, enumerated: workScan.enumerated, hermesOK: nil),
             cliError: sourceError(installed: cliScan.installed + installedClients.count,
                                   enumerated: cliScan.enumerated + installedClients.filter { $0.tool.ok }.count,
-                                  hermesOK: hermesOK, zcodeOK: zcodeOK),
+                                  hermesOK: hermesOK, zcodeOK: zcodeOK, apiTools: tools),
             workFailedFiles: workScan.failedFiles,
             cliFailedFiles: cliScan.failedFiles,
             mergedDays: mergedDays,
@@ -990,12 +978,19 @@ enum TokenAggregator {
     /// 个别文件打不开（权限/损坏）不产生错误：其余文件仍统计出数，该来源视为本轮扫描
     /// 成功、成功时间正常推进；覆盖不完全由 failedFiles 计数单独表达（见 BothStats / UsageData），
     /// 缺键日不证零、比较条显示数据不足，避免把不确定数据包装成精确比较。
-    static func sourceError(installed: Int, enumerated: Int, hermesOK: Bool?, zcodeOK: Bool? = nil) -> String? {
+    static func sourceError(installed: Int, enumerated: Int, hermesOK: Bool?, zcodeOK: Bool? = nil,
+                            apiTools: [ToolStats] = []) -> String? {
         let anySource = installed > 0 || hermesOK != nil || zcodeOK != nil
         let anySuccess = enumerated > 0 || hermesOK == true || zcodeOK == true
-        if anySource && !anySuccess { return "会话目录 / 客户端用量数据库均不可读" }
-        if enumerated < installed || hermesOK == false || zcodeOK == false { return "部分来源读取失败，显示上次数据" }
-        return nil
+        guard anySource && (!anySuccess || enumerated < installed || hermesOK == false || zcodeOK == false)
+        else { return nil }
+        let failed = apiTools.filter { $0.id != .work && $0.installed && !$0.ok }
+        if let first = failed.first {
+            let name = first.id.displayName + (failed.count > 1 ? " 等\(failed.count) 个来源" : "")
+            let cached = failed.contains { !$0.modelDays.isEmpty } ? "，保留已有记录" : ""
+            return "\(name) 暂不可读\(cached)"
+        }
+        return anySuccess ? "部分来源读取失败，显示上次数据" : "会话目录 / 客户端用量数据库均不可读"
     }
 
     /// 本地日历日键（yyyy-MM-dd）：日偏移与格式化统一使用公历 + 传入时区，支持注入 Calendar 以便测试 DST/跨月/非公历。
@@ -1189,14 +1184,14 @@ enum TokenAggregator {
     /// 避免 provider、mode、task 等主键字段变化后，新行全量回填而旧行仍计入。
     /// 返回是否成功读取（库文件不存在由调用方先行排除，不算失败）。
     static func scanHermes(into st: inout ScanState, at path: String = hermesDBPath) -> Bool {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
-        else {
-            // 打开失败也须释放句柄（sqlite 文档要求），否则每 5 分钟泄漏一次
-            if db != nil { sqlite3_close(db) }
-            return false
-        }
-        defer { sqlite3_close(db) }
+        guard let next = UsageDatabase.read(at: path, { db in
+            readHermes(db: db, previous: st.hermes)
+        }) else { return false }
+        st.hermes = next
+        return true
+    }
+
+    private static func readHermes(db: OpaquePointer, previous: HermesState?) -> HermesState? {
         let sql = """
             SELECT session_id, model, billing_provider, billing_base_url, billing_mode, task,
                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, last_seen
@@ -1204,16 +1199,16 @@ enum TokenAggregator {
             WHERE billing_base_url LIKE '%kimi.com%' OR billing_base_url LIKE '%moonshot%'
             """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(stmt) }
 
         let cutoffKey = dayString(from: Date().addingTimeInterval(-retainSeconds))
-        var hs = st.hermes ?? HermesState()
+        var hs = previous ?? HermesState()
         var alive = Set<String>()
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_DONE { break }
-            guard rc == SQLITE_ROW else { return false }
+            guard rc == SQLITE_ROW else { return nil }
             func col(_ i: Int32) -> String {
                 sqlite3_column_text(stmt, i).map { String(cString: $0) } ?? ""
             }
@@ -1264,41 +1259,29 @@ enum TokenAggregator {
         hs.rowDays = hs.rowDays.filter { alive.contains($0.key) }
         hs.rowCache = hs.rowCache.filter { alive.contains($0.key) }
         hs.rowCacheDays = hs.rowCacheDays.filter { alive.contains($0.key) }
-        st.hermes = hs
-        return true
+        return hs
     }
 
     // ZCode 用量库：model_usage 每次逻辑请求一行；turn_usage / JSONL 是其汇总或并行日志，不叠加。
     private static let zcodeDBPath = NSHomeDirectory() + "/.zcode/cli/db/db.sqlite"
 
-    static func updateZCode(into state: inout ScanState, at path: String, now: Date = Date()) -> Bool {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db
-        else {
-            // 打开失败也须释放句柄（sqlite 文档要求），否则每 5 分钟泄漏一次
-            if db != nil { sqlite3_close(db) }
-            return false
-        }
-        defer { sqlite3_close(db) }
-        return updateZCode(into: &state, db: db, now: now)
-    }
-
-    /// 在同一只读事务中计算输入量和缓存量，避免两次 SELECT 之间新增的请求只进入分子。
-    /// 输入读取失败时保留原用量快照，本轮缓存卡不使用该来源。
-    static func readZCodeSnapshot(into state: inout ScanState, db: OpaquePointer, now: Date)
+    static func readZCodeSnapshot(into state: inout ScanState, at path: String, now: Date)
         -> (ok: Bool, cache: CacheDays?) {
-        sqlite3_busy_timeout(db, 1_000)
-        guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return (false, nil) }
-        defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } // 结束只读快照，未写入数据库
-        guard updateZCode(into: &state, db: db, now: now) else { return (false, nil) }
-        return (true, scanZCodeCacheDays(db: db, now: now))
+        guard let snapshot = UsageDatabase.read(at: path, timeout: 1_000, { db in
+            readZCodeSnapshot(db: db, now: now)
+        }) else { return (false, nil) }
+        state.zcodeModelDays = snapshot.models
+        state.zcodeDays = days(from: snapshot.models)
+        return (true, snapshot.cache)
     }
 
-    static func updateZCode(into state: inout ScanState, db: OpaquePointer, now: Date) -> Bool {
-        guard let modelDays = scanZCodeModelDays(db: db, now: now) else { return false }
-        state.zcodeModelDays = modelDays
-        state.zcodeDays = days(from: modelDays)
-        return true
+    /// 同一只读事务内获取两份明细，避免两次 SELECT 之间新增的请求只进入分子。
+    /// 仅缓存列缺失时，用量仍可独立更新。
+    static func readZCodeSnapshot(db: OpaquePointer, now: Date) -> (models: ModelDays, cache: CacheDays?)? {
+        guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+        guard let models = scanZCodeModelDays(db: db, now: now) else { return nil }
+        return (models, scanZCodeCacheDays(db: db, now: now))
     }
 
     static func days(from modelDays: ModelDays) -> [String: [Double]] {
@@ -1311,15 +1294,7 @@ enum TokenAggregator {
     /// input_tokens 已包含 cache read/write（provider_total = input + output），缓存字段不能再加。
     /// error / running 行若已有非零 token 也计入；cancelled 行通常为零，无需按状态丢弃真实消耗。
     static func scanZCodeModelDays(at path: String = zcodeDBPath, now: Date = Date()) -> ModelDays? {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db
-        else {
-            // 打开失败也须释放句柄（sqlite 文档要求），否则每 5 分钟泄漏一次
-            if db != nil { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-        return scanZCodeModelDays(db: db, now: now)
+        UsageDatabase.read(at: path, timeout: 1_000) { scanZCodeModelDays(db: $0, now: now) }
     }
 
     /// 共享连接内核（SQL 与路径版完全一致，token 扫描 SQL 不动）。
@@ -1362,20 +1337,11 @@ enum TokenAggregator {
     /// 装配层将该源 (input, cache) 同退，不静默置零（见 assembleCacheSnapshot）。
     /// input_tokens 一并 SELECT（token 路径同列），保持两 reader 的 schema 依赖一致。
     static func scanZCodeCacheDays(at path: String = zcodeDBPath, now: Date = Date()) -> CacheDays? {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db
-        else {
-            // 打开失败也须释放句柄（sqlite 文档要求），否则每 5 分钟泄漏一次
-            if db != nil { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-        return scanZCodeCacheDays(db: db, now: now)
+        UsageDatabase.read(at: path, timeout: 1_000) { scanZCodeCacheDays(db: $0, now: now) }
     }
 
-    /// 共享连接内核：schema 守卫 / busy timeout / SQL 与路径版完全一致。
+    /// 共享连接内核：schema 守卫 / SQL 与路径版完全一致。
     static func scanZCodeCacheDays(db: OpaquePointer, now: Date) -> CacheDays? {
-        sqlite3_busy_timeout(db, 1_000)
         // LIMIT 0 探针 schema 守卫：no such table / no such column 都按失败返回 nil（装配层同退该源）
         guard sqlite3_exec(db, "SELECT model_id, input_tokens, cache_read_input_tokens, "
             + "cache_creation_input_tokens, started_at FROM model_usage LIMIT 0", nil, nil, nil) == SQLITE_OK
@@ -9570,12 +9536,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 TokenAggregator.ToolStats(id: .cli, modelDays: previewAPIDays(0.36), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .proma, modelDays: previewAPIDays(0.24), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .claude, modelDays: previewAPIDays(0.18), installed: true, ok: true),
-                TokenAggregator.ToolStats(id: .zcode, modelDays: previewAPIDays(0.1), installed: true, ok: true),
+                TokenAggregator.ToolStats(id: .zcode, modelDays: previewAPIDays(0.1), installed: true,
+                                          ok: !args.contains("--visual-preview-zcode-failure")),
                 TokenAggregator.ToolStats(id: .hermes, modelDays: previewAPIDays(0.08), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .godwit, modelDays: previewAPIDays(0.02), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .nowledge, modelDays: previewAPIDays(0.01), installed: true, ok: true),
                 TokenAggregator.ToolStats(id: .powerTools, modelDays: previewAPIDays(0.01), installed: true, ok: true)
             ]
+            if args.contains("--visual-preview-zcode-failure") {
+                usage.cliTokensError = TokenAggregator.sourceError(installed: 1, enumerated: 1, hermesOK: true,
+                                                                    zcodeOK: false, apiTools: usage.tools)
+            }
             var allDays: TokenAggregator.ModelDays = [:]
             for tool in usage.tools {
                 TokenAggregator.mergeModelDays(into: &allDays, from: tool.modelDays)
@@ -11162,6 +11133,68 @@ enum KimiOfflineRegression {
             try expect(abs(image.size.height - 21) < 0.01 && image.size.width > 0
                        && profile.count > 50 && profile.top > 0 && profile.bottom > 0,
                        "expired two-line menu bar pixels regressed for \(name.rawValue)")
+        }
+    }
+
+    private static func testClosedWAL(root: URL, now: Date) throws {
+        typealias A = TokenAggregator
+        let live = root.appendingPathComponent("active.sqlite").path
+        let closed = root.appendingPathComponent("closed #1?.sqlite").path
+        let fm = FileManager.default
+        let day = A.dayString(from: now)
+        let ms = Int64(now.timeIntervalSince1970 * 1000)
+        var writer: OpaquePointer?
+        defer { sqlite3_close(writer) }
+        try expect(sqlite3_open(live, &writer) == SQLITE_OK, "WAL fixture open failed")
+        func exec(_ sql: String) throws {
+            try expect(sqlite3_exec(writer, sql, nil, nil, nil) == SQLITE_OK, "WAL fixture SQL failed")
+        }
+        try exec("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE model_usage (model_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, started_at INTEGER);
+            INSERT INTO model_usage VALUES ('k3', 100, 5, 80, 2, \(ms));
+            PRAGMA wal_checkpoint(TRUNCATE);
+            """)
+        // 只复制已完整 checkpoint 的主库，模拟客户端退出后辅助文件消失。
+        try fm.copyItem(atPath: live, toPath: closed)
+        let original = try Data(contentsOf: URL(fileURLWithPath: closed))
+        let readOnly = UsageDatabase.readClosedWAL(at: closed) { sqlite3_db_readonly($0, "main") }
+        try expect(readOnly == 1, "closed WAL fallback must open read-only")
+        var state = A.ScanState()
+        let idle = A.readZCodeSnapshot(into: &state, at: closed, now: now)
+        try expect(idle.ok && state.zcodeDays?[day] == [100, 5] && idle.cache?[day]?["k3"] == [80, 2],
+                   "closed WAL lost token or cache data")
+        let after = try Data(contentsOf: URL(fileURLWithPath: closed))
+        try expect(original == after, "read-only WAL scan changed the main database")
+
+        try exec("INSERT INTO model_usage VALUES ('k3', 10, 3, 7, 1, \(ms))")
+        let active = A.readZCodeSnapshot(into: &state, at: live, now: now)
+        try expect(active.ok && state.zcodeDays?[day] == [110, 8] && active.cache?[day]?["k3"] == [87, 3],
+                   "live WAL missed a committed row or double counted the previous snapshot")
+        try expect(UsageDatabase.readClosedWAL(at: live) { _ in 1 } == nil,
+                   "immutable read bypassed an active WAL")
+
+        // 读中重新打开、换库都不能提交。另验变更真的发生，避免闭包未执行而误过。
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let path = closed + ".race" + suffix + ".sqlite"
+            try fm.copyItem(atPath: closed, toPath: path)
+            var changed = false
+            let result = UsageDatabase.readClosedWAL(at: path) { _ -> Int? in
+                if suffix.isEmpty {
+                    do {
+                        try fm.moveItem(atPath: path, toPath: path + ".previous")
+                        try fm.copyItem(atPath: closed, toPath: path)
+                        changed = true
+                    } catch { return nil }
+                } else {
+                    changed = fm.createFile(atPath: path + suffix, contents: Data())
+                }
+                return 1
+            }
+            try expect(changed, "WAL fixture did not simulate a file change: \(suffix)")
+            try expect(result == nil, "accepted a changed WAL snapshot: \(suffix)")
         }
     }
 
@@ -13027,7 +13060,15 @@ enum KimiOfflineRegression {
             Fetcher.transport = originalTransport
             Fetcher.configPathOverride = originalConfigPath
 
-            // 扫描失败面：已安装来源全部不可读才置错；未安装/部分可读/仅 hermes 成功均不置错
+            // 失败提示只列出本轮未读到的 API 工具，不把 Work、未安装工具或可读来源算进去。
+            let apiFailure = TokenAggregator.sourceError(installed: 1, enumerated: 1, hermesOK: true,
+                zcodeOK: false, apiTools: [
+                    .init(id: .work, modelDays: [:], installed: true, ok: false),
+                    .init(id: .hermes, modelDays: [:], installed: true, ok: true),
+                    .init(id: .godwit, modelDays: [:], installed: false, ok: false),
+                    .init(id: .zcode, modelDays: [:], installed: true, ok: false)
+                ])
+            try expect(apiFailure == "ZCode 暂不可读", "API failure must identify the correct tool even with no history")
             try expect(TokenAggregator.sourceError(installed: 1, enumerated: 0, hermesOK: nil) != nil,
                        "unreadable installed root was reported as success")
             try expect(TokenAggregator.sourceError(installed: 0, enumerated: 0, hermesOK: nil) == nil,
@@ -13992,6 +14033,7 @@ enum KimiOfflineRegression {
             }
             try exec("CREATE TABLE model_usage (model_id TEXT, input_tokens INTEGER, output_tokens INTEGER, started_at INTEGER)")
             let usageNow = Date()
+            try testClosedWAL(root: root, now: usageNow)
             try testClientUsage(root: root, path: sqlitePath, now: usageNow, exec: exec)
             let nowSeconds = usageNow.timeIntervalSince1970
             let nowMS = Int64(nowSeconds * 1000)
@@ -14003,18 +14045,18 @@ enum KimiOfflineRegression {
             try expect(zcodeDays != nil && zcodeDays?[todayKey] == [100, 5],
                        "ZCode model filtering, cache accounting, or retention is wrong")
             var zState = TokenAggregator.ScanState()
-            try expect(TokenAggregator.updateZCode(into: &zState, at: sqlitePath, now: usageNow), "initial ZCode read failed")
-            try expect(!TokenAggregator.updateZCode(into: &zState, at: sqlitePath + ".missing", now: usageNow), "missing ZCode read succeeded")
+            try expect(TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath, now: usageNow).ok, "initial ZCode read failed")
+            try expect(!TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath + ".missing", now: usageNow).ok, "missing ZCode read succeeded")
             try expect(zState.zcodeDays?[todayKey] == [100, 5], "failed ZCode read lost snapshot")
             let beforeOther: TokenAggregator.ModelDays = [todayKey: ["k3.1-pro": [20, 0]]]
             let afterOther: TokenAggregator.ModelDays = [todayKey: ["k3.1-pro": [30, 0]]]
             try expect(TokenAggregator.mergeSourceModelDays(beforeOther, zState.zcodeModelDays ?? [:])[todayKey]?["k3.1-pro"] == [120, 5] &&
                        TokenAggregator.mergeSourceModelDays(afterOther, zState.zcodeModelDays ?? [:])[todayKey]?["k3.1-pro"] == [130, 5], "healthy source increment lost during ZCode failure")
             try exec("INSERT INTO model_usage VALUES ('k3.1-pro', 8, 2, \(nowMS))")
-            try expect(TokenAggregator.updateZCode(into: &zState, at: sqlitePath, now: usageNow), "ZCode recovery failed")
+            try expect(TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath, now: usageNow).ok, "ZCode recovery failed")
             try expect(zState.zcodeDays?[todayKey] == [108, 7], "ZCode recovery double counted")
             try exec("INSERT INTO model_usage VALUES ('k3-256k', 7, 1, \(nowMS))")
-            try expect(TokenAggregator.updateZCode(into: &zState, at: sqlitePath, now: usageNow), "ZCode model refresh failed")
+            try expect(TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath, now: usageNow).ok, "ZCode model refresh failed")
             try expect(zState.zcodeDays?[todayKey] == [115, 8]
                        && zState.zcodeModelDays?[todayKey]?["k3.1-pro"] == [108, 7]
                        && zState.zcodeModelDays?[todayKey]?["k3-256k"] == [7, 1],
@@ -14088,15 +14130,14 @@ enum KimiOfflineRegression {
                        "missing ZCode db must fail the cache reader")
             // 断言 15（zcode 连接合一）：同一只读连接上 token 扫描与缓存 sibling reader 的
             // 行集与路径版直调完全一致；聚合侧单连接（aggregateBothDetailed）复用同款内核。
-            var sharedState = TokenAggregator.ScanState()
             var sharedDB: OpaquePointer?
             try expect(sqlite3_open_v2(sqliteCachePath, &sharedDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
                        "shared zcode connection failed to open")
-            let (sharedOK, sharedCacheDays) = TokenAggregator.readZCodeSnapshot(into: &sharedState, db: sharedDB!, now: usageNow)
+            let shared = TokenAggregator.readZCodeSnapshot(db: sharedDB!, now: usageNow)
             try expect(sqlite3_get_autocommit(sharedDB) != 0, "read snapshot left database in a transaction")
             sqlite3_close(sharedDB)
-            try expect(sharedOK && sharedCacheDays == zcodeCacheDays
-                       && sharedState.zcodeModelDays == zcodeCacheModelDays,
+            try expect(shared != nil && shared?.cache == zcodeCacheDays
+                       && shared?.models == zcodeCacheModelDays,
                        "shared zcode connection must reproduce both readers' path-based results")
             let cacheFileDays: TokenAggregator.ModelDays = [todayKey: ["k3.1-pro": [100, 0]]]
             let cacheFileCache: TokenAggregator.CacheDays = [todayKey: ["k3.1-pro": [60, 5]]]
@@ -14104,8 +14145,11 @@ enum KimiOfflineRegression {
                 id: .work, modelDays: cacheFileDays, cacheDays: cacheFileCache)
             // 故意只缺 output_tokens：缓存 SQL 单独可读，但本轮输入分母读取失败。
             try execCache("ALTER TABLE model_usage RENAME COLUMN output_tokens TO missing_output")
-            let brokenSource = TokenAggregator.readZCodeSnapshot(into: &sharedState, db: cacheDB!, now: usageNow)
+            var sharedState = TokenAggregator.ScanState()
+            sharedState.zcodeModelDays = zcodeCacheModelDays
+            let brokenSource = TokenAggregator.readZCodeSnapshot(into: &sharedState, at: sqliteCachePath, now: usageNow)
             try expect(!brokenSource.ok && brokenSource.cache == nil && sharedState.zcodeModelDays == zcodeCacheModelDays
+                       && TokenAggregator.readZCodeSnapshot(db: cacheDB!, now: usageNow) == nil
                        && sqlite3_get_autocommit(cacheDB) != 0,
                        "failed token read paired old input with new cache data")
 

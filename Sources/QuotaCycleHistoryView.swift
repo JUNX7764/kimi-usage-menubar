@@ -558,7 +558,8 @@ final class QuotaCycleHistorySectionView: NSView {
         let root = PanelUI.stack(spacing: moonDetails ? 4 : 6)
         let summary: String?
         if model.persistenceFailed {
-            summary = model.loaded ? "历史未保存" : "历史读取失败"
+            // 仅保存失败在正文已有完整说明时收起标题摘要，读取失败仍按原样显示。
+            summary = model.loaded ? (expanded ? nil : "历史未保存") : "历史读取失败"
         } else if moonDetails, expanded, let latest = state.visibleItems.last,
                   latest.showsLastRecordTime {
             // 上次记录的时间已在图下显示，展开后标题行改为对应的历史读数。

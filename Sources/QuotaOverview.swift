@@ -27,7 +27,7 @@ enum QuotaOverview {
         let allowance: String
 
         /// 原始剩余比例与匀速参考之间的百分点差；不使用 Int 百分比。
-        var difference: Double { (remainingRatio - referenceRatio) * 100 }
+        var difference: Double { QuotaPace.difference(remaining: remainingRatio, reference: referenceRatio) }
 
         var status: String {
             let difference = self.difference
@@ -76,7 +76,7 @@ enum QuotaOverview {
     /// 按完整窗口的标准速度折算余量；reset 只影响匀速差值，不截断可用时长。
     static func allowance(remainingRatio: Double?, duration: TimeInterval) -> String? {
         guard let remainingRatio, remainingRatio.isFinite, (0...1).contains(remainingRatio),
-              duration.isFinite, duration > 0 else { return nil }
+              duration.isFinite, duration > 0, duration < Double(Int.max) else { return nil }
         if remainingRatio == 0 { return "本轮额度已用完" }
         return "匀速折合 " + timeText(duration * remainingRatio)
     }

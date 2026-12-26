@@ -53,6 +53,7 @@ final class QuotaCycleStore {
         let saltURL = root.appendingPathComponent(Self.saltFileName)
         let salt: Data
         if fileManager.fileExists(atPath: saltURL.path) {
+            try enforceMode(saltURL, mode: 0o600)
             salt = try Data(contentsOf: saltURL)
             guard salt.count == Self.saltLength else {
                 throw QuotaCycleStoreError.invalidSalt
@@ -109,8 +110,11 @@ final class QuotaCycleStore {
     func load(scopeKey: String) throws -> QuotaCycleState {
         try validate(scopeKey: scopeKey)
         try enforceDirectory(root, mode: 0o700)
-        let file = partitionURL(scopeKey: scopeKey)
-            .appendingPathComponent(Self.historyFileName)
+        let partition = partitionURL(scopeKey: scopeKey)
+        if fileManager.fileExists(atPath: partition.path) {
+            try enforceDirectory(partition, mode: 0o700)
+        }
+        let file = partition.appendingPathComponent(Self.historyFileName)
         guard fileManager.fileExists(atPath: file.path) else {
             return QuotaCycleState()
         }
@@ -191,6 +195,9 @@ final class QuotaCycleStore {
                 "unexpected schemaVersion \(state.schemaVersion)")
         }
 
+        guard state.current?.end == nil, state.closed.allSatisfy({ $0.end != nil }) else {
+            throw QuotaCycleStoreError.corruptState("current and closed cycles disagree with their end state")
+        }
         var seenIDs = Set<UUID>()
         for record in state.closed {
             try validateRecord(record)
@@ -294,8 +301,15 @@ final class QuotaCycleStore {
     /// Explicitly verify-and-fix permissions instead of trusting creation
     /// attributes or the writer's defaults.
     private func enforceMode(_ url: URL, mode: UInt32) throws {
+        // Do not follow links or change permissions on an unrelated file.
+        let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        let expectedType: FileAttributeType = mode == 0o700 ? .typeDirectory : .typeRegular
+        guard attributes[.type] as? FileAttributeType == expectedType,
+              expectedType == .typeDirectory || (attributes[.referenceCount] as? NSNumber)?.intValue == 1 else {
+            throw QuotaCycleStoreError.permissionDenied(path: url.path)
+        }
         let key = FileAttributeKey.posixPermissions
-        if posixMode(of: url) != mode {
+        if (attributes[key] as? NSNumber)?.uint32Value != mode {
             try fileManager.setAttributes(
                 [key: NSNumber(value: mode)], ofItemAtPath: url.path)
         }

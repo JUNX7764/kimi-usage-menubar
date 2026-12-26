@@ -8,6 +8,12 @@ struct QuotaPace: Equatable {
     /// 月度窗口的布局标识，也是尚未确认本期起点时的估算时长。
     static let monthDuration: TimeInterval = 2_592_000
 
+    /// 1 - 0.8 与 0.2 只相差一个浮点尾数。过滤相减误差，保留真实的小额差值。
+    static func difference(remaining: Double, reference: Double) -> Double {
+        let delta = remaining - reference
+        return abs(delta) <= Double.ulpOfOne ? 0 : delta * 100
+    }
+
     /// 距离重置的窗口时长占比 T；范围 0…1，已与面板等值比较共用量化结果。
     let referenceRatio: Double
     /// 本期已确认时供匀速折合时长复用。固定窗口和未知起点的月份均为 nil。
@@ -54,7 +60,7 @@ struct QuotaPace: Equatable {
     func detail(remainingRatio: Double, remainingText: String,
                 referenceText: String) -> String {
         let base = "剩余 \(remainingText)，匀速参考 \(referenceText)"
-        let difference = (remainingRatio - referenceRatio) * 100
+        let difference = Self.difference(remaining: remainingRatio, reference: referenceRatio)
         guard difference != 0 else { return base + "，持平" }
         let magnitude = abs(difference)
         // 参考已量化到 0.1 个百分点；更小的原始差值仍须保留方向，不能显示成 0.0。

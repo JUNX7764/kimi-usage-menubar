@@ -14,5 +14,6 @@ __pycache__/
 .preview-shots/
 
 # 本机审查/部署工作台与发布产物
+.tmp/
 .review/
 *.dmg

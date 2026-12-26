@@ -885,9 +885,15 @@ case "scopePermissions":
     let saltURL = root.appendingPathComponent("scope-salt")
     check((try! Data(contentsOf: saltURL)).count == 32, "scope salt is exactly 32 random bytes")
     check(posixMode(saltURL) == 0o600, "scope salt file is 0600")
+    try! FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: saltURL.path)
+    check((try! store.scopeKey(apiKey: "fake-kimi-code-key")) == scope && posixMode(saltURL) == 0o600,
+          "an existing salt is protected without changing the partition")
     let partition = root.appendingPathComponent(scope)
     try! store.save(QuotaCycleState(), scopeKey: scope)
     check(posixMode(partition) == 0o700, "credential partition directory is 0700")
+    try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: partition.path)
+    _ = try! store.load(scopeKey: scope)
+    check(posixMode(partition) == 0o700, "existing partition permissions are repaired on load")
     let file = partition.appendingPathComponent(QuotaCycleStore.historyFileName)
     check(posixMode(file) == 0o600, "history file is enforced to 0600")
     // Only fixed-length hex scope keys are accepted; traversal is rejected.
@@ -895,6 +901,14 @@ case "scopePermissions":
                 "..", scope.uppercased()] {
         check(loadFails(store, bad), "malformed scope key must be rejected: \(bad)")
     }
+    let other = root.appendingPathComponent("unrelated.json")
+    try! FileManager.default.moveItem(at: file, to: other)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: other.path)
+    try! FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+    check(loadFails(store, scope) && posixMode(other) == 0o644, "a symlink must not redirect permission changes")
+    try! FileManager.default.moveItem(at: file, to: root.appendingPathComponent("link"))
+    try! FileManager.default.linkItem(at: other, to: file)
+    check(loadFails(store, scope) && posixMode(other) == 0o644, "a hard link must not change another file's mode")
     print("PASS: scopePermissions")
 
 case "corruptAndFuturePreserved":
@@ -910,6 +924,17 @@ case "corruptAndFuturePreserved":
     try! store.save(state, scopeKey: scope)
     let file = root.appendingPathComponent(scope).appendingPathComponent(QuotaCycleStore.historyFileName)
     let original = try! JSONSerialization.jsonObject(with: try! Data(contentsOf: file)) as! [String: Any]
+
+    var endedCurrent = state
+    endedCurrent.current?.end = .natural
+    var openPast = state
+    openPast.closed[0].end = nil
+    for invalid in [endedCurrent, openPast] {
+        let bytes = try! JSONEncoder().encode(invalid)
+        try! bytes.write(to: file)
+        check(loadFails(store, scope), "misclassified monthly history must fail to load")
+        check(try! Data(contentsOf: file) == bytes, "inconsistent cycles are left untouched")
+    }
 
     // Garbage bytes: load fails, file untouched.
     let garbage = Data("not json at all".utf8)

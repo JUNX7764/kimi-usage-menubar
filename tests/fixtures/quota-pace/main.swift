@@ -125,6 +125,11 @@ expect(detail == "剩余 <1%，匀速参考 0%，比参考多 0.3 个百分点",
        "<1% was treated as zero in delta: \(detail)")
 let tiny = lowRemaining.detail(remainingRatio: 0.0001, remainingText: "<1%", referenceText: "0%")
 expect(tiny.contains("比参考多 <0.1 个百分点"), "tiny nonzero delta was rounded to zero")
+let equalAfterSubtraction = QuotaPace(referenceRatio: 0.2)
+expect(equalAfterSubtraction.detail(remainingRatio: 1 - 0.8, remainingText: "20%", referenceText: "20%")
+       == "剩余 20%，匀速参考 20%，持平", "subtraction noise was reported as a deficit")
+expect(QuotaOverview.allowance(remainingRatio: 1, duration: .greatestFiniteMagnitude) == nil,
+       "an overflowing duration must not reach the integer formatter")
 
 // 结构等分只由窗口决定，与 pace 是否有效无关。
 expect(QuotaOverview.divisions(for: QuotaPace.fiveHourDuration) == 5, "5h must have five divisions")
@@ -164,6 +169,8 @@ expect(comparisonDetail(0.94, 0.55) == "匀速折合 4 小时 42 分 · 比参�
        "above-reference Double comparison mismatch")
 expect(comparisonDetail(0.5, 0.5) == "匀速折合 2 小时 30 分 · 与参考持平",
        "equal comparison mismatch")
+expect(comparisonDetail(1 - 0.8, 0.2)?.hasSuffix("与参考持平") == true,
+       "the quota comparison bar must ignore subtraction noise")
 expect(comparisonDetail(0.4, 0.5) == "匀速折合 2 小时 · 比参考少 10 个百分点",
        "below-reference comparison mismatch")
 expect(comparisonDetail(0.003, 0) == "匀速折合 不足 1 分钟 · 比参考多 0.3 个百分点",

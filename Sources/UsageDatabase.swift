@@ -21,6 +21,18 @@ struct UsageFileFingerprint: Codable, Equatable {
 }
 
 enum UsageDatabase {
+    /// 未写完的请求可能没有数值。只允许 NULL 沿用原来的零值约定，避免 SQLite 把损坏的
+    /// 文本静默转成 0，并在 Hermes 下次读取时将已有用量重新算作增量。
+    static func tokenCount(_ statement: OpaquePointer?, _ column: Int32) -> Double? {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_NULL: return 0
+        case SQLITE_INTEGER, SQLITE_FLOAT:
+            let value = sqlite3_column_double(statement, column)
+            return value >= 0 && value <= Double(Int64.max) ? value : nil
+        default: return nil
+        }
+    }
+
     /// 只返回通过检查的结果。调用方在返回后再提交快照，读取闭包不修改已保存的用量。
     static func read<Value>(at path: String, timeout: Int32 = 0,
                             _ query: (OpaquePointer) -> Value?) -> Value? {

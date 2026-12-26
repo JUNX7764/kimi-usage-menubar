@@ -2,6 +2,7 @@ import Cocoa
 import Foundation
 import SQLite3
 import CoreFoundation
+import CryptoKit
 import Darwin
 
 enum UsageNumber {
@@ -103,7 +104,7 @@ final class RefreshGate {
 
 enum RefreshSchedule {
     static func shouldRunSlow(manual: Bool, lastAttempt: Date?, now: Date) -> Bool {
-        manual || lastAttempt.map { now.timeIntervalSince($0) >= 300 } ?? true
+        manual || lastAttempt.map { now < $0 || now.timeIntervalSince($0) >= 300 } ?? true
     }
 }
 
@@ -145,7 +146,7 @@ enum DailyCoverage {
     }
 }
 
-/// status.json 写盘去重策略：内容指纹不含心跳时间（lastAttemptAt 每轮都变），
+/// status.json 写盘去重策略：内容指纹忽略轮询时间的自然前进，
 /// 内容变化立即写入；内容不变时仅按心跳间隔（60s）降频写一次，保留诊断活性。
 struct StatusWritePolicy {
     var lastWrite: Date?
@@ -155,10 +156,27 @@ struct StatusWritePolicy {
         self.heartbeatInterval = heartbeatInterval
     }
 
+    /// 只忽略成功时间的滚动，首次成功、错误、过期、额度数值和来源变化仍立即落盘。
+    /// 比较用副本不参与实际写盘，写出的时间戳始终取最新快照。
+    static func fingerprint(_ status: [String: Any]) throws -> Data {
+        var fields = status
+        fields.removeValue(forKey: "lastAttemptAt")
+        if let times = fields["lastSuccessAt"] as? [String: String] {
+            fields["lastSuccessAt"] = times.mapValues { !$0.isEmpty }
+        }
+        for window in ["month", "sevenDay"] {
+            guard var details = fields[window] as? [String: Any],
+                  let time = details["lastSuccessAt"] as? String else { continue }
+            details["lastSuccessAt"] = !time.isEmpty
+            fields[window] = details
+        }
+        return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+    }
+
     /// 只判定本次是否需要写入；必须由调用方在原子写成功后调用 didWrite。
     /// 写盘失败不推进心跳，下一次渲染仍可补写。
     func shouldWrite(contentChanged: Bool, now: Date) -> Bool {
-        let heartbeatDue = lastWrite.map { now.timeIntervalSince($0) >= heartbeatInterval } ?? true
+        let heartbeatDue = lastWrite.map { now < $0 || now.timeIntervalSince($0) >= heartbeatInterval } ?? true
         return contentChanged || heartbeatDue
     }
 
@@ -322,18 +340,22 @@ struct UsageData {
     var monthReset: Date?
     var planName: String?          // 订阅套餐名（GetSubscription subscription.goods.title）
     var accountName: String?       // 登录账号昵称（GET /api/user name）
-    var accountPhone: String?      // 登录账号手机号（服务端已打码）；Kimi 账号可能无 email，头部账号行用
+    var accountPhone: String?      // 仅接收打码后的手机号
+    fileprivate var accountRead = false  // 成功的空资料也应替换上一轮，失败时保留旧资料
     var fiveHourError: String?
     var sevenDayError: String?
     var monthError: String?
     var monthSource: MonthlySource?
+    /// 只给本轮 Code 请求标记可重试的传输异常，不从本地化的错误字符串猜测身份或数据错误。
+    var transientCodeFailure = false
     // 会员响应与最终选用的月度额度来源相互独立。成功但无套餐时清除上次的名称。
     fileprivate(set) var subscriptionRead = false
     private(set) var lastCodeMonthReset: Date?  // 校验连续多次 Web 备援时保留 Code 确认的截止点
+    private(set) var codeObservedAt: Date?  // 当轮 Code 响应到达时刻，独立于主线程排队时间
     var monthObservedAt: Date?   // 额度响应到达时间，不能被本机扫描或其他接口完成时间覆盖
     var workTokensError: String?   // Work 会话目录已安装但不可读（保留旧值、不推进成功时间）
     var cliTokensError: String?    // API 客户端部分或全部不可读（失败来源保留旧值）
-    /// 个别会话文件读取失败数：不置错误、推进成功时间，但覆盖不完全（缺键日不证零、比较数据不足）
+    /// 个别会话文件读取不完整数（含计数异常）：仍推进成功时间，缺键日不证零、比较数据不足。
     var workTokensFailedFiles: Int = 0
     var cliTokensFailedFiles: Int = 0
     // v1.5 用量洞察：合并视图（Work + API 客户端）、逐日序列与逐工具贡献，同一扫描快照派生
@@ -357,21 +379,27 @@ struct UsageData {
     }
 
     mutating func clearAccountData() {
+        transientCodeFailure = false
         fiveHourUsed = nil; fiveHourReset = nil; fiveHourError = nil
         sevenDayUsed = nil; sevenDayReset = nil; sevenDayError = nil
         monthUsed = nil; monthReset = nil; monthError = nil
-        monthSource = nil; monthObservedAt = nil; lastCodeMonthReset = nil
-        subscriptionRead = false; planName = nil; accountName = nil; accountPhone = nil
+        monthSource = nil; monthObservedAt = nil; lastCodeMonthReset = nil; codeObservedAt = nil
+        subscriptionRead = false; accountRead = false
+        planName = nil; accountName = nil; accountPhone = nil
     }
 
     /// 对同一轮的 Code / Web 响应归并。月度用量、重置时间和采样时刻始终取自同一个来源。
     mutating func applyCodeUsage(_ result: UsageData, at observedAt: Date = Date()) {
+        codeObservedAt = observedAt
+        transientCodeFailure = result.transientCodeFailure
         fiveHourUsed = result.fiveHourUsed
         fiveHourReset = result.fiveHourReset
         fiveHourError = result.fiveHourError
         sevenDayUsed = result.sevenDayUsed
         sevenDayReset = result.sevenDayReset
         sevenDayError = result.sevenDayError
+        if let reset = fiveHourReset, reset <= observedAt { fiveHourError = QuotaOverview.awaitingReset }
+        if let reset = sevenDayReset, reset <= observedAt { sevenDayError = QuotaOverview.awaitingReset }
         mergeMonth(result, source: .code, at: observedAt)
     }
 
@@ -521,17 +549,12 @@ enum TokenAggregator {
         var scanRevision: Int? = nil
         /// 已聚合日键的时区。每个文件独立记录，读取失败时保留旧标记，恢复后仍需重新归日。
         var dayTimeZoneID: String?
-        /// 文件身份指纹（contentModificationDate）：同 offset 的整文件替换（等长换内容、
-        /// 更长换前缀）旧逻辑会漏算，mtime 变化即视为新内容强制重扫。零额外 I/O
-        /// （resourceValues 已在扫描时取得）。旧缓存无该字段 → 首轮不命中 skip →
-        /// 一次性全量重建，与 scanRevision bump 的升级语义一致。
+        /// 文件未增长或无法取得 inode 时，mtime 变化触发重扫。
         var mtime: Date? = nil
-        /// 文件身份指纹之二（fileIdentifier/inode）：rename / 原子写替换必换 inode → 全量
-        /// 重扫；同 inode 变大 = 追加 → 保持增量快路（mtime 变化不触发全量重读，守住
-        /// 2026-09-15 能耗优化语义）；同 inode 等长仅 mtime 变 = 原地改写 → 全量重扫。
-        /// 「原地加长不 rename」的替换漏检为已知残余（与 main 旧行为一致，自测 (f) 显式契约）。
-        /// 旧缓存无该字段 → 一次性全量重建。与 mtime 同一次 stat 取得，零额外 I/O。
+        /// rename / 原子替换导致文件身份变化时重扫。CLI 在原文件变长时还要核对已读前缀。
         var inode: UInt64? = nil
+        var consumedDigest: Data?
+        var invalidCountsDay: String?
 
         init() {}
 
@@ -539,6 +562,7 @@ enum TokenAggregator {
         // （Hermes/ZCode 历史快照随之丢失），因此显式解码并把缺字段按空值起。
         private enum CodingKeys: String, CodingKey {
             case offset, days, modelDays, cacheDays, preferUsageRecord, scanRevision, dayTimeZoneID, mtime, inode
+            case consumedDigest, invalidCountsDay
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -551,6 +575,8 @@ enum TokenAggregator {
             dayTimeZoneID = try c.decodeIfPresent(String.self, forKey: .dayTimeZoneID)
             mtime = try c.decodeIfPresent(Date.self, forKey: .mtime) ?? nil
             inode = try c.decodeIfPresent(UInt64.self, forKey: .inode) ?? nil
+            consumedDigest = try c.decodeIfPresent(Data.self, forKey: .consumedDigest)
+            invalidCountsDay = try c.decodeIfPresent(String.self, forKey: .invalidCountsDay)
         }
     }
     struct ScanState: Codable {
@@ -712,8 +738,11 @@ enum TokenAggregator {
     /// 不让一处残缺的缓存导致下标越界，也不丢掉其他来源的历史增量。
     static func decodedState(_ data: Data) throws -> ScanState {
         var result = try JSONDecoder().decode(ScanState.self, from: data)
+        func validPair(_ pair: [Double]) -> Bool {
+            pair.count == 2 && pair.allSatisfy { $0 >= 0 && $0.isFinite }
+        }
         func valid(_ pairs: [String: [Double]]) -> Bool {
-            pairs.values.allSatisfy { $0.count == 2 }
+            pairs.values.allSatisfy(validPair)
         }
         func intact(_ file: FileScanState) -> Bool {
             valid(file.days) && file.modelDays.values.allSatisfy(valid) && file.cacheDays.values.allSatisfy(valid)
@@ -724,7 +753,7 @@ enum TokenAggregator {
             // 累计基线与按日贡献必须一起复位，否则下次求差会漏计或双计。
             var invalid = Set<String>()
             for rows in [hermes.rows, hermes.rowCache] {
-                for (key, pair) in rows where pair.count != 2 { invalid.insert(key) }
+                for (key, pair) in rows where !validPair(pair) { invalid.insert(key) }
             }
             for rows in [hermes.rowDays, hermes.rowCacheDays] {
                 for (key, days) in rows where !valid(days) { invalid.insert(key) }
@@ -777,7 +806,7 @@ enum TokenAggregator {
         var cli: (TokenStat, TokenStat, TokenStat) { statWindows(cliDays, now: asOf) }
         var workError: String?
         var cliError: String?
-        /// 个别会话文件读取失败数（>0 = 该来源覆盖不完全：不报错、推进成功时间，
+        /// 个别会话文件读取不完整数（>0 = 该来源覆盖不完全：不报错、推进成功时间，
         /// 但缺键日不证零、比较条显示数据不足）
         var workFailedFiles: Int
         var cliFailedFiles: Int
@@ -927,20 +956,8 @@ enum TokenAggregator {
     }
 
     static func mergeCacheDays(into target: inout CacheDays, from source: CacheDays) {
-        for (day, models) in source {
-            guard !models.isEmpty else { continue }
-            var dayBucket = target.removeValue(forKey: day) ?? [:]
-            for (rawModel, value) in models {
-                let model = normalizedModel(rawModel)
-                if dayBucket[model] != nil {
-                    dayBucket[model]![0] += value[0]
-                    dayBucket[model]![1] += value[1]
-                } else {
-                    dayBucket[model] = [value[0], value[1]]
-                }
-            }
-            target[day] = dayBucket
-        }
+        // 两种日桶都按模型归一、逐项相加，使用同一实现以免分子分母分叉。
+        mergeModelDays(into: &target, from: source)
     }
 
     static func mergeSourceModelDays(_ first: ModelDays, _ second: ModelDays) -> ModelDays {
@@ -985,8 +1002,8 @@ enum TokenAggregator {
         guard anySource && (!anySuccess || enumerated < installed || hermesOK == false || zcodeOK == false)
         else { return nil }
         let failed = apiTools.filter { $0.id != .work && $0.installed && !$0.ok }
-        if let first = failed.first {
-            let name = first.id.displayName + (failed.count > 1 ? " 等\(failed.count) 个来源" : "")
+        if !failed.isEmpty {
+            let name = failed.map { $0.id.displayName }.joined(separator: "、")
             let cached = failed.contains { !$0.modelDays.isEmpty } ? "，保留已有记录" : ""
             return "\(name) 暂不可读\(cached)"
         }
@@ -1023,7 +1040,67 @@ enum TokenAggregator {
         return String(cString: buf)
     }
 
-    /// 增量扫描 roots 下的 jsonl：未变化文件只 stat，追加文件只读新增字节；
+    /// 同 inode 变大也可能是清空后重写。短文件核对完整前缀，大文件只核对首尾各 4 KiB。
+    /// 不持久化任何原文。offset 指向上次最后一个完整换行，不包含正在写入的尾行。
+    private static func consumedDigest(_ file: FileHandle, through offset: UInt64) throws -> Data {
+        var hash = SHA256()
+        func sample(at start: UInt64, count: Int) throws {
+            try file.seek(toOffset: start)
+            guard let bytes = try file.read(upToCount: count), bytes.count == count else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            hash.update(data: bytes)
+        }
+        if offset <= 8192 {
+            try sample(at: 0, count: Int(offset))
+        } else {
+            try sample(at: 0, count: 4096)
+            try sample(at: offset - 4096, count: 4096)
+        }
+        return Data(hash.finalize())
+    }
+
+    /// 验证读前、读后是同一份文件，仅在整份读取成功时由 scan 提交局部快照。
+    private static func readJSONL(at path: String, size: Int, inode: UInt64?, kimiOnly: Bool,
+                                  trusted: Bool, cutoffKey: String, calendar: Calendar,
+                                  into state: inout FileScanState) throws {
+        // 根目录允许链接，叶子只读普通文件。命名管道不能阻塞整个刷新队列。
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size == size, inode == nil || inode == info.st_ino else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let before = UsageFileFingerprint(info)
+        if state.offset > 0 {
+            let digest = try consumedDigest(file, through: state.offset)
+            if digest != state.consumedDigest { state = FileScanState() }
+        }
+        try file.seek(toOffset: state.offset)
+        let data = try file.readToEnd() ?? Data()
+        let lastNewline = data.lastIndex(of: 0x0a)
+        if kimiOnly, inode != nil, let end = lastNewline {
+            state.consumedDigest = try consumedDigest(file, through: state.offset + UInt64(end + 1))
+        }
+        guard lstat(path, &info) == 0, UsageFileFingerprint(info) == before else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        guard let end = lastNewline else { return }
+        let complete = data[..<end]
+        guard String(data: complete, encoding: .utf8) != nil else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+        if kimiOnly {
+            parseLines(complete, kimiOnly: true, cutoffKey: cutoffKey, allowMissingModel: trusted,
+                       calendar: calendar, into: &state)
+        } else {
+            parseWorkLines(complete, cutoffKey: cutoffKey, calendar: calendar, into: &state)
+        }
+        state.offset += UInt64(end + 1)
+    }
+
+    /// 增量扫描 roots 下的 jsonl：未变化文件只 stat，CLI 追加文件验证边界后只解析新增字节；
     /// 已被删除的文件从状态中剔除（旧全量逻辑下删除即不再计入，保持一致）。
     /// 返回 (已安装 root 数, 成功枚举 root 数, 单文件读取失败数)：目录不存在 = 未安装；
     /// 单文件失败只计入 failedFiles 表达覆盖不完全，不置来源错误
@@ -1060,14 +1137,14 @@ enum TokenAggregator {
 
             for case let url as URL in enumerator where url.pathExtension == "jsonl" {
                 let path = url.path
-                seen.insert(path)
+                guard seen.insert(path).inserted else { continue }
                 guard let vals = try? url.resourceValues(forKeys: Self.scanResourceKeySet)
                 else { failedFiles += 1; continue }
                 if vals.isDirectory == true {
                     seen.remove(path)
                     continue
                 }
-                guard let size = vals.fileSize else { failedFiles += 1; continue }
+                guard let size = vals.fileSize, size >= 0 else { failedFiles += 1; continue }
                 let sizeU = UInt64(size)
                 let mtime = vals.contentModificationDate
                 let inode: UInt64?
@@ -1077,15 +1154,17 @@ enum TokenAggregator {
                     inode = nil
                 }
                 var st = files[path] ?? FileScanState()
-                // Work v6 / CLI v4：旧解析器可能跳过 CRLF 记录却已推进 offset，未变文件也要重建。
-                let revision = kimiOnly ? 4 : 6
+                // 旧解析器允许布尔或负数进入计数，未变文件也需要重建。
+                let revision = kimiOnly ? 5 : 7
                 // 本地日归属可能随时区变化。复用或增量追加前先核对同一时区，否则从头解析。
                 // 只替换局部副本；读取失败时 files 仍保留旧快照，下轮可重试。
                 if st.dayTimeZoneID != zoneID { st = FileScanState() }
                 // 同一时区内，大小、修订与身份指纹（mtime + inode）四重一致才跳过
                 // （绝大多数文件走这里）；同 offset 的整文件替换（等长换内容）靠 mtime 识别，
                 // mtime 相同但 inode 变化（cp -p 保mtime 替换）靠 inode 识别
-                if st.offset == sizeU && st.scanRevision == revision && st.mtime == mtime && st.inode == inode {
+                let unchanged = st.offset == sizeU && st.mtime == mtime && st.inode == inode
+                if unchanged && st.scanRevision == revision {
+                    if let invalid = st.invalidCountsDay, invalid >= cutoffKey { failedFiles += 1 }
                     // 未变文件也需随日期滑动裁剪超出保留窗的旧日键；无过期键时不回写字典，保持 writeIfChanged 零写盘。
                     let hasStale = st.days.keys.contains(where: { $0 < cutoffKey })
                         || st.modelDays.keys.contains(where: { $0 < cutoffKey })
@@ -1098,17 +1177,19 @@ enum TokenAggregator {
                     }
                     continue
                 }
-                // 首次见到且 31 天未修改：不可能贡献近 30 天数据，记录大小与身份指纹后跳过
-                if st.offset == 0, st.days.isEmpty, st.modelDays.isEmpty, st.cacheDays.isEmpty,
-                   let mtime, mtime < cutoff {
+                // 初扫或升级时跳过窗口外且无贡献的旧文件。修订升级不应重读整批历史日志。
+                // 不沿用旧摘要，之后若有追加会从头核对。
+                if st.offset == 0 || unchanged, st.days.isEmpty, st.modelDays.isEmpty, st.cacheDays.isEmpty,
+                   st.invalidCountsDay == nil, let mtime, mtime < cutoff {
+                    st = FileScanState()
                     st.offset = sizeU; st.scanRevision = revision; st.dayTimeZoneID = zoneID
                     st.mtime = mtime; st.inode = inode
                     files[path] = st; continue
                 }
                 // 复位判定（按 inode 可用性分支）：
                 // - inode 可得（13.3+）：文件变短（截断/轮换）、inode 变化（rename/原子写
-                //   替换）、同 inode 等长仅 mtime 变（原地改写）→ 清零重扫；同 inode 变大 =
-                //   追加 → 不复位，保持增量快路（mtime 变化不触发全量重读，能耗语义）。
+                //   替换）、同 inode 等长仅 mtime 变（原地改写）→ 清零重扫。同 inode 变大时
+                //   由 readJSONL 检查前缀摘要，只有吻合才从旧偏移继续。
                 // - inode 不可得（13.0-13.2 回退 / SIM）：mtime 变化即复位（3023285 语义：
                 //   更长/等长替换必重扫，接受追加全量重扫，正确性与已审基线一致）。
                 // 旧缓存 mtime 为 nil → 与真实值不等 → 一次性全量重建（升级语义）。
@@ -1120,39 +1201,22 @@ enum TokenAggregator {
                     st = FileScanState()
                 }
 
-                guard let fh = try? FileHandle(forReadingFrom: url) else { failedFiles += 1; continue }
-                // Work 的请求与用量可跨刷新追加，变更时重扫，避免丢失请求上下文。
-                let rebuild = st.scanRevision != revision || !kimiOnly
-                if rebuild { st = FileScanState() }
-                st.dayTimeZoneID = zoneID
-                let data: Data
+                // Work 的请求与用量可跨刷新追加，文件变更时重扫以恢复请求上下文。
+                if st.scanRevision != revision || !kimiOnly { st = FileScanState() }
                 do {
-                    defer { try? fh.close() }
-                    try fh.seek(toOffset: st.offset)
-                    data = try fh.readToEnd() ?? Data()
+                    // Foundation 解码临时对象按文件释放，避免一次全扫持有整批会话的内存。
+                    try autoreleasepool {
+                        try readJSONL(at: path, size: size, inode: inode, kimiOnly: kimiOnly,
+                                      trusted: realRoot == trustedRoot, cutoffKey: cutoffKey,
+                                      calendar: calendar, into: &st)
+                    }
                 } catch {
                     failedFiles += 1
                     continue
                 }
-                guard let lastNL = data.lastIndex(of: UInt8(ascii: "\n")) else {
-                    // 无新增完整行：同步身份指纹，避免每轮对同一文件重复空读
-                    st.mtime = mtime
-                    st.inode = inode
-                    files[path] = st
-                    continue
-                }
-                let text = String(data: data[..<lastNL], encoding: .utf8)
-                let consumed = st.offset + UInt64(lastNL + 1)
-                guard let text else { failedFiles += 1; continue }
-                if kimiOnly {
-                    let trusted = realRoot == trustedRoot
-                    parseLines(text, kimiOnly: true, cutoffKey: cutoffKey, allowMissingModel: trusted,
-                               calendar: calendar, into: &st)
-                } else {
-                    parseWorkLines(text, cutoffKey: cutoffKey, calendar: calendar, into: &st)
-                }
-                st.offset = consumed
+                if let invalid = st.invalidCountsDay, invalid >= cutoffKey { failedFiles += 1 }
                 st.scanRevision = revision
+                st.dayTimeZoneID = zoneID
                 st.mtime = mtime
                 st.inode = inode
                 st.days = st.days.filter { $0.key >= cutoffKey }
@@ -1215,14 +1279,11 @@ enum TokenAggregator {
             let key = (0...5).map { col(Int32($0)) }.joined(separator: "|")
             alive.insert(key)
             // 与文件来源口径一致：input 含 cache read/write
-            let cumIn = Double(sqlite3_column_int64(stmt, 6))
-                + Double(sqlite3_column_int64(stmt, 8))
-                + Double(sqlite3_column_int64(stmt, 9))
-            let cumOut = Double(sqlite3_column_int64(stmt, 7))
-            // 平行缓存明细（缓存命中卡分子）：cache_read/cache_write 列与 input 同行读取，
-            // 同一差分趟、同一 rebase 语义（计数重置钳 0，不倒扣）；不影响 input/output 既有累加。
-            let cumCacheRead = Double(sqlite3_column_int64(stmt, 8))
-            let cumCacheWrite = Double(sqlite3_column_int64(stmt, 9))
+            guard let input = UsageDatabase.tokenCount(stmt, 6),
+                  let cumOut = UsageDatabase.tokenCount(stmt, 7),
+                  let cumCacheRead = UsageDatabase.tokenCount(stmt, 8),
+                  let cumCacheWrite = UsageDatabase.tokenCount(stmt, 9) else { return nil }
+            let cumIn = input + cumCacheRead + cumCacheWrite
             let lastSeen = sqlite3_column_double(stmt, 10)
             let old = hs.rows[key] ?? [0, 0]
             var dIn = cumIn - old[0], dOut = cumOut - old[1]
@@ -1321,9 +1382,11 @@ enum TokenAggregator {
             guard startedAt > 0 else { continue }
             let dayKey = dayString(from: Date(timeIntervalSince1970: startedAt / 1000))
             guard dayKey >= cutoffKey else { continue }
+            guard let input = UsageDatabase.tokenCount(stmt, 1),
+                  let output = UsageDatabase.tokenCount(stmt, 2) else { return nil }
             var value = days[dayKey]?[model] ?? [0, 0]
-            value[0] += sqlite3_column_double(stmt, 1)
-            value[1] += sqlite3_column_double(stmt, 2)
+            value[0] += input
+            value[1] += output
             days[dayKey, default: [:]][model] = value
         }
         return days
@@ -1368,9 +1431,11 @@ enum TokenAggregator {
             guard startedAt > 0 else { continue }
             let dayKey = dayString(from: Date(timeIntervalSince1970: startedAt / 1000))
             guard dayKey >= cutoffKey else { continue }
+            guard let read = UsageDatabase.tokenCount(stmt, 2),
+                  let creation = UsageDatabase.tokenCount(stmt, 3) else { return nil }
             var value = days[dayKey]?[model] ?? [0, 0]
-            value[0] += sqlite3_column_double(stmt, 2)
-            value[1] += sqlite3_column_double(stmt, 3)
+            value[0] += read
+            value[1] += creation
             days[dayKey, default: [:]][model] = value
         }
         return days
@@ -1413,6 +1478,11 @@ enum TokenAggregator {
     // 缺少请求上下文的旧日志，仍只匹配时间和位置邻近的事件。
     static func parseWorkLines(_ text: String, cutoffKey: String, calendar: Calendar = .current,
                                into st: inout FileScanState) {
+        parseWorkLines(Data(text.utf8), cutoffKey: cutoffKey, calendar: calendar, into: &st)
+    }
+
+    private static func parseWorkLines(_ data: Data, cutoffKey: String, calendar: Calendar,
+                                       into st: inout FileScanState) {
         struct WorkRequest {
             let lineIndex: Int
             let milliseconds: Double
@@ -1445,12 +1515,11 @@ enum TokenAggregator {
         }
         var requests: [String: WorkRequest] = [:]
         var events: [WorkEvent] = []
-        for (index, line) in jsonLines(text).enumerated() {
+        let markers = ["llm.request", "usage.record", "context.append_loop_event"].map { Data($0.utf8) }
+        for (index, line) in jsonLines(data).enumerated() {
             // 只解析请求和逐调用用量；subagent.completed 是子会话汇总，不能再次计入。
-            guard line.contains("llm.request") || line.contains("usage.record")
-                    || line.contains("context.append_loop_event") else { continue }
-            guard let data = line.data(using: .utf8),
-                  var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard markers.contains(where: { line.range(of: $0) != nil }),
+                  var obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   let kind = obj["type"] as? String,
                   let ms = obj["time"] as? Double else { continue }
             let agent = name(obj["agentId"]) ?? ""
@@ -1543,20 +1612,26 @@ enum TokenAggregator {
         st.preferUsageRecord = events.contains { $0.kind == "usage.record" }
     }
 
-    /// Swift 的 CRLF 是单个 Character，按 "\n" 切分会把相邻对象拼在一起。
-    /// 仅接受 JSONL 的 LF / CRLF，不能按 isNewline 切开 JSON 字符串里的 Unicode 分隔符。
-    private static func jsonLines(_ text: String) -> [Substring] {
-        text.split { $0 == "\n" || $0 == "\r\n" }
+    /// 按 LF 字节切分。JSON 允许行尾 CR，跳过空 CRLF 以保持 Work 的镜像行距不变。
+    /// 在原始 UTF-8 上查找 ASCII 字段，避免非用量行的字符分割、规范化及反复转码。
+    private static func jsonLines(_ data: Data) -> [Data] {
+        data.split(separator: 0x0a).filter { $0.count != 1 || $0.first != 0x0d }
     }
 
     /// 解析一批完整行，把 usage 按日累加进 st.days（解析逻辑与旧全量版一致）
     static func parseLines(_ text: String, kimiOnly: Bool,
                            cutoffKey: String, preferUsageRecord: Bool = false, allowMissingModel: Bool = false,
                            calendar: Calendar = .current, into st: inout FileScanState) {
-        for line in jsonLines(text) where line.contains("\"usage\"") {
-            guard let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
+        parseLines(Data(text.utf8), kimiOnly: kimiOnly, cutoffKey: cutoffKey, preferUsageRecord: preferUsageRecord,
+                   allowMissingModel: allowMissingModel, calendar: calendar, into: &st)
+    }
+
+    private static func parseLines(_ data: Data, kimiOnly: Bool, cutoffKey: String,
+                                   preferUsageRecord: Bool = false, allowMissingModel: Bool,
+                                   calendar: Calendar, into st: inout FileScanState) {
+        let marker = Data("\"usage\"".utf8)
+        for line in jsonLines(data) where line.range(of: marker) != nil {
+            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             parseLineObject(obj, kimiOnly: kimiOnly, cutoffKey: cutoffKey,
                             preferUsageRecord: preferUsageRecord, allowMissingModel: allowMissingModel,
                             calendar: calendar, into: &st)
@@ -1598,49 +1673,40 @@ enum TokenAggregator {
             guard isKimiModel(rawModel) || (allowMissingModel && (rawModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) else { return }
         }
         let model = normalizedModel(rawModel)
-        // 字段：kimi 系 inputOther/inputCache*/output；Claude 系 *_tokens；Proma SDK 系 input/output/cacheRead/cacheWrite
-        var input: Double = 0
-        for k in ["inputOther", "inputCacheRead", "inputCacheCreation",
-                  "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
-                  "input", "cacheRead", "cacheWrite"] {
-            if let v = usage[k] as? Double { input += v }
-            else if let v = usage[k] as? Int { input += Double(v) }
-        }
-        var output: Double = 0
-        for k in ["output", "output_tokens"] {
-            if let v = usage[k] as? Double { output += v }
-            else if let v = usage[k] as? Int { output += Double(v) }
-        }
-        // 平行缓存明细（缓存命中卡分子）：键集取自上方 input 键集中的缓存两键，与 input 同一
-        // 选择分支累加（Work 双写防双计由此天然继承）；原 input/output 累加零改动（红线）。
-        // 各源口径已统一为「input 含缓存总输入」，缓存明细仅作分子，不再加回 input。
-        var cacheRead: Double = 0
-        for k in ["inputCacheRead", "cache_read_input_tokens", "cacheRead"] {
-            if let v = usage[k] as? Double { cacheRead += v }
-            else if let v = usage[k] as? Int { cacheRead += Double(v) }
-        }
-        var cacheCreation: Double = 0
-        for k in ["inputCacheCreation", "cache_creation_input_tokens", "cacheWrite"] {
-            if let v = usage[k] as? Double { cacheCreation += v }
-            else if let v = usage[k] as? Int { cacheCreation += Double(v) }
-        }
-
         let dayKey = dayString(from: t, calendar: calendar)
-        if dayKey >= cutoffKey {
-            var day = st.days[dayKey] ?? [0, 0]
-            day[0] += input
-            day[1] += output
-            st.days[dayKey] = day
-            var modelDay = st.modelDays[dayKey]?[model] ?? [0, 0]
-            modelDay[0] += input
-            modelDay[1] += output
-            st.modelDays[dayKey, default: [:]][model] = modelDay
-            if cacheRead != 0 || cacheCreation != 0 {
-                var cache = st.cacheDays[dayKey]?[model] ?? [0, 0]
-                cache[0] += cacheRead
-                cache[1] += cacheCreation
-                st.cacheDays[dayKey, default: [:]][model] = cache
+        guard dayKey >= cutoffKey else { return }
+        // JSONSerialization 会将 Bool 桥接为 NSNumber。整行校验后才同步提交输入、输出与缓存。
+        func sum(_ keys: [String]) -> Double? {
+            var result = 0.0
+            for key in keys {
+                guard let raw = usage[key], !(raw is NSNull) else { continue }
+                guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                      value.doubleValue >= 0, value.doubleValue <= Double(Int64.max) else { return nil }
+                result += value.doubleValue
             }
+            return result
+        }
+        guard let other = sum(["inputOther", "input_tokens", "input"]),
+              let cacheRead = sum(["inputCacheRead", "cache_read_input_tokens", "cacheRead"]),
+              let cacheCreation = sum(["inputCacheCreation", "cache_creation_input_tokens", "cacheWrite"]),
+              let output = sum(["output", "output_tokens"]) else {
+            st.invalidCountsDay = max(st.invalidCountsDay ?? "", dayKey)
+            return
+        }
+        let input = other + cacheRead + cacheCreation
+        var day = st.days[dayKey] ?? [0, 0]
+        day[0] += input
+        day[1] += output
+        st.days[dayKey] = day
+        var modelDay = st.modelDays[dayKey]?[model] ?? [0, 0]
+        modelDay[0] += input
+        modelDay[1] += output
+        st.modelDays[dayKey, default: [:]][model] = modelDay
+        if cacheRead != 0 || cacheCreation != 0 {
+            var cache = st.cacheDays[dayKey]?[model] ?? [0, 0]
+            cache[0] += cacheRead
+            cache[1] += cacheCreation
+            st.cacheDays[dayKey, default: [:]][model] = cache
         }
     }
 
@@ -1873,30 +1939,34 @@ enum TokenAggregator {
     /// 避免在 aggregateBothDetailed 中对同一文件字典反复扫描。
     static func partitionFileDays(_ files: [String: FileScanState],
                                   partitions: [(id: ToolID, roots: [String])]) -> PartitionedFileDays {
-        let resolved = partitions.map { partition in
-            (id: partition.id, bases: partition.roots.map { root -> (exact: String, prefix: String) in
-                let real = realPath(root)
-                return (real, real + "/")
-            })
+        // 嵌套目录优先匹配更具体的根。多个工具指向同一目录时优先原路径，再按固定顺序选一个。
+        let roots = partitions.enumerated().flatMap { index, partition in
+            partition.roots.map { root in
+                let path = realPath(root)
+                // /var 等祖先也可能是链接，判断根目录本身，不能直接比较完整路径。
+                var info = stat()
+                let direct = lstat(root, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+                return (index: index, prefix: path + "/", direct: direct)
+            }
+        }.sorted {
+            if $0.prefix.utf8.count != $1.prefix.utf8.count { return $0.prefix.utf8.count > $1.prefix.utf8.count }
+            if $0.direct != $1.direct { return $0.direct }
+            return $0.index < $1.index
         }
         var allModelDays: ModelDays = [:]
-        var partModels = Array(repeating: ModelDays(), count: resolved.count)
-        var partCaches = Array(repeating: CacheDays(), count: resolved.count)
+        var partModels = Array(repeating: ModelDays(), count: partitions.count)
+        var partCaches = Array(repeating: CacheDays(), count: partitions.count)
         for (path, st) in files {
+            // 旧符号链接改指别处时，原路径快照不能只留在命令行合计里。
+            guard let idx = roots.first(where: { path.hasPrefix($0.prefix) })?.index else { continue }
             mergeModelDays(into: &allModelDays, from: st.modelDays)
-            for idx in resolved.indices {
-                let bases = resolved[idx].bases
-                if !bases.isEmpty && !bases.contains(where: { path == $0.exact || path.hasPrefix($0.prefix) }) {
-                    continue
-                }
-                mergeModelDays(into: &partModels[idx], from: st.modelDays)
-                mergeCacheDays(into: &partCaches[idx], from: st.cacheDays)
-            }
+            mergeModelDays(into: &partModels[idx], from: st.modelDays)
+            mergeCacheDays(into: &partCaches[idx], from: st.cacheDays)
         }
         var result = PartitionedFileDays(allModelDays: allModelDays)
-        for idx in resolved.indices {
-            result.toolModelDays[resolved[idx].id] = partModels[idx]
-            result.toolCacheDays[resolved[idx].id] = partCaches[idx]
+        for idx in partitions.indices {
+            result.toolModelDays[partitions[idx].id] = partModels[idx]
+            result.toolCacheDays[partitions[idx].id] = partCaches[idx]
         }
         return result
     }
@@ -2105,11 +2175,20 @@ enum Fetcher {
             defer { completion(result) }
             // 先看 HTTP 状态码再解析：网关 5xx 返回 HTML 时也能报出真实状态码而非 "bad response"
             if let err = err {
+                if let error = err as? URLError {
+                    result.transientCodeFailure = [.timedOut, .cannotFindHost, .cannotConnectToHost,
+                        .networkConnectionLost, .dnsLookupFailed, .notConnectedToInternet].contains(error.code)
+                }
                 result.fiveHourError = err.localizedDescription
                 result.monthError = err.localizedDescription
                 return
             }
-            if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            guard let http = resp as? HTTPURLResponse else {
+                result.fiveHourError = "bad response"; result.monthError = "bad response"
+                return
+            }
+            if http.statusCode != 200 {
+                result.transientCodeFailure = [408, 429].contains(http.statusCode) || (500...599).contains(http.statusCode)
                 result.fiveHourError = "HTTP \(http.statusCode)"
                 result.monthError = "HTTP \(http.statusCode)"
                 return
@@ -2144,104 +2223,76 @@ enum Fetcher {
         return result
     }
 
-    static func fetchMonthUsage(webToken: String, completion: @escaping (UsageData) -> Void) {
-        var result = UsageData()
-        let urlStr = "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscription"
-        guard let url = URL(string: urlStr) else { result.monthError = "bad url"; completion(result); return }
+    private enum WebEndpoint: String {
+        case subscription = "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscription"
+        case account = "https://www.kimi.com/api/user"
+    }
+
+    /// 两个会员接口共用鉴权和重试。只有实际 HTTP 401 可以触发写回凭据的续期链。
+    private static func fetchWebJSON(_ endpoint: WebEndpoint, webToken: String, retry401: Bool,
+                                     completion: @escaping ([String: Any]?, String?) -> Void) {
+        guard let url = URL(string: endpoint.rawValue) else { completion(nil, "bad url"); return }
         var req = URLRequest(url: url, timeoutInterval: 15)
-        req.httpMethod = "POST"
-        req.httpBody = "{}".data(using: .utf8)
+        if endpoint == .subscription {
+            req.httpMethod = "POST"
+            req.httpBody = Data("{}".utf8)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         req.setValue("Bearer \(webToken)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("mac", forHTTPHeaderField: "x-msh-platform")
         req.setValue("3.1.2", forHTTPHeaderField: "x-msh-version")
         req.setValue("KimiUsage-Menubar/1.0", forHTTPHeaderField: "User-Agent")
+        transport(req) { data, response, error in
+            if let error { completion(nil, error.localizedDescription); return }
+            guard let http = response as? HTTPURLResponse else { completion(nil, "bad response"); return }
+            if http.statusCode == 401 && retry401 {
+                refreshWebToken(expectedAccess: webToken) { token in
+                    guard let token else {
+                        completion(nil, "HTTP 401（自刷新失败，请打开一次 Kimi 桌面端重新登录）")
+                        return
+                    }
+                    fetchWebJSON(endpoint, webToken: token, retry401: false, completion: completion)
+                }
+                return
+            }
+            guard http.statusCode == 200 else { completion(nil, "HTTP \(http.statusCode)"); return }
+            guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(nil, "bad response"); return
+            }
+            completion(object, nil)
+        }
+    }
 
-        transport(req) { data, resp, err in
-            defer { completion(result) }
-            // 先看 HTTP 状态码再解析（与 fetchKimiAccount 同序）：5xx HTML 报真实状态码
-            if let err = err {
-                result.monthError = err.localizedDescription
-                return
-            }
-            if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
-                result.monthError = "HTTP \(http.statusCode)"
-                return
-            }
-            guard let data = data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                result.monthError = "bad response"
-                return
-            }
-            result = parseMonthUsagePayload(obj)
+    static func fetchMonthUsageWithRetry(webToken: String, completion: @escaping (UsageData) -> Void) {
+        fetchWebJSON(.subscription, webToken: webToken, retry401: true) { object, error in
+            guard let object else { completion(UsageData(monthError: error)); return }
+            completion(parseMonthUsagePayload(object))
         }
     }
 
     // MARK: 登录账号信息（GET www.kimi.com/api/user，头部账号行）
 
-    /// 昵称与手机号。手机号由服务端打码返回（如 185****5369），客户端原样展示不自行加工；
-    /// 昵称缺失回退 shared_user_name；空串一律视为缺失。
+    /// 保留服务端常规掩码。意外收到完整号码时只保留尾号，避免写入界面和 status.json。
     static func parseKimiAccountPayload(_ obj: [String: Any]) -> (name: String?, phone: String?) {
         func clean(_ key: String) -> String? {
             guard let s = obj[key] as? String else { return nil }
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
             return t.isEmpty ? nil : t
         }
-        return (clean("name") ?? clean("shared_user_name"), clean("phone"))
+        let name = clean("name") ?? clean("shared_user_name")
+        guard let phone = clean("phone") else { return (name, nil) }
+        let digits = phone.filter(\.isNumber)
+        if phone.contains("*"), digits.count <= 7 { return (name, phone) }
+        guard digits.count >= 8 else { return (name, nil) }
+        return (name, "****" + digits.suffix(4))
     }
 
-    static func fetchKimiAccount(webToken: String,
-                                 completion: @escaping (_ name: String?, _ phone: String?, _ error: String?) -> Void) {
-        guard let url = URL(string: "https://www.kimi.com/api/user") else {
-            completion(nil, nil, "bad url"); return
-        }
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("Bearer \(webToken)", forHTTPHeaderField: "Authorization")
-        req.setValue("mac", forHTTPHeaderField: "x-msh-platform")
-        req.setValue("3.1.2", forHTTPHeaderField: "x-msh-version")
-        req.setValue("KimiUsage-Menubar/1.0", forHTTPHeaderField: "User-Agent")
-
-        transport(req) { data, resp, err in
-            guard err == nil, let data = data,
-                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                let reason = (resp as? HTTPURLResponse).map { "HTTP \($0.statusCode)" }
-                    ?? err?.localizedDescription ?? "bad response"
-                completion(nil, nil, reason); return
-            }
-            let parsed = parseKimiAccountPayload(obj)
-            completion(parsed.name, parsed.phone, nil)
-        }
-    }
-
-    // MARK: 401 续期 → 重试链（App 与 --once 共用同一套语义）
-
-    /// 月度额度 401 链：拉取失败一次 → 单飞续期 → 原样重试一次，绝不发第三次请求。
-    /// 续期成功后重试仍失败时，原样返回重试结果（含 401），由上层按失败保留旧值。
-    static func fetchMonthUsageWithRetry(webToken: String, completion: @escaping (UsageData) -> Void) {
-        fetchMonthUsage(webToken: webToken) { result in
-            guard let error = result.monthError, error.contains("401") else { completion(result); return }
-            refreshWebToken(expectedAccess: webToken) { newToken in
-                guard let newToken = newToken else {
-                    var failed = UsageData()
-                    failed.monthError = "HTTP 401（自刷新失败，请打开一次 Kimi 桌面端重新登录）"
-                    completion(failed)
-                    return
-                }
-                fetchMonthUsage(webToken: newToken, completion: completion)
-            }
-        }
-    }
-
-    /// 头部账号行 401 链：与月度完全同构——只续期一次、只重试一次。
     static func fetchKimiAccountWithRetry(webToken: String,
         completion: @escaping (_ name: String?, _ phone: String?, _ error: String?) -> Void) {
-        fetchKimiAccount(webToken: webToken) { name, phone, error in
-            guard let error = error, error.contains("401") else { completion(name, phone, error); return }
-            refreshWebToken(expectedAccess: webToken) { newToken in
-                guard let newToken = newToken else { completion(nil, nil, error); return }
-                fetchKimiAccount(webToken: newToken, completion: completion)
-            }
+        fetchWebJSON(.account, webToken: webToken, retry401: true) { object, error in
+            guard let object else { completion(nil, nil, error); return }
+            let parsed = parseKimiAccountPayload(object)
+            completion(parsed.name, parsed.phone, nil)
         }
     }
 }
@@ -2255,11 +2306,13 @@ enum StackImage {
         let remaining: Int?
 
         static func quota(label: String, used: Double?, stale: Bool, reset: Date?, now: Date,
-                          error: String? = nil) -> Line {
+                          error: String? = nil, quietRetry: Bool = false) -> Line {
             let elapsed = resetElapsed(reset, now: now)
             // reset 已到时，上次剩余比例不再代表当前窗口，绝不能继续显示旧百分比。
             let remaining = UsageNumber.remaining(used, reset: reset, now: now)
-            return Line(label: stale || elapsed || error != nil ? "⚠ " + label : label,
+            // 仅首次自动请求短暂失败且有未到期的可信旧值时，等下一轮再给菜单栏加标记。
+            let deferBadge = quietRetry && remaining != nil && reset != nil
+            return Line(label: stale || elapsed || (error != nil && !deferBadge) ? "⚠ " + label : label,
                         value: Fmt.barPct(remaining),
                         remaining: Fmt.quotaTierPercent(remaining))
         }
@@ -2327,8 +2380,9 @@ enum StackImage {
         let rightEdge = g.textX + labelSlot + max(v1.size().width, v2.size().width)
         let w = ceil(rightEdge + 1)
         let draw = {
+            // 单项保留原位置。两项同时异常时复用 5H 的居中图标。
             if let b1, let x = g.badge1X { b1.draw(at: NSPoint(x: x, y: 5.5)) }
-            if let b2, let x = g.badge2X { b2.draw(at: NSPoint(x: x, y: 0.5)) }
+            else if let b2, let x = g.badge2X { b2.draw(at: NSPoint(x: x, y: 0.5)) }
             l1.draw(at: NSPoint(x: g.textX, y: 10.5))
             l2.draw(at: NSPoint(x: g.textX, y: 0.5))
             v1.draw(at: NSPoint(x: rightEdge - v1.size().width, y: 10.5))
@@ -2654,11 +2708,10 @@ enum UpdateCheck {
     /// 版本号归一化：v1.0.1 / v1.0.1-3-gabc / v1.0.1-dirty → [1, 0, 1]；
     /// 破折号后缀（预发布/dirty/git describe 尾巴）丢弃，任一段非数字视为无法比较
     static func normalized(_ v: String) -> [Int]? {
-        var core = v.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !core.isEmpty else { return nil }
-        if core.hasPrefix("v") { core.removeFirst() }
-        if let dash = core.firstIndex(of: "-") { core = String(core[..<dash]) }
-        guard !core.isEmpty else { return nil }
+        guard v.range(of: #"^v?[0-9]+(\.[0-9]+)+(-.+)?\z"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        let core = v.dropFirst(v.hasPrefix("v") ? 1 : 0).prefix { $0 != "-" }
         var parts: [Int] = []
         for seg in core.split(separator: ".") {
             guard let n = Int(seg), n >= 0 else { return nil }
@@ -2740,7 +2793,7 @@ final class UpdateChecker {
     /// force=false 时按 interval 节流；completion 固定主线程回调
     func check(force: Bool = false, completion: @escaping () -> Void = {}) {
         if inFlight { waiters.append(completion); return }
-        if !force, let last = lastCheck, Date().timeIntervalSince(last) < UpdateCheck.interval {
+        if !force, let last = lastCheck, (0..<UpdateCheck.interval).contains(Date().timeIntervalSince(last)) {
             completion()
             return
         }
@@ -2838,13 +2891,18 @@ struct UsagePanelModel: Equatable {
         [("Kimi Work", work), ("API 客户端", cli)].compactMap { name, status in
             if !status.stale && status.error == nil {
                 guard status.failedFiles > 0 else { return nil }
-                return Notice(text: "\(name) · \(status.failedFiles) 个文件未读到，统计不完整", level: .warning)
+                return Notice(text: "\(name) · \(status.failedFiles) 个文件有异常，统计不完整", level: .warning)
             }
-            let last = status.lastSuccess.map { Fmt.dayTime($0) } ?? "--"
-            let stale = status.stale ? "⚠ 已过期 · " : ""
-            let reason = status.error.map { "统计失败：\($0) · " } ?? ""
-            return Notice(text: "\(name) · \(stale)\(reason)最后成功 \(last)",
-                          level: status.error == nil ? .warning : .error)
+            if status.error == nil && status.failedFiles == 0 {
+                let last = status.lastSuccess.map { Fmt.dayTime($0) } ?? "--"
+                return Notice(text: "\(name) · ⚠ 已过期 · 最后成功 \(last)", level: .warning)
+            }
+            var parts = [name]
+            if status.stale { parts.append("已过期") }
+            if let reason = status.error { parts.append(reason) }
+            if status.failedFiles > 0 { parts.append("\(status.failedFiles) 个文件有异常") }
+            if let last = status.lastSuccess { parts.append("上次成功 " + Fmt.dayTime(last)) }
+            return Notice(text: parts.joined(separator: " · "), level: status.error == nil ? .warning : .error)
         }
     }
 
@@ -2859,6 +2917,14 @@ struct UsagePanelModel: Equatable {
         var windowDuration: TimeInterval? = nil
         var resetPresentation: QuotaOverview.ResetPresentation? = nil
         var notices: [Notice]
+
+        enum ReadingIssue { case failed, stale }
+        var readingIssue: ReadingIssue?
+        var usesReadingDetails: Bool { readingIssue != nil }
+        var compactIssue: String? {
+            guard let readingIssue, resetPresentation?.phase != .elapsed else { return nil }
+            return readingIssue == .stale ? "已过期" : notices.first?.shortText ?? "未更新"
+        }
 
         var divisions: Int { QuotaOverview.divisions(for: windowDuration) }
         var resetDisplayText: String { resetPresentation?.text ?? resetText }
@@ -2901,6 +2967,7 @@ struct UsagePanelModel: Equatable {
         var models: [TokenModel]
     }
     struct TokenSection: Equatable {
+        var readFailed = false
         var title: String
         var accent: PanelAccent
         var buckets: [TokenBucket]
@@ -2922,11 +2989,12 @@ struct UsagePanelModel: Equatable {
     }
     struct BriefComparison: Equatable {
         var label: String        // 较昨日 / 较前 7 天
-        var text: String         // +17.7% / −3.3% / 持平 / 新增 / 数据不足
+        var text: String         // +17.7% / −3.3% / 持平 / 新增 / —（数据不足）
         var direction: ComparisonDirection
         var detail: String       // 具体日期区间与公式（悬停 / VoiceOver）
     }
     struct BriefSection: Equatable {
+        var readFailed = false
         var days: [BriefDay]
         var day: BriefComparison
         var week: BriefComparison
@@ -2945,6 +3013,7 @@ struct UsagePanelModel: Equatable {
         var supplementalDetail: String { "\(status) · \(exactTotal) Token\n\(breakdown)" }
     }
     struct ToolsSection: Equatable {
+        var readFailed = false
         var scanComplete = true
         var periods: [[ToolRow]] // [今日, 近 7 天, 近 30 天]
         var notices: [Notice]
@@ -2973,6 +3042,7 @@ struct UsagePanelModel: Equatable {
         var sources: [CacheSourceRow]
     }
     struct CacheSection: Equatable {
+        var readFailed = false
         var scanComplete = true
         var periods: [CachePeriodRows] // [今日, 近 7 天, 近 30 天]；每段「整体」行恒置顶
         /// 由各源快照对预计算三窗口行（v2 来源行结构）。分母复用现有聚合的各模型窗口 input
@@ -3156,43 +3226,28 @@ extension UsagePanelModel {
         return display
     }
 
-    var refreshFailures: [String] {
-        func errors(_ notices: [Notice]) -> [String] { notices.filter { $0.level == .error }.map(\.text) }
-        var rows = (loginRequired ? [] : quotas).flatMap { quota in errors(quota.notices).map { "\(quota.title) · \($0)" } }
-        rows += errors(notices)
-        rows += errors(usage.notices).map { "本机用量 · \($0)" }
-        rows += errors(brief.notices).map { "每日趋势 · 本机 · \($0)" }
-        rows += errors(tools.notices).map { "工具明细 · \($0)" }
-        var unique: [String] = []
-        for row in rows where !unique.contains(row) { unique.append(row) }
-        return unique
+    /// 保留原始异常用于刷新判定和辅助功能。相同原因、相同成功时间的多个窗口只列一行。
+    var readingDetails: [String] {
+        var groups: [(titles: [String], text: String)] = []
+        for quota in quotas where !loginRequired && quota.usesReadingDetails {
+            for item in quota.notices {
+                if let i = groups.firstIndex(where: { $0.text == item.text }) {
+                    if !groups[i].titles.contains(quota.title) { groups[i].titles.append(quota.title) }
+                } else {
+                    groups.append(([quota.title], item.text))
+                }
+            }
+        }
+        let quotaDetails = groups.map { $0.titles.joined(separator: "、") + " · " + $0.text }
+        return quotaDetails + (usage.readFailed ? usage.notices.map(\.text) : [])
     }
 
-    func summarizingFailures() -> Self {
-        var display = self
-        func compact(_ notices: [Notice]) -> [Notice] {
-            guard notices.contains(where: { $0.level == .error }) else { return notices }
-            var kept = notices.filter { $0.level != .error }
-            if !kept.contains(where: { $0.level == .warning }) {
-                kept.append(Notice(text: "未更新", level: .warning))
-            }
-            return kept
+    // 失败回执依据原始读数，不能因为原因从卡片移进详情就误报刷新成功。
+    var hasRefreshFailure: Bool {
+        if usage.readFailed || (!loginRequired && quotas.contains(where: { $0.notices.contains { $0.level == .error } })) {
+            return true
         }
-        display.quotas = quotas.map { value in
-            var copy = value
-            if let shortText = value.notices.first(where: { $0.level == .error })?.shortText,
-               !value.notices.contains(where: { $0.level == .warning }) {
-                copy.notices = [Notice(text: shortText, level: .warning, shortText: shortText)]
-            } else {
-                copy.notices = compact(value.notices)
-            }
-            return copy
-        }
-        display.usage.notices = compact(usage.notices)
-        display.brief.notices = compact(brief.notices)
-        display.tools.notices = compact(tools.notices)
-        display.notices = compact(notices)
-        return display
+        return [usage.notices, brief.notices, tools.notices, notices].contains { $0.contains { $0.level == .error } }
     }
 
     static func refreshWindows(_ quotas: [Quota]) -> [KimiPanelRefreshResult.Window] {
@@ -3206,7 +3261,7 @@ extension UsagePanelModel {
     }
 
     func refreshResult(from before: [Quota]) -> KimiPanelRefreshResult? {
-        guard refreshFailures.isEmpty else { return nil }
+        guard !hasRefreshFailure else { return nil }
         return KimiPanelRefreshResult.comparing(Self.refreshWindows(before), Self.refreshWindows(quotas), format: Fmt.quotaPct)
     }
 }
@@ -3979,11 +4034,11 @@ final class QuotaWindowView: NSView {
         main.setCustomSpacing(2, after: remainingLabel)
         main.setCustomSpacing(0, after: spacer)
         let approaching = model.resetPresentation?.phase == .approaching
-        let issue = model.notices.first(where: { $0.level == .warning })?.shortText
+        let issue = model.compactIssue ?? model.notices.first(where: { $0.level == .warning })?.shortText
         let normalTint: NSColor = approaching ? PanelAccent.codex.color : .secondaryLabelColor
         let reset = PanelUI.label(issue ?? model.resetDisplayText, size: issue == nil ? 12 : 11,
             weight: approaching ? .semibold : .regular,
-            color: issue == nil ? normalTint : RemainingColorTier.orange.color(),
+            color: issue == nil ? normalTint : (model.usesReadingDetails ? .secondaryLabelColor : RemainingColorTier.orange.color()),
             wrapping: false, monospacedDigits: true)
         resetLabel = reset
         reset.identifier = NSUserInterfaceItemIdentifier("quotaReset-\(model.title)")
@@ -4042,7 +4097,7 @@ final class QuotaWindowView: NSView {
                 .compactMap { $0 }.joined(separator: "；")
             progress.setAccessibilityValue(spoken)
         }
-        if issue == nil {
+        if issue == nil && !model.usesReadingDetails {
             for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
         }
         addSubview(root)
@@ -4186,14 +4241,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private var moonPinned: String?
     private var classicPosition: KimiPanelReadingPosition?
     fileprivate var usesMoon: Bool { design == .moon }
-    private var showingMoonContent: Bool {
-        usesMoon && !showingCardSettings && updateConfirmation == nil
-    }
+    // 下载或安装仅添加进度行，仍可按需查看本页的读取详情。
+    fileprivate var showingMainPage: Bool { !showingCardSettings && updateConfirmation == nil }
+    private var showingMoonContent: Bool { usesMoon && showingMainPage }
     fileprivate var showingMoonSummary: Bool { showingMoonContent && (!moonDetails || presentedByHover) }
-    /// 额度不可见且无错误详情入口时，底栏仍是查看 5 小时失败原因的入口。
     fileprivate var showsMoonFailureDetails: Bool {
-        guard showingMoonContent else { return false }
-        return displayedFailures.count > 1 || (visiblePanelCards.contains(.quota) && model?.quotaPlaceholder == nil)
+        showingMoonContent && visiblePanelCards.contains(.quota) && model?.quotaPlaceholder == nil
     }
     fileprivate var canToggleMoonDetails: Bool {
         // 明细中隐藏最后一张卡后，仍能返回概览。
@@ -4215,8 +4268,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     }
     private var savedPosition: KimiPanelReadingPosition?
     private var returnPosition: KimiPanelReadingPosition?
-    private var displayedFailures: [String] = []
-    private var showingFailures = false
+    fileprivate private(set) var showingFailures = false
+    private var positionBeforeDetails: KimiPanelReadingPosition?
     private var initialQuotas: [UsagePanelModel.Quota]?
     private var refreshReceipt: KimiPanelRefreshResult?
     private var pendingHighlights: [String] = []
@@ -4413,8 +4466,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     }
 
     private func presentation(_ raw: UsagePanelModel) -> UsagePanelModel {
-        let visible = presentedByHover && hideAccountOnHover ? raw.hidingAccountInfo() : raw
-        return visible.refreshFailures.count > 1 ? visible.summarizingFailures() : visible
+        presentedByHover && hideAccountOnHover ? raw.hidingAccountInfo() : raw
     }
 
     fileprivate func invalidateRefreshFeedback() {
@@ -4427,7 +4479,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     private func updateRefreshFeedback(previous: UsagePanelModel?, next: UsagePanelModel) {
         guard isOpen else { return }
-        if !next.refreshFailures.isEmpty && !next.refreshInFlight { invalidateRefreshFeedback() }
+        if next.hasRefreshFailure && !next.refreshInFlight { invalidateRefreshFeedback() }
         if next.refreshInFlight && previous?.refreshInFlight != true {
             invalidateRefreshFeedback()
             initialQuotas = previous?.quotas
@@ -4436,7 +4488,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         defer { initialQuotas = nil }
         guard let before = initialQuotas, let result = next.refreshResult(from: before) else { return }
         refreshReceipt = result
-        if !showingCardSettings && updateConfirmation == nil { pendingHighlights = result.changedWindows }
+        if showingMainPage { pendingHighlights = result.changedWindows }
         let dismissal = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.refreshReceipt = nil
@@ -4463,8 +4515,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             installChrome(model: visible)
             return
         }
-        if panelIsOpen, renderedModel == visible, previous?.refreshFailures == model.refreshFailures,
-           previous?.refreshInFlight == model.refreshInFlight { return }
+        if panelIsOpen, renderedModel == visible, previous?.refreshInFlight == model.refreshInFlight { return }
         if panelIsOpen {
             guard !layoutScheduled else { return }
             layoutScheduled = true
@@ -4645,8 +4696,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private func rebuildContent(reusingStableCards: Bool = false, replacing changedCard: KimiPanelCardID? = nil) {
         guard let raw = model else { return }
         let model = presentation(raw)
-        displayedFailures = raw.refreshFailures
-        if displayedFailures.count < 2 { showingFailures = false }
+        if raw.readingDetails.isEmpty { showingFailures = false }
         let oldCards = renderedCards
         let oldModel = renderedModel
         let oldLayout = renderedLayout
@@ -4654,15 +4704,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         if let pinned = moonPinned, !model.quotas.contains(where: { $0.title == pinned && $0.comparison != nil }) {
             moonPinned = nil
         }
-        // 被概览收起的本机卡片仍应能报告单项读取失败，含从正常刷新进入失败的那一帧。
-        let summaryError = showingMoonSummary && displayedFailures.count == 1
-            && (raw.usage.notices + raw.tools.notices).contains(where: { $0.level == .error })
-            ? displayedFailures.first : nil
-        let lunarFirst = usesMoon && visibleCards.first == .quota && model.quotaPlaceholder == nil
-            && !showingCardSettings && updateConfirmation == nil && model.updateItem == nil
-            && !UpdateProgressController.shared.isActive && displayedFailures.count < 2
-        let side: CGFloat = usesMoon && visibleCards.contains(.quota) && model.quotaPlaceholder == nil
-            && !showingCardSettings && updateConfirmation == nil ? 0 : 16
+        let lunarFirst = showingMoonContent && visibleCards.first == .quota && model.quotaPlaceholder == nil
+            && model.updateItem == nil && !UpdateProgressController.shared.isActive && !showingFailures
+        let side: CGFloat = showingMoonContent && visibleCards.contains(.quota) && model.quotaPlaceholder == nil ? 0 : 16
         let grouped = continuousDetails && !visibleCards.isEmpty
         stack.edgeInsets = NSEdgeInsets(top: lunarFirst ? 0 : 12, left: side,
             bottom: grouped || showingMoonSummary ? 0 : 12, right: side)
@@ -4671,9 +4715,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         // 正常轮询只替换变化的卡。未变的图表不离开 window，保留焦点、tracking 和临时选择。
         if reusingStableCards, let oldModel, !model.scanningLocalUsage, !oldModel.scanningLocalUsage,
            let oldLayout, oldLayout.visibleOrder(moon: usesMoon) == panelLayout.visibleOrder(moon: usesMoon),
-           !showingCardSettings,
-           updateConfirmation == nil, !UpdateProgressController.shared.isActive,
-           model.updateItem == nil, model.notices.isEmpty, displayedFailures.count < 2, summaryError == nil,
+           showingMainPage, !UpdateProgressController.shared.isActive, !showingFailures,
+           model.updateItem == nil, model.notices.isEmpty,
            !oldCards.isEmpty, stack.arrangedSubviews.count == oldCards.count,
            visibleCards.count == oldCards.count, visibleCards.allSatisfy({ oldCards[$0] != nil }) {
             for (index, id) in visibleCards.enumerated()
@@ -4710,8 +4753,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             button.heightAnchor.constraint(equalToConstant: 30).isActive = true
             addContentRow(button)
         }
-        if displayedFailures.count > 1 && !showingCardSettings && updateConfirmation == nil {
-            addContentRow(makeFailureSummary())
+        if showingFailures && showingMainPage {
+            let details = PanelUI.stack(spacing: 5)
+            PanelUI.addFullWidth(PanelUI.label("读取详情", size: 12, weight: .medium), to: details)
+            for reason in model.readingDetails {
+                PanelUI.addFullWidth(PanelUI.label(reason, size: 11, color: .secondaryLabelColor), to: details)
+            }
+            addContentRow(PanelCardView(containing: details))
         }
         if showingCardSettings {
             addContentRow(PanelCardView(containing: makeCardSettingsEditor()))
@@ -4744,9 +4792,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }
         }
         for notice in PanelUI.notices(model.notices) { addContentRow(notice) }
-        if let error = summaryError {
-            addContentRow(PanelUI.label(error, size: 11, color: .systemRed))
-        }
         // 紧邻分区共用一条分隔线；非数据行（更新、扫描、失败提示）仍需单独留白。
         if grouped {
             for row in stack.arrangedSubviews where !(row is MoonDetailSection || row is MoonQuotaSection) {
@@ -4758,32 +4803,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         stack.needsLayout = true
     }
 
-    private func makeFailureSummary() -> NSView {
-        let root = PanelUI.stack(spacing: 5)
-        let title = showingFailures ? "收起详情" : "查看详情"
-        let heading = model?.quotaPlaceholder != nil && model?.loginRequired == false
-            && model?.quotas.allSatisfy({ !$0.notices.isEmpty }) == true ? "额度未更新" : "部分数据未更新"
-        let item = NSMenuItem(title: "\(heading) · \(title)", action: #selector(toggleFailureDetails), keyEquivalent: "")
-        item.target = self
-        if !usesMoon { item.toolTip = displayedFailures.joined(separator: "\n") }
-        let button = makeActionButton(item, .accentSubtle)
-        button.identifier = NSUserInterfaceItemIdentifier("failureDetails")
-        button.setAccessibilityExpanded(showingFailures)
-        button.setAccessibilityLabel(item.title)
-        PanelUI.addFullWidth(button, to: root)
-        if showingFailures {
-            for reason in displayedFailures {
-                PanelUI.addFullWidth(PanelUI.label(reason, size: 11, color: .secondaryLabelColor), to: root)
-            }
-        }
-        return root
-    }
-
-    @objc private func toggleFailureDetails() {
+    @objc fileprivate func toggleFailureDetails() {
+        guard showingMainPage, model?.readingDetails.isEmpty == false else { return }
+        if !showingFailures { positionBeforeDetails = readingPosition() }
         showingFailures.toggle()
         refreshPanelLayout()
-        scroll(to: 0)
-        let control = allDescendants(stack).first { $0.identifier?.rawValue == "failureDetails" }
+        if showingFailures { scroll(to: 0) }
+        let control = allDescendants(footerContainer).first { $0.identifier?.rawValue == "failureDetails" }
         control?.window?.makeFirstResponder(control)
     }
 
@@ -4956,7 +4982,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             if secondaryPage {
                 scroll(to: 0)
             } else {
-                restore(returnPosition ?? reading)
+                let previous = showingFailures ? nil : positionBeforeDetails
+                restore(previous ?? returnPosition ?? reading)
+                if !showingFailures { positionBeforeDetails = nil }
                 returnPosition = nil
             }
         }
@@ -5019,7 +5047,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         moonPinned = nil
         quotaBrowser.reset()
         quotaHistoryRecordIDs = []
-        if model != nil && !showingCardSettings && updateConfirmation == nil { refreshPanelLayout() }
+        if model != nil && showingMainPage { refreshPanelLayout() }
     }
 
     /// 测试断言用：当前浏览状态（页锚点、固定选择、浏览窗口）。
@@ -5225,18 +5253,165 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
     }
 
+    /// 用实际控件检查读取详情、非目标提示、原有更新横幅和版本按钮，仅读取内存预览模型。
+    func verifyNoticesForPreview() -> Bool {
+        guard previewSuppressesPersistence, isOpen, let original = model else { return false }
+        func fail(_ reason: String) -> Bool {
+            fputs("KimiUsage notice test: \(reason)\n", stderr)
+            return false
+        }
+        func detailButtons() -> [NSButton] {
+            allDescendants(footerContainer).compactMap { $0 as? NSButton }
+                .filter { $0.identifier?.rawValue == "failureDetails" }
+        }
+        func labels() -> [String] {
+            allDescendants(stack).compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        func render(_ next: UsagePanelModel) {
+            update(model: next, panelIsOpen: false)
+            refreshPanelLayout(reusingStableCards: true)
+        }
+        func progressIsConsistent() -> Bool {
+            stack.arrangedSubviews.filter { $0 is UpdateProgressRowView }.count ==
+                (UpdateProgressController.shared.isActive ? 1 : 0)
+        }
+        func lastUpdateFits() -> Bool {
+            contentController.view.layoutSubtreeIfNeeded()
+            guard let time = allDescendants(footerContainer).first(where: {
+                $0.identifier?.rawValue == "PanelRole.footer.updatedAt"
+            }) as? NSTextField else { return false }
+            return time.stringValue.isEmpty || time.frame.width + 1 >= time.intrinsicContentSize.width
+        }
+        let messages = original.readingDetails
+        guard progressIsConsistent() else { return fail("missing or duplicate update progress") }
+        let args = CommandLine.arguments
+        if !messages.isEmpty {
+            guard lastUpdateFits() else { return fail("last update clipped") }
+            var busy = original
+            busy.refreshInFlight = true
+            busy.refreshBusyVisible = true
+            installChrome(model: busy)
+            guard lastUpdateFits() else { return fail("last update clipped during refresh") }
+            installChrome(model: original)
+        }
+        contentController.view.layoutSubtreeIfNeeded()
+        let updated = allDescendants(footerContainer).first {
+            $0.identifier?.rawValue == "PanelRole.footer.updatedAt"
+        } as? NSTextField
+        if original.loginRequired {
+            guard updated?.stringValue == "未登录" else { return fail("login footer changed") }
+        } else if messages.isEmpty {
+            let expected = original.fiveHourErrorLine != nil ? "5 小时未更新"
+                : original.quotaLastOKText.isEmpty ? "—" : "5 小时额度 \(original.quotaLastOKText) 更新"
+            guard updated?.stringValue == expected else { return fail("ordinary footer changed") }
+        }
+        if args.contains("--visual-preview-transient") || args.contains("--visual-preview-states")
+            || args.contains("--visual-preview-partial") || args.contains("--visual-preview-zcode-failure") {
+            guard !messages.isEmpty else { return fail("missing reading details") }
+        } else if !args.contains("--visual-preview-unavailable") && !args.contains("--visual-preview-long") {
+            guard messages.isEmpty else { return fail("unrelated notice was moved into reading details") }
+        }
+        guard !showingFailures, messages.allSatisfy({ !labels().contains($0) }),
+              !labels().contains("读取详情"), detailButtons().count == (messages.isEmpty ? 0 : 1) else {
+            return fail("initial details leaked or indicator count wrong")
+        }
+        let available = args.contains("--visual-preview-update-available")
+        let active = UpdateProgressController.shared.isActive
+        let banners = stack.arrangedSubviews.compactMap { $0 as? PanelActionButton }
+            .filter { $0.menuItem?.title == "⬆ 新版本可用，点击更新" }
+        guard banners.count == (available && !active ? 1 : 0),
+              let version = (allDescendants(headerContainer) + allDescendants(footerContainer))
+                .first(where: { $0.identifier?.rawValue.hasSuffix(".version") == true }) as? NSButton,
+              let dot = version.subviews.first(where: { $0 is PanelAccentDotView }),
+              dot.isHidden == !available else { return fail("original update banner or version dot changed") }
+        var checks = 0
+        onCheckUpdate = { checks += 1 }
+        version.performClick(nil)
+        guard checks == 1, updateConfirmation == nil else { return fail("version must still check for updates") }
+        if visiblePanelCards.contains(.history),
+           args.contains("--visual-preview-quota-save-failed") || args.contains("--visual-preview-quota-load-failed") {
+            let wasExpanded = historyExpanded
+            if !wasExpanded { toggleHistory() }
+            if args.contains("--visual-preview-quota-save-failed") {
+                guard labels().filter({ $0.contains("历史未保存") }) == ["历史未保存，当前记录仅在本次运行中可见"]
+                    else { return fail("duplicate or missing save warning") }
+            } else {
+                guard labels().contains("历史记录读取失败"), !usesMoon || labels().contains("历史读取失败")
+                    else { return fail("history read failure changed") }
+            }
+            toggleHistory()
+            let summary = args.contains("--visual-preview-quota-save-failed") ? "历史未保存" : "历史读取失败"
+            guard labels().contains(summary) else { return fail("history failure missing from collapsed card") }
+            if wasExpanded { toggleHistory() }
+        }
+        if original.loginRequired {
+            guard messages == (original.usage.readFailed ? original.usage.notices.map(\.text) : []) else { return fail("login repeated as a quota failure") }
+        } else if CommandLine.arguments.contains("--visual-preview-unavailable"),
+                  original.usage.notices.isEmpty, messages.count != 1 {
+            return fail("identical quota failures should share one explanation")
+        }
+        if original.usage.readFailed, original.refreshResult(from: original.quotas) != nil {
+            return fail("incomplete scan generated a success receipt")
+        }
+        guard !messages.isEmpty else { return true }
+        guard let button = detailButtons().first, button.image != nil, button.frame.width >= 20,
+              button.accessibilityHelp() == messages.joined(separator: "\n") else { return fail("inaccessible details") }
+        if CommandLine.arguments.contains("--visual-preview-scroll-end"), !scrollToEndForPreview() {
+            return fail("expected a scrollable set of cards")
+        }
+        let priorOffset = readingOffsetForTest
+        button.performClick(nil)
+        guard progressIsConsistent(), showingFailures, detailButtons().first?.accessibilityLabel() == "收起读取详情",
+              messages.allSatisfy({ text in labels().filter { $0 == text }.count == 1 }) else {
+            return fail("detail click lost or duplicated diagnostics")
+        }
+        detailButtons().first?.performClick(nil)
+        guard !showingFailures, !labels().contains("读取详情"), abs(priorOffset - readingOffsetForTest) < 1 else {
+            return fail("detail collapse did not restore position")
+        }
+        detailButtons().first?.performClick(nil)
+        guard let window = keyWindowForPreview(),
+              let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                  windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+                  charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { return fail("Escape event") }
+        NSApp.sendEvent(escape)
+        guard isOpen, !showingFailures else { return fail("Escape must close only the reading details") }
+        detailButtons().first?.performClick(nil)
+        var restored = original
+        restored.usage.notices = []
+        restored.usage.readFailed = false
+        restored.fiveHourErrorLine = nil
+        restored.quotas = original.quotas.map { var q = $0; q.notices = []; q.readingIssue = nil; return q }
+        render(restored)
+        guard !showingFailures, detailButtons().isEmpty, !labels().contains("读取详情"),
+              abs(priorOffset - readingOffsetForTest) < 1 else {
+            return fail("recovery retained details")
+        }
+        render(original)
+        guard !showingFailures, detailButtons().count == 1 && !labels().contains("读取详情") else {
+            return fail("recurrence opened details automatically")
+        }
+        return true
+    }
+
     // Verify independent disclosure and retained error notices using the real view tree.
     func verifyPreviewInteractions(expectScroll: Bool) -> Bool {
         func labels(_ view: NSView) -> [String] {
             (view as? NSTextField).map { [$0.stringValue] } ?? []
                 + view.subviews.flatMap { labels($0) }
         }
+        // 全卡片交互测试从月相固定概览进入明细。概览本身另由 moon-test 和 notice-test 覆盖。
+        if showingMoonSummary { toggleMoonDetails() }
         guard isOpen, usageExpanded, briefExpanded else {
             fputs("KimiUsage visual test: missing panel or initial expanded cards\n", stderr); return false
         }
         if toolsExpanded, model?.tools.periods.first?.isEmpty == false {
             contentController.view.layoutSubtreeIfNeeded()
             let toolLabels = allViews(stack).compactMap { $0 as? NSTextField }
+            guard toolLabels.contains(where: { $0.stringValue.hasPrefix("Power Tools 仅统计直连 API") }) else {
+                fputs("KimiUsage visual test: original Power Tools explanation missing\n", stderr)
+                return false
+            }
             for name in ["Power Tools", "Godwit", "Nowledge Mem"] {
                 guard let field = toolLabels.first(where: { $0.stringValue == name }),
                       field.frame.width + 1 >= field.intrinsicContentSize.width,
@@ -5273,22 +5448,19 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             print("KimiUsage nonzero scroll: before=\(oldOrigin.y) refresh=\(refreshedOrigin.y) expand=\(expandedOrigin.y) collapse=\(collapsedOrigin.y)")
         }
         guard let model = model else { return false }
-        let expectedErrors = model.usage.notices
-            .map { $0.text }.filter { $0.contains("统计失败") }
+        let expectedErrors = model.usage.notices.filter { $0.level == .error }.map(\.text)
         let requiresErrors = CommandLine.arguments.contains("--visual-preview-states") || CommandLine.arguments.contains("--visual-preview-long")
         guard !requiresErrors || expectedErrors.count == 2 else {
             fputs("KimiUsage visual test: expected two fixture usage errors, got \(expectedErrors.count)\n", stderr); return false
         }
-        if requiresErrors {
-            guard let summary = allDescendants(stack).first(where: { $0.identifier?.rawValue == "failureDetails" }),
-                  summary.accessibilityLabel() == "部分数据未更新 · 查看详情",
-                  (summary.toolTip == nil) == usesMoon,
-                  !labels(stack).contains(where: { $0.contains("统计失败") }) else { return false }
-            toggleFailureDetails()
+        if !expectedErrors.isEmpty {
+            guard let button = allDescendants(footerContainer).first(where: { $0.identifier?.rawValue == "failureDetails" }) as? NSButton,
+                  button.accessibilityLabel() == "查看读取详情", button.toolTip != nil,
+                  !labels(stack).contains(where: { expectedErrors.contains($0) }) else { return false }
+            button.performClick(nil)
         }
         func verifyErrors(_ stage: String) -> Bool {
-            let actual = labels(stack).filter { $0.contains("统计失败") }
-                .map { $0.replacingOccurrences(of: "本机用量 · ", with: "") }
+            let actual = labels(stack).filter { expectedErrors.contains($0) }
             guard actual.sorted() == expectedErrors.sorted() else {
                 fputs("KimiUsage visual test: \(stage) notices expected=\(expectedErrors), actual=\(actual)\n", stderr); return false
             }
@@ -5308,7 +5480,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         toggleUsage()
         guard !usageExpanded, briefExpanded, verifyErrors("first collapse"),
               let todayTotal = model.usage.buckets.first?.total,
-              labels(stack).contains("今日 · \(todayTotal)") else {
+              labels(stack).contains((model.usage.readFailed ? "今日已读" : "今日") + " · " + todayTotal) else {
             fputs("KimiUsage visual test: first collapse state or notices\n", stderr); return false
         }
         toggleBrief()
@@ -5340,7 +5512,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         toggleTools()
         guard !toolsExpanded, headingButton(axLabel: "工具明细周期：今日") == nil,
-              labels(stack).contains(model.tools.scanComplete ? "今日 · \(leader.name) \(leader.shareText)" : "今日 · 统计不完整") else {
+              let toolHeader = headingButton(axLabel: "展开工具明细")?.superview,
+              labels(toolHeader).contains(model.tools.scanComplete ? "今日 · \(leader.name) \(leader.shareText)" : "今日") else {
             fputs("KimiUsage visual test: tool summary or collapsed period controls incorrect\n", stderr); return false
         }
         toggleTools()
@@ -5412,7 +5585,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard !cacheExpanded, cacheOverallGone, cacheSourceRows().isEmpty,
               headingButton(axLabel: "展开缓存命中") != nil,
               headingButton(axLabel: "缓存命中周期：7 天") == nil,
-              labels(stack).contains(model.cache.scanComplete ? "7 天 · 97%" : "7 天 · 统计不完整") else {
+              let cacheHeader = headingButton(axLabel: "展开缓存命中")?.superview,
+              labels(cacheHeader).contains(model.cache.scanComplete ? "7 天 · 97%" : "7 天") else {
             fputs("KimiUsage visual test: cache card collapse must hide details but retain its header\n", stderr); return false
         }
         headingButton(axLabel: "展开缓存命中")?.performClick(nil)
@@ -6708,6 +6882,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         // 大屏上默认六卡可能无需滚动；交互回归显式制造滚动区，不依赖当前显示器高度。
         let constrainedPreview = CommandLine.arguments.contains("--visual-preview-panel-test")
             || (CommandLine.arguments.contains("--visual-preview-test") && CommandLine.arguments.contains("--visual-preview-long"))
+            || (CommandLine.arguments.contains("--visual-preview-notice-test") && CommandLine.arguments.contains("--visual-preview-scroll-end"))
         let maximumHeight = min(max(240, visible.height * 0.85), constrainedPreview ? 540 : .greatestFiniteMagnitude)
         let desiredSize = NSSize(width: panelWidth, height: min(fittingHeight, maximumHeight))
         contentController.preferredContentSize = desiredSize
@@ -6738,6 +6913,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                     if self.currentCardSettingsEditor?.cancelDragIfNeeded() == true { return nil }
                     if self.showingCardSettings { self.finishCardSettings(); return nil }
                     if self.updateConfirmation != nil { self.cancelUpdateConfirmation(); return nil }
+                    if self.showingFailures && self.showingMainPage { self.toggleFailureDetails(); return nil }
                     if self.activeDailyChart?.cancelComparison() == true { return nil }
                     if (self.renderedCards[.quota] as? MoonQuotaSection)?.cancelSelection() == true { return nil }
                     self.close()
@@ -6830,13 +7006,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         return choices
     }
 
-    private var canChangePanelLayout: Bool {
-        !showingCardSettings && updateConfirmation == nil
-    }
-
     @objc private func selectDesign(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let next = KimiPanelDesign(rawValue: raw),
-              next != design, canChangePanelLayout else { return }
+              next != design, showingMainPage else { return }
         if !usesMoon { classicPosition = readingPosition() }
         design = next
         if persistenceEnabled { UserDefaults.standard.set(next.rawValue, forKey: KimiPanelDesign.key) }
@@ -6885,7 +7057,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return item
         }
         let designItem = row(designName, design.title, makeDesignMenu())
-        designItem.isEnabled = canChangePanelLayout
+        designItem.isEnabled = showingMainPage
         menu.addItem(designItem)
         menu.addItem(row(backgroundName, supportedBackgroundStyle.menuTitle, makeBackgroundStyleMenu()))
     }
@@ -6907,7 +7079,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
         addGroupHeader("外观与布局")
         addStyleItems(to: menu)
-        addAction("卡片显示与排序…", #selector(showCardSettings)).isEnabled = canChangePanelLayout
+        addAction("卡片显示与排序…", #selector(showCardSettings)).isEnabled = showingMainPage
 
         menu.addItem(NSMenuItem.separator())
         addGroupHeader("通用设置")
@@ -7007,13 +7179,14 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     func close() { popover.performClose(nil) }
 
     func popoverDidClose(_ notification: Notification) {
-        if !presentedByHover { savedPosition = returnPosition ?? readingPosition() }
+        if !presentedByHover { savedPosition = positionBeforeDetails ?? returnPosition ?? readingPosition() }
         returnPosition = nil
         removeMonitors()
         updateConfirmation = nil
         showingCardSettings = false   // 关闭面板退出设置页，但保留已修改布局（GLM 同款）
         currentCardSettingsEditor = nil
         showingFailures = false
+        positionBeforeDetails = nil
         invalidateRefreshFeedback()
         needsRebuild = true
         presentedByHover = false
@@ -7149,11 +7322,15 @@ private final class TokenSectionView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let root = PanelUI.stack(spacing: moonDetails ? 2 : 3)
-        let summary = model.buckets.first.flatMap { bucket in
-            bucket.total == "--" ? nil : "\(bucket.summaryLabel) · \(bucket.total)"
+        let partial = model.readFailed
+        let summary = model.buckets.first.flatMap { bucket -> String? in
+            guard bucket.total != "--" else { return nil }
+            return (partial ? "今日已读" : bucket.summaryLabel) + " · " + bucket.total
         }
+        let scope = partial && summary != nil
+            ? PanelUI.label("部分记录", size: 11, color: .secondaryLabelColor, wrapping: false) : nil
         let header = KimiSectionHeading.make(title: model.title, icon: model.accent.symbol, expanded: expanded,
-                                             target: target, action: action,
+                                             target: target, action: action, accessory: scope,
                                              summary: moonDetails && expanded ? "Token" : summary,
                                              moonDetails: moonDetails)
         PanelUI.addFullWidth(header, to: root)
@@ -7176,10 +7353,12 @@ private final class TokenSectionView: NSView {
                     }
                 }
             }
-        } else if expanded && model.notices.isEmpty {
+        } else if expanded && (partial || model.notices.isEmpty) {
             PanelUI.addFullWidth(PanelUI.label("暂未读取本机用量", size: 11, color: .secondaryLabelColor), to: root)
         }
-        for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
+        if !partial {
+            for notice in PanelUI.notices(model.notices) { PanelUI.addFullWidth(notice, to: root) }
+        }
         addSubview(root)
         PanelUI.pin(root, to: self)
     }
@@ -7442,7 +7621,7 @@ private final class DailyBriefSectionView: NSView {
         // 概览保留日期轴和缺失读数，未覆盖的日期不画零值柱。
         let showChart = expanded && (!values.isEmpty || (compact && !model.days.isEmpty))
         let topReadout = (compact || seaLead) && showChart
-        rangeText = complete ? "近 30 天" : values.isEmpty ? "数据不足" : "统计不完整"
+        rangeText = complete ? "近 30 天" : values.isEmpty ? "数据不足" : (model.readFailed ? "部分记录" : "统计不完整")
         dateLabel = PanelUI.label("", size: topReadout ? 13 : 10, weight: topReadout ? .medium : .regular,
                                   color: topReadout ? .labelColor : .secondaryLabelColor, wrapping: false,
                                   monospacedDigits: true)
@@ -7466,7 +7645,7 @@ private final class DailyBriefSectionView: NSView {
         if topReadout {
             // 概览和首个明细区共用读数与坐标；展开时只在行尾追加折叠控件。
             root.edgeInsets = NSEdgeInsets(top: 13, left: 0, bottom: 0, right: 0)
-            let readout = makeTopReadout(showRange: complete || values.isEmpty)
+            let readout = makeTopReadout(showRange: complete || values.isEmpty, readFailed: model.readFailed)
             let header = compact ? readout : KimiSectionHeading.make(title: KimiPanelCardID.brief.title,
                 icon: "chart.bar.fill", expanded: true, target: target, action: action,
                 moonDetails: true, leadingContent: readout)
@@ -7579,14 +7758,14 @@ private final class DailyBriefSectionView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func makeTopReadout(showRange: Bool) -> NSStackView {
+    private func makeTopReadout(showRange: Bool, readFailed: Bool) -> NSStackView {
         let row = PanelUI.stack(orientation: .horizontal, alignment: .firstBaseline, spacing: 5)
         row.identifier = NSUserInterfaceItemIdentifier("kimi-moon-daily-reading")
         row.heightAnchor.constraint(equalToConstant: 26).isActive = true
         row.setHuggingPriority(.init(1), for: .horizontal)
         dateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         unitLabel.font = .systemFont(ofSize: 11)
-        let scope = PanelUI.label(showRange ? "本机 · 近 30 天" : "统计不完整",
+        let scope = PanelUI.label(showRange ? "本机 · 近 30 天" : (readFailed ? "本机 · 部分记录" : "统计不完整"),
                                   size: 11.5, color: .secondaryLabelColor, wrapping: false)
         scope.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         scope.allowsExpansionToolTips = true
@@ -7732,7 +7911,7 @@ private final class ToolBreakdownView: NSView {
         let root = PanelUI.stack(spacing: 5)
         let rows = model.periods.indices.contains(periodIndex) ? model.periods[periodIndex] : []
         let summary = model.scanComplete
-            ? rows.first.map { "\($0.name) \($0.shareText)" } ?? "暂无用量" : "统计不完整"
+            ? rows.first.map { "\($0.name) \($0.shareText)" } ?? "暂无用量" : (model.readFailed ? "" : "统计不完整")
         // share 与同一周期的用量成正比。只在数据完整时画摘要，不解析已舍入的总量字符串。
         let preview: MoonSectionPreview? = moonDetails && !expanded && model.scanComplete && !rows.isEmpty
             && rows.allSatisfy { $0.share > 0 && $0.share <= 1 }
@@ -7742,8 +7921,11 @@ private final class ToolBreakdownView: NSView {
             moonDetails: moonDetails, preview: preview)
         PanelUI.addFullWidth(header, to: root)
         if expanded {
-            if rows.isEmpty && model.scanComplete {
-                PanelUI.addFullWidth(PanelUI.label("本周期暂无用量", size: 11, color: .secondaryLabelColor), to: root)
+            if rows.isEmpty && (model.scanComplete || model.readFailed) {
+                let text = model.scanComplete ? "本周期暂无用量" : "暂无可核对的用量"
+                PanelUI.addFullWidth(PanelUI.label(text, size: 11, color: .secondaryLabelColor), to: root)
+            } else if model.readFailed {
+                PanelUI.addFullWidth(PanelUI.label("占比仅按已读记录计算", size: 11, color: .secondaryLabelColor), to: root)
             }
             for (index, row) in rows.enumerated() {
                 let view = ToolRowView(row: row, moonDetails: moonDetails)
@@ -7767,7 +7949,8 @@ final class KimiPeriodSelector: NSStackView {
                         moonDetails: Bool, preview: MoonSectionPreview?) -> NSStackView {
         let selector = expanded ? KimiPeriodSelector(card: card, periodIndex: periodIndex,
             target: target, action: periodAction, moonDetails: moonDetails) : nil
-        let text = names.indices.contains(periodIndex) ? "\(names[periodIndex]) · \(summary)" : nil
+        let text = names.indices.contains(periodIndex)
+            ? names[periodIndex] + (summary.isEmpty ? "" : " · " + summary) : nil
         return KimiSectionHeading.make(title: card.title, icon: icon, expanded: expanded,
             target: target, action: toggleAction, accessory: selector, summary: text,
             moonDetails: moonDetails, preview: preview)
@@ -7888,7 +8071,7 @@ private final class CacheSectionView: NSView {
         let root = PanelUI.stack(spacing: 5)
         let period = model.periods.indices.contains(periodIndex) ? model.periods[periodIndex] : nil
         let summary = model.scanComplete
-            ? period?.overall?.hitText.replacingOccurrences(of: " 命中", with: "") ?? "暂无数据" : "统计不完整"
+            ? period?.overall?.hitText.replacingOccurrences(of: " 命中", with: "") ?? "暂无数据" : (model.readFailed ? "" : "统计不完整")
         let preview: MoonSectionPreview? = moonDetails && !expanded && model.scanComplete
             ? period?.overall?.hitRatio.map { .cache($0) } : nil
         let header = KimiPeriodSelector.heading(.cache, icon: "arrow.triangle.2.circlepath", periodIndex: periodIndex,
@@ -7924,10 +8107,14 @@ private final class CacheSectionView: NSView {
                     }
                 }
                 root.setCustomSpacing(4, after: lastRow)
-            } else if model.scanComplete {
-                PanelUI.addFullWidth(PanelUI.label("本周期暂无缓存数据", size: 11, color: .secondaryLabelColor), to: root)
+                if model.readFailed {
+                    PanelUI.addFullWidth(PanelUI.label("命中率仅含可核对的记录", size: 11, color: .secondaryLabelColor), to: root)
+                }
+            } else if model.scanComplete || model.readFailed {
+                let text = model.scanComplete ? "本周期暂无缓存数据" : "暂无可核对的缓存记录"
+                PanelUI.addFullWidth(PanelUI.label(text, size: 11, color: .secondaryLabelColor), to: root)
             }
-            if !model.scanComplete {
+            if !model.scanComplete && !model.readFailed {
                 PanelUI.addFullWidth(PanelUI.label("本机统计不完整，命中率仅含可核对的记录。", size: 11,
                     color: RemainingColorTier.orange.color()), to: root)
             }
@@ -8333,28 +8520,60 @@ private final class PanelFooterView: NSView {
         meta.addArrangedSubview(PanelUI.spacer())
 
         // 仅显示 5 小时成功时间。月度可能走会员备援，成功时间独立。
+        let details = target.showingMainPage ? model.readingDetails : []
         let updatedAt: NSTextField
         if model.loginRequired {
             updatedAt = PanelUI.label("未登录", size: 11, color: .secondaryLabelColor, wrapping: false)
-        } else if let errorLine = model.fiveHourErrorLine {
+        } else if let errorLine = model.fiveHourErrorLine, details.isEmpty || model.quotas.first?.usesReadingDetails != true {
             updatedAt = PanelUI.label("5 小时未更新", size: 11, color: RemainingColorTier.orange.color(), wrapping: false)
             if !target.showsMoonFailureDetails { updatedAt.toolTip = errorLine }
             else { updatedAt.setAccessibilityHelp(errorLine) }
-        } else if let refreshReceipt {
+        } else if let refreshReceipt, details.isEmpty {
             updatedAt = PanelUI.label(refreshReceipt, size: 11, color: .secondaryLabelColor, wrapping: false)
             updatedAt.setAccessibilityLabel(refreshReceipt)
             updatedAt.setPanelTextHelp(refreshReceipt, moon: target.usesMoon)
             updatedAt.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         } else if !model.quotaLastOKText.isEmpty {
-            updatedAt = PanelUI.label("5 小时额度 \(model.quotaLastOKText) 更新", size: 11, color: .secondaryLabelColor, wrapping: false)
+            let text: String
+            if details.isEmpty { text = "5 小时额度 \(model.quotaLastOKText) 更新" }
+            else if model.refreshBusyVisible { text = "5H \(model.quotaLastOKText)" }
+            else if model.quotas.first?.usesReadingDetails == true { text = "5H 上次 \(model.quotaLastOKText)" }
+            else { text = "5H \(model.quotaLastOKText) 更新" }
+            updatedAt = PanelUI.label(text, size: 11, color: .secondaryLabelColor, wrapping: false)
             let lastUpdate = "5 小时额度最后成功更新于 \(model.quotaLastOKText)"
             updatedAt.setPanelTextHelp(lastUpdate, moon: target.usesMoon)
             updatedAt.setAccessibilityLabel(lastUpdate)
         } else {
-            updatedAt = PanelUI.label("—", size: 11, color: .secondaryLabelColor, wrapping: false)
+            updatedAt = PanelUI.label(details.isEmpty ? "—" : "", size: 11, color: .secondaryLabelColor, wrapping: false)
         }
         updatedAt.identifier = NSUserInterfaceItemIdentifier("PanelRole.footer.updatedAt")
         meta.addArrangedSubview(updatedAt)
+
+        if !details.isEmpty {
+            let expanded = target.showingFailures
+            let button = PanelActionButton()
+            button.identifier = .init("failureDetails")
+            button.target = target
+            button.action = #selector(UsagePanelController.toggleFailureDetails)
+            button.isBordered = false
+            button.title = ""
+            button.image = NSImage(systemSymbolName: expanded ? "xmark.circle" : "exclamationmark.circle",
+                                   accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+            button.imagePosition = .imageOnly
+            button.contentTintColor = KimiPanelMaterial.secondary
+            button.setAccessibilityExpanded(expanded)
+            button.setAccessibilityLabel(expanded ? "收起读取详情" : "查看读取详情")
+            let help = details.joined(separator: "\n")
+            button.setAccessibilityHelp(help)
+            button.toolTip = expanded ? "收起读取详情" : help.count <= 100 ? help : "部分数据未更新，点按查看读取详情"
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 10
+            button.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            meta.setCustomSpacing(1, after: updatedAt)
+            meta.addArrangedSubview(button)
+            meta.setCustomSpacing(3, after: button)
+        }
 
         // 数据刷新胶囊（右一，accentSubtle 13%/hover 22%）：⌘R 快捷键从 item 带过来；
         // 手动刷新立即禁点，超过延迟才显示「刷新中…」；自动轮询不置位。
@@ -8534,7 +8753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                       cache: UsagePanelModel.CacheSection)?
     // status.json 内容指纹（剔除心跳时间）与心跳写盘策略：内容未变时跳过磁盘写与日志，
     // 仅按 60s 心跳降频写一次（渲染每 10s 一次，稳定状态多为重复内容）
-    private var lastStatusContentPayload: String?
+    private var lastStatusContentPayload: Data?
     private var statusWritePolicy = StatusWritePolicy(heartbeatInterval: 60)
     // 月度额度回顾：非预览路径创建生产协调器（root 为 Application Support/KimiUsage/quota-history，
     // writer 复用 AtomicJSONFile）；预览只注入固定内存快照，绝不创建真实历史仓库。
@@ -8554,6 +8773,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastAttemptAt = Date()
     private var lastSlowAttemptAt: Date?
     private var retryAccountOnRead = false
+    // 只有首次自动查询短暂失败且旧余额可信时延后一轮标记，原始异常仍可查看。
+    private var deferFiveHourBadge = false
+    private var deferMonthBadge = false
     private var scanStatistics: () -> TokenAggregator.BothStats = { TokenAggregator.aggregateBothDetailed() }
     // 手动刷新在飞位（底栏「刷新中…」状态源）：手动触发可能先排队等待在飞自动轮询
     // 完成（RefreshGate.queuedManual），在飞窗口跨多个闸门周期，无法从闸门 busy 位直接
@@ -8636,6 +8858,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func reconcileAccount() -> (Credentials?, Bool) {
         guard let cred = CredStore.readSnapshot(at: Fetcher.configPathOverride ?? CredStore.configPath) else {
             retryAccountOnRead = true
+            deferFiveHourBadge = false
+            deferMonthBadge = false
             let message = accountScope.credentials == nil
                 ? "无法读取登录配置，请打开并登录 Kimi 桌面端"
                 : "暂时无法读取登录配置，将自动重试"
@@ -8646,6 +8870,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard accountScope.reconcile(cred) else { return (cred, false) }
         refreshGate.reset()
         usage.clearAccountData()
+        deferFiveHourBadge = false
+        deferMonthBadge = false
         lastFiveHourSuccessAt = nil; lastSevenDaySuccessAt = nil; lastMonthSuccessAt = nil
         lastSlowAttemptAt = nil
         lastStatusContentPayload = nil
@@ -8679,7 +8905,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let includeSlow = changed || (cred != nil && retryAccountOnRead)
             || RefreshSchedule.shouldRunSlow(manual: manual, lastAttempt: lastSlowAttemptAt, now: now)
         if cred != nil && includeSlow { retryAccountOnRead = false }
-        performRefresh(includeSlow: includeSlow, cred: cred, generation: accountScope.generation)
+        performRefresh(includeSlow: includeSlow, manual: manual, cred: cred, generation: accountScope.generation)
     }
 
     /// 请求受理与忙碌提示分离。自动轮询后的排队手动轮共用同一受理状态。
@@ -8712,7 +8938,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // 本轮所有来源都汇合到一份结果；merged 的每个字段（主线程直写与网络回调）
     // 都在同一把 mergeLock 下写，group.leave 前先解锁。
-    private func performRefresh(includeSlow: Bool, cred: Credentials?, generation: Int) {
+    private func performRefresh(includeSlow: Bool, manual: Bool, cred: Credentials?, generation: Int) {
         lastAttemptAt = Date()
         if includeSlow { lastSlowAttemptAt = lastAttemptAt }
         updateUI()
@@ -8758,17 +8984,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mergeLock.lock()
             let round = merged
             mergeLock.unlock()
-            if let five = round.fiveHourUsed {
+            let retry = round.transientCodeFailure && !manual && !self.manualRefreshInFlight
+            self.deferFiveHourBadge = retry && self.usage.fiveHourError == nil
+            // 慢轮若另查会员接口，月度最终可能是登录或周期不一致问题，不能用 Code 网络错误遮住。
+            self.deferMonthBadge = retry && self.usage.monthError == nil && self.usage.monthSource == .code
+                && (!includeSlow || cred?.webToken == nil)
+            // 到达时已过期的窗口不推进成功时间，也不能挤掉尚在有效期内的新周期。
+            if let five = round.fiveHourUsed, let observed = round.codeObservedAt,
+               round.fiveHourError == nil || (self.usage.fiveHourReset ?? .distantPast) <= observed {
                 self.usage.fiveHourUsed = five
                 self.usage.fiveHourReset = round.fiveHourReset
-                self.lastFiveHourSuccessAt = Date()
+                if round.fiveHourError == nil { self.lastFiveHourSuccessAt = observed }
             }
             self.usage.fiveHourError = round.fiveHourError
-            if let seven = round.sevenDayUsed {
+            if let seven = round.sevenDayUsed, let observed = round.codeObservedAt,
+               round.sevenDayError == nil || (self.usage.sevenDayReset ?? .distantPast) <= observed {
                 self.usage.sevenDayUsed = seven
                 self.usage.sevenDayReset = round.sevenDayReset
-                self.usage.sevenDayError = nil
-                self.lastSevenDaySuccessAt = Date()
+                self.usage.sevenDayError = round.sevenDayError
+                if round.sevenDayError == nil { self.lastSevenDaySuccessAt = observed }
             } else if round.sevenDayError == nil && (round.fiveHourUsed != nil || round.monthSource == .code) {
                 // 明确返回新套餐时，旧周窗口连同成功时间一起退场。整次请求失败则保留上次读数。
                 self.usage.sevenDayUsed = nil
@@ -8795,20 +9029,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             group.enter()
-            Fetcher.fetchKimiAccountWithRetry(webToken: token) { name, phone, _ in
-                mutateMerged {
-                    $0.accountName = name
-                    $0.accountPhone = phone
+            Fetcher.fetchKimiAccountWithRetry(webToken: token) { name, phone, error in
+                if error == nil {
+                    mutateMerged {
+                        $0.accountRead = true
+                        $0.accountName = name
+                        $0.accountPhone = phone
+                    }
                 }
                 group.leave()
             }
         } else if includeSlow {
             mutateMerged {
                 $0.applyMonthUsage(UsageData(monthError: "未检测到 Kimi 网页登录态，请打开并登录 Kimi 桌面端"))
-                // 桌面端已登出：显式清空账号行，不再保留旧昵称/手机号
-                // （空串经头部 clean 后等价 nil，同时绕过"缺字段保留旧值"的合并）
-                $0.accountName = ""
-                $0.accountPhone = ""
             }
         }
 
@@ -8854,8 +9087,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 快轮的值与时间戳原样保留。Web 备援成功时间同样取自网络回调。
             if merged.monthSource != .code { self.usage.acceptMonth(merged, includeWeb: true) }
             self.usage.acceptSubscription(merged, signedIn: webToken != nil)
-            self.usage.accountName = merged.accountName ?? self.usage.accountName
-            self.usage.accountPhone = merged.accountPhone ?? self.usage.accountPhone
+            // 失败才保留旧资料。登出或成功缺少字段时清空，避免新昵称搭配旧手机号。
+            if webToken == nil || merged.accountRead {
+                self.usage.accountName = merged.accountName
+                self.usage.accountPhone = merged.accountPhone
+            }
         }
     }
 
@@ -9009,9 +9245,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fiveHourResetElapsed = StackImage.resetElapsed(usage.fiveHourReset, now: now)
         let monthResetElapsed = StackImage.resetElapsed(usage.monthReset, now: now)
         let line1 = StackImage.Line.quota(label: "5H", used: usage.fiveHourUsed,
-            stale: fiveHourStale, reset: usage.fiveHourReset, now: now, error: usage.fiveHourError)
+            stale: fiveHourStale, reset: usage.fiveHourReset, now: now, error: usage.fiveHourError,
+            quietRetry: deferFiveHourBadge)
         let line2 = StackImage.Line.quota(label: "1M", used: usage.monthUsed,
-            stale: monthStale, reset: usage.monthReset, now: now, error: usage.monthError)
+            stale: monthStale, reset: usage.monthReset, now: now, error: usage.monthError,
+            quietRetry: deferMonthBadge)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(appearance)
         barThemeDark = dark
@@ -9116,16 +9354,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             contentInfo["windowVisible"] = false
         }
-        guard let contentData = try? JSONSerialization.data(withJSONObject: contentInfo, options: [.prettyPrinted, .sortedKeys]),
-              let contentPayload = String(data: contentData, encoding: .utf8)
-        else { return }
+        guard let contentPayload = try? StatusWritePolicy.fingerprint(contentInfo) else { return }
         let contentChanged = contentPayload != lastStatusContentPayload
         guard statusWritePolicy.shouldWrite(contentChanged: contentChanged, now: now) else { return }
         var info = contentInfo
         info["lastAttemptAt"] = Fmt.iso8601.string(from: lastAttemptAt)
         guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys]) else { return }
         let dir = NSHomeDirectory() + "/Library/Application Support/KimiUsage"
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         do {
             // 0600 原子写：status.json 含账号昵称/打码手机号等 PII，避免 0644 可被其他本地用户读取与半写状态
             try AtomicJSONFile.replace(data, at: dir + "/status.json", mode: 0o600)
@@ -9149,16 +9384,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             UsagePanelModel.Notice(text: text, level: level)
         }
         func quota(_ title: String, _ used: Double?, _ reset: Date?, _ error: String?, _ last: Date?,
-                   _ stale: Bool, duration: TimeInterval) -> UsagePanelModel.Quota {
+                   _ stale: Bool, duration: TimeInterval, combine: Bool, quietRetry: Bool = false) -> UsagePanelModel.Quota {
             var notices: [UsagePanelModel.Notice] = []
-            if stale { notices.append(notice("⚠ 已过期 · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")", .warning)) }
-            let elapsed = StackImage.resetElapsed(reset, now: now)
-            if let error {
-                let shortText = last.map { "上次成功 \(Fmt.dayTime($0))" } ?? "暂未读取"
-                notices.append(.init(text: "刷新失败：\(error) · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")",
-                                     level: .error, shortText: elapsed ? nil : shortText))
-            }
             let remaining = UsageNumber.remaining(used, reset: reset, now: now)
+            let elapsed = StackImage.resetElapsed(reset, now: now)
+            let transient = quietRetry && !stale && reset != nil && remaining != nil
+            let compact = error != nil && error != QuotaOverview.awaitingReset && (combine || transient)
+            if compact, let error {
+                var parts = stale ? ["已过期", error] : [error]
+                if let last { parts.append("上次成功 " + Fmt.dayTime(last)) }
+                let short = last.map { date in
+                    "上次成功 " + (Calendar.current.isDate(date, inSameDayAs: now) ? Fmt.time(date) : Fmt.dayTime(date))
+                }
+                notices.append(.init(text: parts.joined(separator: " · "), level: .error,
+                    shortText: short ?? "暂未读取"))
+            } else {
+                if stale { notices.append(notice("⚠ 已过期 · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")", .warning)) }
+                if let error {
+                    let shortText = last.map { "上次成功 \(Fmt.dayTime($0))" } ?? "暂未读取"
+                    notices.append(.init(text: "刷新失败：\(error) · 最后成功 \(last.map { Fmt.dayTime($0) } ?? "--")",
+                                         level: .error, shortText: elapsed ? nil : shortText))
+                }
+            }
             // 展示层保留既有钳制语义；匀速参考必须严格拒绝非法 used，不能借钳制伪造 0%/100%。
             let paceRemaining = used.flatMap { value in
                 value.isFinite && (0...1).contains(value) ? 1 - value : nil
@@ -9170,9 +9417,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                          remainingRatio: remaining, pace: pace, windowDuration: duration,
                          resetPresentation: QuotaOverview.resetPresentation(reset, now: now,
                                                                             fresh: !stale && error == nil),
-                         notices: notices)
+                         notices: notices, readingIssue: compact ? (stale ? .stale : .failed) : nil)
         }
-        func section(_ values: [TokenStat?], notices: [UsagePanelModel.Notice]) -> UsagePanelModel.TokenSection {
+        func section(_ values: [TokenStat?], readFailed: Bool, notices: [UsagePanelModel.Notice]) -> UsagePanelModel.TokenSection {
             let names = ["今日", "近 7 天", "近 30 天"]
             let rows = zip(names, values).map { name, stat in
                 UsagePanelModel.TokenBucket(summaryLabel: name, detailLabel: name,
@@ -9183,12 +9430,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         .map { UsagePanelModel.TokenModel(name: TokenAggregator.modelDisplayName($0.key), total: Fmt.tokens($0.value.total),
                             input: Fmt.tokens($0.value.input), output: Fmt.tokens($0.value.output)) })
             }
-            return .init(title: "本机用量", accent: .codex, buckets: rows, notices: notices)
+            return .init(readFailed: readFailed, title: "本机用量", accent: .codex, buckets: rows, notices: notices)
         }
         func item(_ title: String, _ selector: Selector, key: String = "") -> NSMenuItem {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: key); item.target = self; return item
         }
-        let update = UpdateChecker.shared.available ? item("⬆ 新版本可用，点击更新", #selector(onUpdateApp)) : nil
+        let available = visualPreview ? CommandLine.arguments.contains("--visual-preview-update-available")
+                                      : UpdateChecker.shared.available
+        let update = available ? item("⬆ 新版本可用，点击更新", #selector(onUpdateApp)) : nil
         // v1.5 用量洞察：本机用量（合并 Work + API 客户端）+ 每日趋势 · 本机 + 工具明细，同一扫描快照
         // 覆盖口径：首轮扫描未完成时一切缺失日都不可证实，日图显示缺口、比较显示数据不足
         let coverageOK = DailyCoverage.missingDayCovered(scanCompleted: usage.scanCompleted,
@@ -9211,7 +9460,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             // 跨午夜时，按新日键同时滚动总量、模型、工具占比分母和日图，无需重扫磁盘。
             let windows = usage.scanCompleted ? TokenAggregator.statWindows(usage.mergedDays, now: now) : nil
-            usageSection = section([windows?.today, windows?.week, windows?.month],
+            // 初次扫描未完成或只有过期标记时，沿用原来的空态和时效提示。
+            let readFailed = usage.scanCompleted && !coverageOK
+            usageSection = section([windows?.today, windows?.week, windows?.month], readFailed: readFailed,
                 notices: UsagePanelModel.scanNotices(
                     work: (usage.workTokensError, workTokensLastSuccessAt, tokenSectionsKey.workStale, usage.workTokensFailedFiles),
                     cli: (usage.cliTokensError, cliTokensLastSuccessAt, tokenSectionsKey.cliStale, usage.cliTokensFailedFiles)))
@@ -9243,10 +9494,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return UsagePanelModel.BriefComparison(label: label, text: "新增 \(Fmt.tokens(total))",
                         direction: .up, detail: detail)
                 case .insufficient:
-                    return UsagePanelModel.BriefComparison(label: label, text: "数据不足", direction: .flat, detail: detail)
+                    return UsagePanelModel.BriefComparison(label: label, text: readFailed ? "—" : "数据不足",
+                        direction: .flat, detail: readFailed ? "数据不足，" + detail : detail)
                 }
             }
-            brief = UsagePanelModel.BriefSection(days: (-29...0).map(briefDay),
+            brief = UsagePanelModel.BriefSection(readFailed: readFailed, days: (-29...0).map(briefDay),
                 day: comparisonItem("日环比", comparison.day, comparison.dayDetail),
                 week: comparisonItem("7日环比", comparison.week, comparison.weekDetail),
                 notices: [])
@@ -9301,7 +9553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             var toolNotices: [UsagePanelModel.Notice] = []
             for tool in usage.tools where tool.installed {
-                if !tool.ok && (tool.id == .godwit || tool.id == .powerTools || tool.id == .nowledge) {
+                if !readFailed && !tool.ok && (tool.id == .godwit || tool.id == .powerTools || tool.id == .nowledge) {
                     toolNotices.append(notice("\(tool.id.displayName) 读取失败，统计可能不完整", .warning))
                 }
                 if tool.id == .powerTools {
@@ -9309,14 +9561,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             let toolsComplete = scanComplete && !usage.tools.contains { $0.installed && !$0.ok }
-            if !toolsComplete && !toolNotices.contains(where: { $0.level == .warning }) {
+            if !readFailed && !toolsComplete && !toolNotices.contains(where: { $0.level == .warning }) {
                 toolNotices.insert(notice("本机统计不完整，占比按已读取的用量计算。", .warning), at: 0)
             }
-            toolsSection = UsagePanelModel.ToolsSection(scanComplete: toolsComplete, periods: [toolRows(0), toolRows(1), toolRows(2)], notices: toolNotices)
+            toolsSection = UsagePanelModel.ToolsSection(readFailed: readFailed, scanComplete: toolsComplete, periods: [toolRows(0), toolRows(1), toolRows(2)], notices: toolNotices)
             // 缓存命中卡：分母复用现有聚合的各模型窗口 input（与「本机用量」同源），分子为平行缓存明细；
             // 各源分别配对（v2 来源行结构），zcode 缓存读取失败 → 该源 (input, cache) 已在装配层
             // 同退，此处不再感知来源失败面。
             var cache = UsagePanelModel.CacheSection.building(sources: usage.cache?.sources ?? [], now: now)
+            cache.readFailed = readFailed
             cache.scanComplete = scanComplete
             cacheSection = cache
             cachedTokenSections = (tokenSectionsKey, usageSection, brief, toolsSection, cacheSection)
@@ -9338,14 +9591,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 配置暂不可读不能推断用户退出。仅明确缺少两种凭据时显示登录引导。
         let signedOut = visualPreview ? CommandLine.arguments.contains("--visual-preview-login")
             : !retryAccountOnRead && accountScope.credentials.map { $0.codeApiKey == nil && $0.webToken == nil } == true
+        // 本机读取失败单独收进详情；额度只有出现多项异常或本轮可静默重试才合并。
+        // 登录引导和正常的重置等待状态不计作另一项读取失败。
+        let quotaFailures = [usage.fiveHourError, usage.sevenDayUsed == nil ? nil : usage.sevenDayError, usage.monthError]
+            .compactMap { $0 }.filter { $0 != QuotaOverview.awaitingReset }
+        let combine = !signedOut && (quotaFailures.count > 1 || usageSection.readFailed)
         var quotas = [quota("5 小时", usage.fiveHourUsed, usage.fiveHourReset, usage.fiveHourError,
-                            lastFiveHourSuccessAt, fiveHourStale, duration: QuotaPace.fiveHourDuration)]
+                            lastFiveHourSuccessAt, fiveHourStale, duration: QuotaPace.fiveHourDuration,
+                            combine: combine, quietRetry: deferFiveHourBadge)]
         if let weekly = usage.sevenDayUsed {
             quotas.append(quota("7 天", weekly, usage.sevenDayReset, usage.sevenDayError,
-                                lastSevenDaySuccessAt, sevenDayStale, duration: QuotaPace.sevenDayDuration))
+                                lastSevenDaySuccessAt, sevenDayStale, duration: QuotaPace.sevenDayDuration, combine: combine))
         }
         quotas.append(quota("月度", usage.monthUsed, usage.monthReset, usage.monthError,
-                            lastMonthSuccessAt, monthStale, duration: QuotaPace.monthDuration))
+                            lastMonthSuccessAt, monthStale, duration: QuotaPace.monthDuration,
+                            combine: combine, quietRetry: deferMonthBadge))
         panelController.update(model: UsagePanelModel(updateItem: update,
             title: "Kimi 用量", planName: usage.planName, accountLine: accountLine,
             quotas: quotas,
@@ -9598,6 +9858,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usage.fiveHourError = message; usage.monthError = "月度接口不可用"
             usage.workTokensError = message; usage.cliTokensError = "会话目录不可读"
         }
+        if args.contains("--visual-preview-transient") || args.contains("--visual-preview-single-error") {
+            usage.fiveHourError = "HTTP 503"
+            deferFiveHourBadge = args.contains("--visual-preview-transient")
+        }
+        if args.contains("--visual-preview-local-stale") {
+            workTokensLastSuccessAt = now.addingTimeInterval(-3_600)
+        }
         if args.contains("--visual-preview-login") || args.contains("--visual-preview-unavailable") {
             usage.clearAccountData()
             lastFiveHourSuccessAt = nil; lastSevenDaySuccessAt = nil; lastMonthSuccessAt = nil
@@ -9627,6 +9894,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             self.panelController.toggle(anchoredTo: button)
+            if args.contains("--visual-preview-failure-details") { self.panelController.toggleFailureDetails() }
+            if args.contains("--visual-preview-notice-test") {
+                guard self.panelController.verifyNoticesForPreview() else { exit(1) }
+                print("KimiUsage notice test: PASS")
+                exit(0)
+            }
             if args.contains("--visual-preview-moon-test") {
                 guard self.panelController.verifyMoonForPreview() else { exit(1) }
                 print("KimiUsage moon test: PASS")
@@ -10498,6 +10771,10 @@ private extension AppDelegate {
                 mergedDays: days, daily: TokenAggregator.dailyTotals(days), tools: [], cache: .init())
         }
         var codePayload = #"{"usages":{"limit_5h":{"used_ratio":0.2},"limit_7d":{"used_ratio":0.4},"limit_month_total":{"used_ratio":0.35}}}"#
+        var profile = #"{"name":"fixture","phone":"100****0000"}"#
+        var profileStatus = 200
+        var codeStatus = 200
+        var codeError: URLError?
         var replies: [() -> Void] = []
         Fetcher.transport = { request, completion in
             let url = request.url!
@@ -10505,10 +10782,13 @@ private extension AppDelegate {
             switch url.lastPathComponent {
             case "usages": body = codePayload
             case "GetSubscription": body = #"{"balances":[{"feature":"FEATURE_OMNI","amountUsedRatio":0.6}]}"#
-            default: body = #"{"name":"fixture","phone":"masked"}"#
+            default: body = profile
             }
+            let status = url.lastPathComponent == "user" ? profileStatus : url.lastPathComponent == "usages" ? codeStatus : 200
+            let error = url.lastPathComponent == "usages" ? codeError : nil
             replies.append {
-                completion(Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200,
+                if let error { completion(nil, nil, error); return }
+                completion(Data(body.utf8), HTTPURLResponse(url: url, statusCode: status,
                            httpVersion: nil, headerFields: nil), nil)
             }
         }
@@ -10536,11 +10816,46 @@ private extension AppDelegate {
         refresh()
         try check(replies.count == 3, "configuration recovery waited for the five-minute refresh")
         deliver()
-        try awaitState({ self.usage.hasCompleteQuota && self.usage.accountPhone == "masked" }, "account retry did not recover")
+        try awaitState({ self.usage.hasCompleteQuota && self.usage.accountPhone == "100****0000" }, "account retry did not recover")
         try check(usage.monthUsed == 0.35 && usage.monthSource == .code && usage.sevenDayUsed == 0.4,
                   "explicit weekly window or Code monthly precedence lost")
+        func fastAttempt(status: Int = 200, error: URLError? = nil) throws {
+            codeStatus = status
+            codeError = error
+            refresh()
+            try check(replies.count == 1, "unexpected extra request while testing automatic retries")
+            deliver()
+            var drained = false
+            DispatchQueue.main.async { drained = true }
+            try awaitState({ drained }, "automatic retry did not finish")
+        }
+        let originalFive = lastFiveHourSuccessAt
+        let originalMonth = lastMonthSuccessAt
+        try fastAttempt(status: 503)
+        try check(deferFiveHourBadge && deferMonthBadge && usage.fiveHourError == "HTTP 503"
+                  && usage.monthError == "HTTP 503" && lastFiveHourSuccessAt == originalFive
+                  && lastMonthSuccessAt == originalMonth, "first failure hid diagnostics or advanced the success time")
+        try fastAttempt(error: URLError(.timedOut))
+        try check(!deferFiveHourBadge && !deferMonthBadge, "a repeated network failure was masked")
+        try fastAttempt()
+        try fastAttempt(error: URLError(.networkConnectionLost))
+        try check(deferFiveHourBadge && deferMonthBadge, "temporary connectivity failure should allow one retry")
+        try fastAttempt()
+        try fastAttempt(status: 401)
+        try check(!deferFiveHourBadge && !deferMonthBadge, "an authentication error was masked")
+        try fastAttempt()
+        try check(usage.hasCompleteQuota && !deferFiveHourBadge && !deferMonthBadge, "successful retry left an error")
+        let previousFive = lastFiveHourSuccessAt
+        let previousWeek = lastSevenDaySuccessAt
+        codePayload = #"{"usages":{"limit_5h":{"used_ratio":0.9,"reset_time":"2020-01-01T00:00:00Z"},"limit_7d":{"used_ratio":0.8,"reset_time":"2020-01-01T00:00:00Z"},"limit_month_total":{"used_ratio":0.36}}}"#
+        refresh()
+        deliver()
+        try awaitState({ self.usage.monthUsed == 0.36 }, "valid month lost when other windows expired")
+        try check(lastFiveHourSuccessAt == previousFive && lastSevenDaySuccessAt == previousWeek &&
+                  usage.fiveHourError == QuotaOverview.awaitingReset && usage.sevenDayError == QuotaOverview.awaitingReset,
+                  "expired 5H or weekly response advanced success timestamps")
         codePayload = #"{"usage":{"limit":100,"remaining":100},"usages":{"limit_5h":{"used_ratio":0.21},"limit_month_total":{"used_ratio":0.39}}}"#
-        try check(usage.accountPhone == "masked" && lastMonthSuccessAt != nil, "account retry lost profile")
+        try check(usage.accountPhone == "100****0000" && lastMonthSuccessAt != nil, "account retry lost profile")
 
         let lastMonth = lastMonthSuccessAt
         let scanVersion = tokenSnapshotVersion
@@ -10552,10 +10867,33 @@ private extension AppDelegate {
         try awaitState({ fastFinished }, "fast refresh did not drain")
         try check(usage.monthUsed == 0.39 && lastMonthSuccessAt != lastMonth &&
                   usage.sevenDayUsed == nil && lastSevenDaySuccessAt == nil && usage.sevenDayError == nil &&
-                  usage.accountPhone == "masked" && tokenSnapshotVersion == scanVersion &&
+                  usage.accountPhone == "100****0000" && tokenSnapshotVersion == scanVersion &&
                   usage.scanCompleted && usage.daily["2026-01-01"] == [12, 3],
                   "fast refresh did not update both windows independently of profile and device statistics")
 
+        func refreshProfile(_ body: String, status: Int = 200) throws {
+            profile = body
+            profileStatus = status
+            let next = tokenSnapshotVersion + 1
+            refresh(manual: true)
+            try check(replies.count == 3, "profile refresh did not start")
+            deliver()
+            try awaitState({ self.tokenSnapshotVersion == next }, "profile refresh did not finish")
+        }
+        codeStatus = 503
+        try refreshProfile(profile)
+        try check(!deferFiveHourBadge && !deferMonthBadge && usage.fiveHourError != nil,
+                  "manual failure must surface immediately")
+        codeStatus = 200
+        try refreshProfile("{}", status: 503)
+        try check(usage.accountName == "fixture" && usage.accountPhone == "100****0000",
+                  "a failed account request erased the last good profile")
+        try refreshProfile(#"{"name":"renamed"}"#)
+        try check(usage.accountName == "renamed" && usage.accountPhone == nil,
+                  "a successful profile response kept an obsolete phone")
+        try refreshProfile("{}")
+        try check(usage.accountName == nil && usage.accountPhone == nil, "empty profile kept the previous name")
+        let nextScanVersion = tokenSnapshotVersion + 1
         refresh(manual: true)
         try check(replies.count == 3, "manual account refresh did not start")
         let late = replies
@@ -10576,7 +10914,7 @@ private extension AppDelegate {
         try Data(#"{"credentials":{}}"#.utf8).write(to: file)
         deliver()
         try awaitState({ self.usage.monthError?.contains("登录") == true && self.usage.scanCompleted &&
-                         self.tokenSnapshotVersion == 4 }, "logout during refresh was not observed")
+                         self.tokenSnapshotVersion == nextScanVersion }, "logout during refresh was not observed")
         try check(usage.monthUsed == nil && usage.accountPhone?.isEmpty != false && historySnapshot.loaded &&
                   historySnapshot.current == nil && replies.isEmpty, "logout exposed old data")
     }
@@ -10639,6 +10977,72 @@ enum KimiOfflineRegression {
                        && files.values.first?.cacheDays[day]?["k3"] == [6, 0],
                        "split CRLF was not consumed exactly once (cli=\(cli))")
         }
+    }
+
+    private static func verifyJSONLIntegrity(in root: URL) throws {
+        typealias A = TokenAggregator
+        let folder = root.appendingPathComponent("scan-integrity")
+        let nested = folder.appendingPathComponent("nested")
+        let alias = root.appendingPathComponent("alias")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: nested)
+        let file = nested.appendingPathComponent("session.jsonl")
+        let now = Date()
+        let day = A.dayString(from: now)
+        let ms = Int64(now.timeIntervalSince1970 * 1000)
+        func line(_ input: String, _ cached: String = "5") -> String {
+            #"{"type":"usage.record","model":"k3","time":\#(ms),"usage":{"input_tokens":\#(input),"cache_read_input_tokens":\#(cached),"output_tokens":1}}"# + "\n"
+        }
+        var files: [String: A.FileScanState] = [:]
+        func scan() -> Int {
+            A.scan(roots: [folder.path, alias.path, nested.path], kimiOnly: true, into: &files).failedFiles
+        }
+        let good = line("10")
+        let padding = String(repeating: "{}\n", count: 3500)
+        let initial = good + padding + good
+        try Data(initial.utf8).write(to: file)
+        try expect(scan() == 0 && files.count == 1, "nested roots duplicated a file")
+        let partition = A.partitionFileDays(files, partitions: [
+            (.cli, [folder.path]), (.proma, [alias.path]), (.claude, [nested.path])
+        ])
+        try expect(partition.toolModelDays[.claude] == partition.allModelDays
+                   && partition.toolModelDays.values.filter { !$0.isEmpty }.count == 1
+                   && partition.toolCacheDays.values.filter { !$0.isEmpty }.count == 1
+                   && partition.toolCacheDays[.claude]?[day]?["k3"] == [10, 0],
+                   "overlapping roots duplicated totals or cache reads")
+        files = try JSONDecoder().decode([String: A.FileScanState].self, from: ScanStateFile.encoded(files))
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data((good + padding + line("20") + good).utf8))
+        try expect(scan() == 0 && files.values.first?.days[day] == [55, 3],
+                   "changed end of consumed prefix was treated as append")
+        try handle.write(contentsOf: Data((line("-10") + line("10", "true") + line("1e200") + good).utf8))
+        for _ in 0..<2 {
+            try expect(scan() == 1 && files.values.first?.days[day] == [70, 4]
+                       && files.values.first?.cacheDays[day]?["k3"] == [20, 0],
+                       "invalid token counts polluted totals, lost good rows or hid incomplete coverage")
+        }
+        try Data(good.utf8).write(to: file, options: .atomic)
+        try expect(scan() == 0 && files.values.first?.days[day] == [15, 1], "repaired log stayed incomplete")
+        // 升级不重读被初扫跳过的旧文件。后续真实追加须仍从头读取，不信任旧偏移。
+        let old = folder.appendingPathComponent("archive.jsonl")
+        try Data(good.utf8).write(to: old)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-40 * 86400)],
+                                              ofItemAtPath: old.path)
+        let oldKey = A.realPath(old.path)
+        try expect(scan() == 0 && files[oldKey]?.days.isEmpty == true, "cold scan read an expired file")
+        files[oldKey]?.scanRevision = 4
+        try expect(scan() == 0 && files[oldKey]?.days.isEmpty == true && files[oldKey]?.scanRevision == 5,
+                   "upgrading an unchanged expired file incurred a full read")
+        let append = try FileHandle(forWritingTo: old)
+        try append.seekToEnd()
+        try append.write(contentsOf: Data(good.utf8))
+        try append.close()
+        try expect(scan() == 0 && files[oldKey]?.days[day] == [30, 2], "expired file did not recover when changed")
+        let pipe = folder.appendingPathComponent("pipe.jsonl")
+        try expect(mkfifo(pipe.path, 0o600) == 0 && scan() == 1 && files.count == 2,
+                   "a named pipe must not stall the scan or enter the cache")
     }
 
     private static func verifyJSONLTimeZones(in root: URL) throws {
@@ -10777,8 +11181,15 @@ enum KimiOfflineRegression {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let notices = UsagePanelModel.scanNotices(work: (nil, now, false, 0), cli: ("不可读", nil, true, 0))
         try expect(notices.count == 1 && notices[0].text.contains("API 客户端")
-                   && notices[0].text.contains("已过期") && notices[0].text.contains("最后成功 --"),
+                   && notices[0].text.contains("已过期") && !notices[0].text.contains("上次成功"),
                    "API-only failure showed a healthy Work timestamp")
+        let combined = UsagePanelModel.scanNotices(work: ("目录不可读", now, true, 3), cli: (nil, nil, false, 0))
+        try expect(combined.count == 1 && combined[0].text.contains("目录不可读")
+                   && combined[0].text.contains("3 个文件") && combined[0].text.contains("上次成功"),
+                   "coalescing scan details must retain failures and timestamps")
+        let justStale = UsagePanelModel.scanNotices(work: (nil, now, true, 0), cli: (nil, nil, false, 0))
+        try expect(justStale.count == 1 && justStale[0].text.contains("⚠ 已过期 · 最后成功"),
+                   "staleness alone must keep its original warning")
         let tight = StackImage.Line.quota(label: "1M", used: 0.802, stale: false, reset: nil, now: now)
         try expect(tight.value == "20%" && RemainingColorTier(remaining: tight.remaining) == .red
                    && Fmt.quotaPct(1 - 0.805) == "<20%" && Fmt.quotaPct(1 - 0.8) == "20%"
@@ -11109,30 +11520,48 @@ enum KimiOfflineRegression {
                    && !expired5.label.contains("⚠️"),
                    "menu bar elapsed/stale/low-ratio presentation mismatch")
 
-        func inkProfile(_ image: NSImage) -> (count: Int, top: Int, bottom: Int)? {
-            guard let data = image.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: data) else { return nil }
-            var count = 0, top = 0, bottom = 0
-            for y in 0..<bitmap.pixelsHigh {
-                for x in 0..<bitmap.pixelsWide {
-                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                          color.alphaComponent > 0.8 else { continue }
-                    count += 1
-                    if y <= 2 { top += 1 }
-                    if y >= bitmap.pixelsHigh - 6 { bottom += 1 }
-                }
-            }
-            return (count, top, bottom)
+        func retry(_ used: Double?, _ reset: Date?, stale: Bool = false) -> StackImage.Line {
+            StackImage.Line.quota(label: "5H", used: used, stale: stale, reset: reset, now: now,
+                                  error: "offline", quietRetry: true)
         }
+        let future = now.addingTimeInterval(600)
+        try expect(retry(0.25, future) == normal && retry(0.25, now) == expired5
+                   && retry(nil, future).label == "⚠ 5H" && retry(0.25, nil).label == "⚠ 5H"
+                   && retry(0.25, future, stale: true).label == "⚠ 5H",
+                   "quiet retry requires a valid, current, unexpired reading")
+
+        // 单独量出标记列。两个窗口失效时，图标只画一个标记，正文两行仍要各自有字。
         for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let image = StackImage.make(line1: expired5, line2: expiredMonth,
-                                        appearance: NSAppearance(named: name))
-            guard let profile = inkProfile(image) else {
-                throw Failure(description: "expired menu bar image missing")
+            let appearance = NSAppearance(named: name)
+            let five = StackImage.Line(label: "5H", value: "--", remaining: nil)
+            let month = StackImage.Line(label: "1M", value: "--", remaining: nil)
+            let plain = StackImage.make(line1: five, line2: month, appearance: appearance)
+            func profile(_ a: StackImage.Line, _ b: StackImage.Line) throws -> (ink: Int, center: Double) {
+                let image = StackImage.make(line1: a, line2: b, appearance: appearance)
+                guard let data = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data) else {
+                    throw Failure(description: "expired menu bar image missing")
+                }
+                let scale = CGFloat(bitmap.pixelsWide) / image.size.width
+                let split = Int(((image.size.width - plain.size.width) * scale).rounded())
+                var ink = 0, top = 0, bottom = 0, sumY = 0
+                for y in 0..<bitmap.pixelsHigh {
+                    for x in 0..<bitmap.pixelsWide {
+                        guard let pixel = bitmap.colorAt(x: x, y: y), pixel.alphaComponent > 0.4 else { continue }
+                        if x < split { ink += 1; sumY += y }
+                        else if y < bitmap.pixelsHigh / 2 { top += 1 }
+                        else { bottom += 1 }
+                    }
+                }
+                try expect(image.size.height == 21 && top > 20 && bottom > 20 && ink > 0,
+                           "menu bar label, value or badge missing for \(name.rawValue)")
+                return (ink, Double(sumY) / Double(ink))
             }
-            try expect(abs(image.size.height - 21) < 0.01 && image.size.width > 0
-                       && profile.count > 50 && profile.top > 0 && profile.bottom > 0,
-                       "expired two-line menu bar pixels regressed for \(name.rawValue)")
+            let top = try profile(expired5, month)
+            let bottom = try profile(five, expiredMonth)
+            let both = try profile(expired5, expiredMonth)
+            try expect(top.ink == bottom.ink && both.ink == top.ink
+                       && both.center == top.center && top.center < bottom.center,
+                       "dual warning must reuse the original 5H badge and keep the monthly badge separate for \(name.rawValue)")
         }
     }
 
@@ -11310,6 +11739,7 @@ enum KimiOfflineRegression {
             try verifyMonthlyRefresh()
             try verifyJSONLLineEndings(in: root)
             try verifyJSONLTimeZones(in: root)
+            try verifyJSONLIntegrity(in: root)
             try verifyCodexParity()
             try expect(Fmt.resetDateTime(resetDate) == "11-10 周二 06:15", "reset weekday formatting changed")
             try expect(Fmt.dayTime(resetDate) == "11-10 06:15", "existing date formatting changed")
@@ -12821,6 +13251,9 @@ enum KimiOfflineRegression {
             let account = Fetcher.parseKimiAccountPayload(["name": "Junxiao", "phone": "185****5369"])
             try expect(account.name == "Junxiao" && account.phone == "185****5369",
                        "kimi account name/phone lost")
+            try expect(Fetcher.parseKimiAccountPayload(["phone": "+86 100 0000 1234"]).phone == "****1234"
+                       && Fetcher.parseKimiAccountPayload(["phone": "12345"]).phone == nil,
+                       "unmasked phone escaped the account parser")
             let accountFallback = Fetcher.parseKimiAccountPayload(["shared_user_name": "昵称", "phone": "   "])
             try expect(accountFallback.name == "昵称" && accountFallback.phone == nil,
                        "kimi account fallback or blank-phone guard wrong")
@@ -12861,7 +13294,7 @@ enum KimiOfflineRegression {
                 }
                 var quota = UsageData()
                 Fetcher.fetchCodeUsage(apiKey: "fixture") { quota.applyCodeUsage($0, at: observed) }
-                Fetcher.fetchMonthUsage(webToken: "fixture") { quota.applyMonthUsage($0, at: observed) }
+                Fetcher.fetchMonthUsageWithRetry(webToken: "fixture") { quota.applyMonthUsage($0, at: observed) }
                 try expect(quota.hasCompleteQuota && quota.fiveHourUsed == 0.25 &&
                            quota.sevenDayUsed == nil && quota.monthUsed == 0.2 && quota.monthSource == .web,
                            "unrelated malformed quota rows lost valid windows: 5H=\(String(describing: quota.fiveHourUsed)), 7D=\(String(describing: quota.sevenDayUsed)), month=\(String(describing: quota.monthUsed))")
@@ -12877,7 +13310,7 @@ enum KimiOfflineRegression {
                 }
                 var quota = UsageData()
                 Fetcher.fetchCodeUsage(apiKey: "fixture") { quota.applyCodeUsage($0, at: observed) }
-                Fetcher.fetchMonthUsage(webToken: "fixture") { quota.applyMonthUsage($0, at: observed) }
+                Fetcher.fetchMonthUsageWithRetry(webToken: "fixture") { quota.applyMonthUsage($0, at: observed) }
                 try expect(quota.hasCompleteQuota && quota.fiveHourUsed == 0.25 && quota.sevenDayUsed == nil
                            && quota.monthSource == .code && quota.monthUsed == 0.1
                            && quota.monthReset == ISO.parse("2027-01-17T10:47:51Z"),
@@ -12939,6 +13372,22 @@ enum KimiOfflineRegression {
 
             // C) 月度/账号 401：只续期一次、只重试一次，绝不第三次请求（不会无限循环）
             try fetchDocument("fake-web-token", "fake-refresh")
+            var unexpectedRenewals = 0
+            var reportedNetworkErrors: [String] = []
+            Fetcher.transport = { request, completion in
+                if request.url == refreshURL { unexpectedRenewals += 1 }
+                completion(nil, nil, NSError(domain: "offline", code: 4010,
+                    userInfo: [NSLocalizedDescriptionKey: "network 4010"]))
+            }
+            Fetcher.fetchMonthUsageWithRetry(webToken: "fake-web-token") {
+                reportedNetworkErrors.append($0.monthError ?? "")
+            }
+            Fetcher.fetchKimiAccountWithRetry(webToken: "fake-web-token") { _, _, error in
+                reportedNetworkErrors.append(error ?? "")
+            }
+            try expect(unexpectedRenewals == 0 && reportedNetworkErrors == ["network 4010", "network 4010"],
+                       "a transport error containing 401 triggered token renewal")
+
             var monthRequests = 0
             Fetcher.transport = { request, completion in
                 let url = request.url!
@@ -13271,8 +13720,24 @@ enum KimiOfflineRegression {
             // didWrite 模拟原子写成功；未确认成功的到期心跳不得吞掉下一轮补写。
             var statusPolicy = StatusWritePolicy(heartbeatInterval: 60)
             let policyT0 = Date(timeIntervalSince1970: 1_000)
+            func fingerprint(_ stamp: String, error: String = "", monthly: Double = 0.4) throws -> Data {
+                try StatusWritePolicy.fingerprint([
+                    "lastAttemptAt": stamp, "lastSuccessAt": ["fiveHour": stamp, "month": stamp],
+                    "month": ["lastSuccessAt": stamp, "remaining": monthly] as [String: Any],
+                    "sevenDay": ["lastSuccessAt": stamp, "error": error]
+                ])
+            }
+            let acceptedFingerprint = try fingerprint("t1")
+            try expect((try? fingerprint("t2")) == acceptedFingerprint && (try? fingerprint("")) != acceptedFingerprint
+                       && (try? fingerprint("t2", error: "offline")) != acceptedFingerprint
+                       && (try? fingerprint("t2", monthly: 0.401)) != acceptedFingerprint,
+                       "status heartbeat ignored a real change or rewrote a timestamp-only update")
             try expect(statusPolicy.shouldWrite(contentChanged: true, now: policyT0), "initial status write skipped")
             statusPolicy.didWrite(at: policyT0)
+            let earlier = policyT0.addingTimeInterval(-3600)
+            try expect(statusPolicy.shouldWrite(contentChanged: false, now: earlier)
+                       && RefreshSchedule.shouldRunSlow(manual: false, lastAttempt: policyT0, now: earlier),
+                       "clock rollback stalled polling or status writes")
             try expect(!statusPolicy.shouldWrite(contentChanged: false, now: policyT0.addingTimeInterval(10)),
                        "unchanged content rewrote within heartbeat interval")
             try expect(!statusPolicy.shouldWrite(contentChanged: false, now: policyT0.addingTimeInterval(59)),
@@ -13668,7 +14133,7 @@ enum KimiOfflineRegression {
                 legacyWork[key]?.modelDays = [TokenAggregator.dayString(from: Date()): ["旧模型": [999, 999]]]
             }
             _ = TokenAggregator.scan(roots: [workRoot], kimiOnly: false, into: &legacyWork)
-            try expect(legacyWork.values.first?.scanRevision == 6 && legacyWork.values.first.map(totals) == [35, 2]
+            try expect(legacyWork.values.first?.scanRevision == 7 && legacyWork.values.first.map(totals) == [35, 2]
                        && legacyWork.values.first?.modelDays.values.first?["旧模型"] == nil,
                        "v6 old revision was not rebuilt")
 
@@ -13676,11 +14141,11 @@ enum KimiOfflineRegression {
             // 全量重建，cacheDays 无空洞；>31 天未修改的新见文件仍走老文件跳过路径。
             var bumpWork = workFiles
             for key in bumpWork.keys {
-                bumpWork[key]?.scanRevision = 5
+                bumpWork[key]?.scanRevision = 6
                 bumpWork[key]?.cacheDays = [TokenAggregator.dayString(from: Date()): ["旧缓存": [999, 999]]]
             }
             _ = TokenAggregator.scan(roots: [workRoot], kimiOnly: false, into: &bumpWork)
-            try expect(bumpWork.values.allSatisfy { $0.scanRevision == 6 && $0.cacheDays[modelDayKey]?["旧缓存"] == nil }
+            try expect(bumpWork.values.allSatisfy { $0.scanRevision == 7 && $0.cacheDays[modelDayKey]?["旧缓存"] == nil }
                        && bumpWork.values.contains { $0.cacheDays[modelDayKey]?["k3.1-pro"] == [20, 5] },
                        "revision bump must rebuild unchanged files and rebuild cacheDays without holes")
             var bumpCLI: [String: TokenAggregator.FileScanState] = [:]
@@ -13690,11 +14155,11 @@ enum KimiOfflineRegression {
             try (try jsonLine(usageRecord) + "\n").write(toFile: cliBumpPath, atomically: true, encoding: .utf8)
             _ = TokenAggregator.scan(roots: [cliBumpRoot], kimiOnly: true, into: &bumpCLI)
             for key in bumpCLI.keys {
-                bumpCLI[key]?.scanRevision = 3
+                bumpCLI[key]?.scanRevision = 4
                 bumpCLI[key]?.cacheDays = [:]
             }
             _ = TokenAggregator.scan(roots: [cliBumpRoot], kimiOnly: true, into: &bumpCLI)
-            try expect(bumpCLI.values.first?.scanRevision == 4
+            try expect(bumpCLI.values.first?.scanRevision == 5
                        && bumpCLI.values.first?.cacheDays[modelDayKey]?["k3.1-pro"] == [20, 5],
                        "CLI revision bump did not rebuild cacheDays")
             var staleFiles: [String: TokenAggregator.FileScanState] = [:]
@@ -13730,7 +14195,7 @@ enum KimiOfflineRegression {
             // ===== 断言 14（文件身份指纹 mtime/inode）：同路径整文件替换必须重扫，聚合反映替换后内容 =====
             // (a) 替换为更长文件：删旧写新（rename 语义，inode 变化）代表真实替换场景；
             // 旧逻辑 offset < size 只读追加字节（漏算替换前缀），必失败。
-            // 「原地加长不 rename」的漏检是已知残余（与 main 一致），由 (f) 显式契约锁定。
+            // 原地改写并加长时，通过边界摘要识别前缀变化，见 (f)。
             let replaceRoot = root.appendingPathComponent("replace-scan").path
             try FileManager.default.createDirectory(atPath: replaceRoot, withIntermediateDirectories: true)
             let replacePath = replaceRoot + "/session.jsonl"
@@ -13830,9 +14295,7 @@ enum KimiOfflineRegression {
             try expect(appendFiles[appendKey]?.offset == appendedOffset
                        && appendFiles[appendKey]?.days["zz-sentinel-1"] == [7, 7],
                        "unchanged appended file must hit the skip path on the next round")
-            // (f) 原地加长不 rename（残余风险显式契约）：同 inode 且变大 → 只增量读追加段、
-            // 替换前缀不重读，与 main 旧行为一致——锁定该契约而非修复；若未来引入更强
-            // 指纹需同步改此断言。
+            // (f) 同 inode 原地改写后加长，应重建旧前缀，不能只加上新尾部。
             let inplaceRoot = root.appendingPathComponent("inplace-scan").path
             try FileManager.default.createDirectory(atPath: inplaceRoot, withIntermediateDirectories: true)
             let inplacePath = inplaceRoot + "/session.jsonl"
@@ -13854,18 +14317,10 @@ enum KimiOfflineRegression {
             try inplaceFh.write(contentsOf: Data((inplacePrefix + "\n" + inplaceTail + "\n").utf8))
             try inplaceFh.close()
             _ = TokenAggregator.scan(roots: [inplaceRoot], kimiOnly: true, into: &inplaceFiles)
-            if TokenAggregator.inodeGateAvailable {
-                // 13.3+ 增量路径：哨兵存活、totals = 旧前缀 [35,2] + 追加段 [35,2] = [70,4]，
-                // 新前缀 [55,2] 未重读（漏检与 main 一致）
-                try expect(inplaceFiles[inplaceKey]?.days["zz-sentinel-2"] == [7, 7]
-                           && inplaceFiles[inplaceKey]?.modelDays[modelDayKey]?["k3.1-pro"] == [70, 4],
-                           "in-place grow must keep the incremental path (documented residual, same as main)")
-            } else {
-                // 13.0-13.2 回退：mtime 整体复位 → 替换被完整重扫（[90,4]），比 13.3+ 漏检更强
-                try expect(inplaceFiles[inplaceKey]?.days["zz-sentinel-2"] == nil
-                           && inplaceFiles[inplaceKey]?.modelDays[modelDayKey]?["k3.1-pro"] == [90, 4],
-                           "in-place grow without inode fingerprint must fully rescan the replacement")
-            }
+            try expect(inplaceFiles[inplaceKey]?.days["zz-sentinel-2"] == nil
+                       && inplaceFiles[inplaceKey]?.modelDays[modelDayKey]?["k3.1-pro"] == [90, 4]
+                       && inplaceFiles[inplaceKey]?.cacheDays[modelDayKey]?["k3.1-pro"] == [40, 10],
+                       "in-place rewrite followed by growth must replace the previous counts")
             // (g) 缓存往返 skip 命中：scan → encoded → decode 回读 → 再 scan。
             // 身份指纹跨 JSON 往返 bit 级相等是增量扫描命门；哨兵存活 + offset 不变 = 未重建。
             let persistRoot = root.appendingPathComponent("roundtrip-scan").path
@@ -13952,8 +14407,7 @@ enum KimiOfflineRegression {
                 try expect(simAppendFiles[simAppendKey]?.offset == simAppendedOffset
                            && simAppendFiles[simAppendKey]?.days["zz-sentinel-4"] == [7, 7],
                            "SIM-13.0: unchanged appended file must hit the skip path")
-                // SIM-f 原地加长：mtime 支整体复位 → 替换被完整重扫（[90,4] = 新前缀 [55,2]
-                // + 追加段 [35,2]），比 13.3+ 的增量漏检更强
+                // SIM-f 原地加长：回退分支靠 mtime 整体重扫，结果应与摘要核对分支一致。
                 let simInplaceRoot = root.appendingPathComponent("sim-inplace-scan").path
                 try FileManager.default.createDirectory(atPath: simInplaceRoot, withIntermediateDirectories: true)
                 let simInplacePath = simInplaceRoot + "/session.jsonl"
@@ -14048,6 +14502,10 @@ enum KimiOfflineRegression {
             try expect(TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath, now: usageNow).ok, "initial ZCode read failed")
             try expect(!TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath + ".missing", now: usageNow).ok, "missing ZCode read succeeded")
             try expect(zState.zcodeDays?[todayKey] == [100, 5], "failed ZCode read lost snapshot")
+            try exec("INSERT INTO model_usage VALUES ('k3.1-pro', -10, 0, \(nowMS))")
+            try expect(!TokenAggregator.readZCodeSnapshot(into: &zState, at: sqlitePath, now: usageNow).ok
+                       && zState.zcodeDays?[todayKey] == [100, 5], "negative ZCode row reduced the last good snapshot")
+            try exec("DELETE FROM model_usage WHERE input_tokens < 0")
             let beforeOther: TokenAggregator.ModelDays = [todayKey: ["k3.1-pro": [20, 0]]]
             let afterOther: TokenAggregator.ModelDays = [todayKey: ["k3.1-pro": [30, 0]]]
             try expect(TokenAggregator.mergeSourceModelDays(beforeOther, zState.zcodeModelDays ?? [:])[todayKey]?["k3.1-pro"] == [120, 5] &&
@@ -14111,6 +14569,12 @@ enum KimiOfflineRegression {
             // 断言 12（毫秒时间戳与日界）：昨天行独立成日桶；40 天前行（31 天余量外）不进。
             try expect(zcodeCacheDays?.keys.sorted() == [yesterdayKey, todayKey].sorted(),
                        "ZCode cache reader day bucketing or retention is wrong")
+            try execCache("INSERT INTO model_usage VALUES ('k3.1-pro', 10, NULL, 'bad', NULL, \(nowMS))")
+            var partialZ = TokenAggregator.ScanState()
+            let partialRead = TokenAggregator.readZCodeSnapshot(into: &partialZ, at: sqliteCachePath, now: usageNow)
+            try expect(partialRead.ok && partialRead.cache == nil && partialZ.zcodeDays?[todayKey] == [1110, 55],
+                       "invalid ZCode cache must suppress only the cache pair")
+            try execCache("DELETE FROM model_usage WHERE cache_read_input_tokens = 'bad'")
             // 断言 13（失败面）：缺 cache 列 / 缺表 / 库不存在 → nil；装配层该源 (input, cache) 同退。
             let sqliteNoCacheColumnPath = root.appendingPathComponent("client-usage-nocache.sqlite").path
             var noCacheDB: OpaquePointer?
@@ -14194,6 +14658,12 @@ enum KimiOfflineRegression {
             var hermesScan = TokenAggregator.ScanState()
             try expect(TokenAggregator.scanHermes(into: &hermesScan, at: sqlitePath), "temporary hermes db was rejected")
             try expect(hermesScan.hermes?.days[todayKey] == [30, 1], "Hermes initial backfill is wrong")
+            try exec("UPDATE session_model_usage SET input_tokens = 'bad' WHERE session_id = 's1'")
+            try expect(!TokenAggregator.scanHermes(into: &hermesScan, at: sqlitePath)
+                       && hermesScan.hermes?.days[todayKey] == [30, 1], "invalid Hermes counters replaced the baseline")
+            try exec("UPDATE session_model_usage SET input_tokens = 10 WHERE session_id = 's1'")
+            try expect(TokenAggregator.scanHermes(into: &hermesScan, at: sqlitePath)
+                       && hermesScan.hermes?.days[todayKey] == [30, 1], "Hermes recovery recounted previous usage")
             try exec("UPDATE session_model_usage SET billing_provider = 'new' WHERE session_id = 's1'")
             try expect(TokenAggregator.scanHermes(into: &hermesScan, at: sqlitePath), "Hermes rekey scan failed")
             try expect(hermesScan.hermes?.days[todayKey] == [30, 1], "Hermes rekey double-counted old contributions")
@@ -14242,6 +14712,9 @@ enum KimiOfflineRegression {
                        "deleted Hermes row left stale cache contributions")
 
             // 更新检查：Release 版本号比较（v 前缀与 describe/dirty 尾巴剥离、逐段数值、短侧补 0、无法解析不提示）
+            for invalid in ["v1..3", "v1.3.", "v1.3-", "v+1.3", "1", "v.1.3", "V1.3", " 1.3"] {
+                try expect(UpdateCheck.normalized(invalid) == nil, "updater cannot install from malformed version")
+            }
             try expect(!UpdateCheck.isOutdated(local: "v1.0.1", remote: "v1.0.1"), "same release flagged outdated")
             try expect(UpdateCheck.isOutdated(local: "v1.0.0-1-g95952a1", remote: "v1.0.1"), "newer release not detected")
             try expect(!UpdateCheck.isOutdated(local: "v1.0.1", remote: "v1.0.0"), "older release flagged outdated")

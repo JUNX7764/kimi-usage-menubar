@@ -49,7 +49,7 @@ final class KimiSectionHeading: NSStackView {
         let button = row.disclosure
         if expanded, let accessory {
             // 只有周期控件有独立动作；日期和数值仍属于整行开合热区。
-            if !moonDetails || accessory is KimiPeriodSelector { row.accessory = accessory }
+            if accessory is KimiPeriodSelector { row.accessory = accessory }
             row.addArrangedSubview(accessory)
         } else if !expanded || moonDetails, let summary, !summary.isEmpty {
             if moonDetails, !expanded, let preview, preview.hasContent {

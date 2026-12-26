@@ -115,6 +115,8 @@ case "$out" in
     *.sha256)
         if [ "${MOCK_SHA256_BAD:-0}" = 1 ]; then
             printf '%064d  %s\n' 0 "${MOCK_EXECUTABLE}.zip" > "$out"
+        elif [ "${MOCK_CHECKSUM_WRONG_FILE:-0}" = 1 ]; then
+            (cd "$(dirname "$out")" && /usr/bin/shasum -a 256 releases.json > "$out")
         else
             (cd "$(dirname "$out")" && /usr/bin/shasum -a 256 "$(basename "${out%.sha256}")" > "$out")
         fi
@@ -200,12 +202,27 @@ echo "cp $*" >> "$MOCK_LOG"
 if [ "${MOCK_CP_FAIL:-0}" = 1 ]; then
     case "$*" in *"/new/"*) exit 43 ;; esac
 fi
+if [ "${MOCK_APP_CHANGED:-0}" = 1 ]; then
+    case "$*" in *"/new/"*)
+        /usr/libexec/PlistBuddy -c 'Set :CUBuildVersion v3.0.0' "$MOCK_TARGET/Contents/Info.plist" ;;
+    esac
+fi
+if [ "${MOCK_STAGE_CHANGED:-0}" = 1 ] && [[ "$3" == *"/new/"* ]]; then
+    "$REAL_CP" "$@" || exit 43
+    exec /usr/libexec/PlistBuddy -c 'Set :CUBuildVersion v3.0.0' "$3/Contents/Info.plist"
+fi
+if [ "${MOCK_RESTORE_FAIL:-0}" = 1 ]; then
+    case "$*" in *"/old/"*) exit 43 ;; esac
+fi
 exec "$REAL_CP" "$@"
 ''')
         self._mock("mv", r'''
 echo "mv $*" >> "$MOCK_LOG"
 if [ "${MOCK_MV_SWAP_FAIL:-0}" = 1 ]; then
     case "$1" in *"/new/"*) exit 44 ;; esac
+fi
+if [ "${MOCK_RESTORE_FAIL:-0}" = 1 ]; then
+    case "$1" in *"/old/"*) exit 44 ;; esac
 fi
 exec "$REAL_MV" "$@"
 ''')
@@ -215,11 +232,20 @@ if [ "$1" = "-C" ]; then shift 2; fi
 case "$1" in
     status|ls-files)
         if [ "${MOCK_REAL_INPUTS:-0}" = 1 ]; then exec /usr/bin/git "$@"; fi
+        if [ "${MOCK_CHANGED_AFTER_BUILD:-0}" = 1 ] && grep -qx build "$MOCK_LOG"; then
+            echo " M KimiUsage.swift"
+        fi
         if [ "$1" = status ]; then printf %s "${MOCK_DIRTY:-}"; fi
         exit 0 ;;
-    diff|fetch|tag) exit 0 ;;
+    diff|fetch|tag|update-ref) exit 0 ;;
     push) exit "${MOCK_GIT_PUSH_FAIL:-0}" ;;
-    remote) echo "https://github.com/${MOCK_ORIGIN_REPO}.git"; exit 0 ;;
+    remote)
+        if [[ "$*" == *--push* && -n "${MOCK_PUSH_URL:-}" ]]; then
+            printf '%s\n' "$MOCK_PUSH_URL"
+        else
+            echo "https://github.com/${MOCK_ORIGIN_REPO}.git"
+        fi
+        exit 0 ;;
     describe) echo "v9.9.9"; exit 0 ;;
     rev-parse)
         case " $* " in *" -q "*"refs/tags/"*) exit 1 ;; esac
@@ -273,6 +299,7 @@ exec /usr/bin/xcrun "$@"
         binary.parent.mkdir(parents=True)
         resources.mkdir(parents=True)
         info = {
+            "CFBundleIdentifier": LABEL,
             "CFBundleExecutable": EXECUTABLE,
             "CFBundleShortVersionString": version.lstrip("v"),
             "CFBundleVersion": version.lstrip("v"),
@@ -381,6 +408,50 @@ exit 0
         self.assertIn("SHA256", result.stdout)
         self.assertFalse(any("bootout" in line for line in self.log_lines()))
         self.assertFalse(any(line.startswith("mv ") for line in self.log_lines()))
+        self.assertTrue(self.state.exists())
+
+    def test_wrong_bundle_identifier_aborts_before_self_test(self):
+        installed = self.prepare_update()
+        plist = Path(self.env["MOCK_PAYLOAD"]) / "Contents" / "Info.plist"
+        info = plistlib.loads(plist.read_bytes())
+        info["CFBundleIdentifier"] = "com.example.unrelated"
+        plist.write_bytes(plistlib.dumps(info))
+        result = self.run_update()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("self-test", self.log_lines())
+        self.assertEqual(self.marker(installed), "old")
+
+    def test_checksum_for_other_file_does_not_verify_zip(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_CHECKSUM_WRONG_FILE="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("SHA256", result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(line.startswith("unzip ") for line in self.log_lines()))
+
+    def test_renamed_bundle_cannot_redirect_update_to_neighbor(self):
+        installed = self.prepare_update()
+        other = installed.with_name("KimiUsage copy.app")
+        shutil.copytree(installed, other)
+        result = self.run_update(other)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any(line.startswith("curl ") for line in self.log_lines()))
+
+    def test_changed_install_during_staging_aborts_before_stop(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_APP_CHANGED="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertFalse(any("bootout" in line or line.startswith("kill ") for line in self.log_lines()))
+
+    def test_changed_staged_version_aborts_before_stop(self):
+        installed = self.prepare_update()
+        result = self.run_update(MOCK_STAGE_CHANGED="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(installed), "old")
+        self.assertIn("暂存", result.stdout)
+        self.assertFalse(any("bootout" in line or line.startswith("kill ") for line in self.log_lines()))
         self.assertTrue(self.state.exists())
 
     def test_translocated_install_aborts_before_network(self):
@@ -518,6 +589,37 @@ exit 0
         self.assertFalse(marker.exists())
         self.assertFalse(work.exists())
 
+    def test_restore_failure_preserves_marker_and_allows_retry(self):
+        installed = self.prepare_update()
+        work = self.apps / f".{APP_NAME}.update.retry01"
+        old = work / "old" / APP_NAME
+        old.parent.mkdir(parents=True)
+        shutil.move(str(installed), str(old))
+        marker = self.apps / f".{APP_NAME}.update-pending"
+        marker.write_text(f"{work}\n")
+        result = self.run_update(MOCK_RESTORE_FAIL="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marker(old), "old")
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.read_text(), f"{work}\n")
+        self.assertEqual(self.run_update().returncode, 0)
+        self.assertEqual(self.marker(installed), "new")
+        self.assertFalse(marker.exists())
+
+    def test_recovery_refuses_work_outside_install_directory(self):
+        installed = self.prepare_update()
+        work = self.base / f".{APP_NAME}.update.other1"
+        old = work / "old" / APP_NAME
+        old.parent.mkdir(parents=True)
+        shutil.move(str(installed), str(old))
+        marker = self.apps / f".{APP_NAME}.update-pending"
+        marker.write_text(f"{work}\n")
+        result = self.run_update()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(old.is_dir() and marker.exists())
+        self.assertFalse(installed.exists())
+        self.assertFalse(any(line.startswith("curl ") for line in self.log_lines()))
+
     def test_pending_marker_without_crash_is_cleaned_up(self):
         installed = self.prepare_update()
         marker = self.apps / f".{APP_NAME}.update-pending"
@@ -570,6 +672,7 @@ exit 0
         result = self.run_update(MOCK_KILL_INEFFECTIVE="1")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("旧进程仍未退出", result.stdout)
+        self.assertFalse(any(line.startswith(("open ", "launchctl bootstrap")) for line in self.log_lines()))
         self.assertEqual(self.marker(installed), "old")
         self.assertTrue(installed.exists())
 
@@ -738,6 +841,7 @@ echo "build" >> "$MOCK_LOG"
         self.assertEqual(result.returncode, 0, result.stdout)
         lines = self.log_lines()
         push = next(i for i, line in enumerate(lines) if line.startswith("git push"))
+        self.assertEqual(lines[push], "git push --no-follow-tags origin refs/tags/v9.9.9:refs/tags/v9.9.9")
         self.assertLess(lines.index("build"), push)
         self.assertLess(lines.index("self-test"), push)
         self.assertLess(next(i for i, line in enumerate(lines) if line.startswith("codesign --verify")), push)
@@ -832,7 +936,7 @@ echo "build" >> "$MOCK_LOG"
         lines = self.log_lines()
         self.assertFalse(any(line.startswith("git push") for line in lines))
         self.assertFalse(any(line.startswith("gh release create") for line in lines))
-        self.assertTrue(any("tag -d v9.9.9" in line for line in lines), lines)
+        self.assertTrue(any("update-ref -d refs/tags/v9.9.9 deadbeef" in line for line in lines), lines)
 
     def test_wrong_origin_is_rejected_before_tagging(self):
         project = self.prepare_release()
@@ -840,6 +944,24 @@ echo "build" >> "$MOCK_LOG"
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(line.startswith("git tag") for line in self.log_lines()))
         self.assertFalse(any(line.startswith("git push") for line in self.log_lines()))
+
+    def test_release_rejects_divergent_or_multiple_push_urls_without_echoing_them(self):
+        project = self.prepare_release()
+        other = "https://fixture-secret@github.com/someone/other-repository.git"
+        for value in [other, f"git@github.com:{REPO}.git\n{other}"]:
+            result = self.run_release(project, MOCK_PUSH_URL=value)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("fixture-secret", result.stdout)
+            self.assertFalse(any(line.startswith(("git fetch", "git tag", "git push", "build"))
+                                 for line in self.log_lines()))
+
+    def test_release_input_change_while_building_blocks_push(self):
+        project = self.prepare_release()
+        result = self.run_release(project, MOCK_CHANGED_AFTER_BUILD="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("build", self.log_lines())
+        self.assertFalse(any(line.startswith(("git push", "gh release create", "gh release upload"))
+                             for line in self.log_lines()))
 
     def test_wrong_updater_label_is_rejected_before_tagging(self):
         project = self.prepare_release()
@@ -894,6 +1016,34 @@ echo "build" >> "$MOCK_LOG"
         self.assertEqual((work / "result").read_text(), "17")
         self.assertEqual((work / "progress").read_text().splitlines(), ["v2.0.0", "/tmp/app with spaces"])
         self.assertEqual((work / "user-created-file").stat().st_mode & 0o777, 0o640)
+
+    def test_update_failure_dialog_fallback_starts_at_swap(self):
+        source = (ROOT / f"{EXECUTABLE}.swift").read_text()
+        match = re.search(r'let wrapperText = """\n(.*?)\n\s*"""', source, re.DOTALL)
+        self.assertIsNotNone(match)
+        wrapper_text = textwrap.dedent(match.group(1))
+        # Run the real failure path with no installer, macOS dialog or network.
+        self.assertEqual(wrapper_text.count("/usr/bin/osascript"), 1)
+        wrapper_text = wrapper_text.replace("/usr/bin/osascript", '/bin/bash "$1/fake-alert"')
+        for name, step, count in [
+            ("before swap", "3/5", 0),
+            ("swap started", "4/5", 1),
+        ]:
+            with self.subTest(name=name):
+                work = self.base / name
+                work.mkdir(mode=0o700)
+                wrapper = work / "run.sh"
+                wrapper.write_text(wrapper_text + "\n")
+                (work / "update.sh").write_text(f'echo "==> {step} fixture"\necho "!! test failure"\nexit 17\n')
+                (work / "fake-alert").write_text('echo "$2" >> alerts\n')
+                result = subprocess.run(
+                    ["/bin/bash", str(wrapper), str(work), "v9.9.9", "/tmp/mock.app"],
+                    cwd=work, capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual(result.returncode, 17)
+                self.assertEqual((work / "result").read_text(), "17")
+                alerts = work / "alerts"
+                self.assertEqual(alerts.read_text().splitlines() if alerts.exists() else [], ["!! test failure"] * count)
 
     def test_codesign_failure_blocks_build(self):
         project = self.base / "build-project"

@@ -71,10 +71,10 @@ final class MoonReading: NSButton {
             MoonPalette.valueColor(RemainingColorTier(remaining: quota.remaining), normal: MoonPalette.silver)
         let warning = quota.comparison?.needsWarning(reset: quota.resetPresentation) == true
         let state: String?
-        if muted && !elapsed { state = "未更新" }
+        if muted && !elapsed { state = quota.readingIssue == .stale ? "已过期" : "未更新" }
         else if ratio == 0 && (warning || quota.windowDuration == QuotaPace.monthDuration) { state = "已用尽" }
         else { state = warning ? "偏低" : nil }
-        let titleText = state.map { layout == .fullWidth ? $0 : "剩余 · " + $0 } ?? "剩余"
+        let titleText = state.map { layout == .fullWidth || quota.usesReadingDetails ? $0 : "剩余 · " + $0 } ?? "剩余"
         caption = PanelUI.label(quota.title + titleText, size: hero ? 13 : 12, weight: .medium,
                                 color: MoonPalette.caption, wrapping: false)
         let size: CGFloat = hero ? (value.count > 3 ? 51 : 57) : (layout == .fullWidth ? 25 : 28)
@@ -186,7 +186,7 @@ final class MoonReading: NSButton {
         pinMark.isHidden = !pinned
         caption.textColor = comparing ? MoonPalette.gold : highContrast ? .white : MoonPalette.caption
         resetLabel.textColor = highContrast ? .white : MoonPalette.reset
-        setAccessibilityValue([pinned ? "已固定" : nil, valueLabel.stringValue, quota.resetDisplayText,
+        setAccessibilityValue([pinned ? "已固定" : nil, quota.compactIssue, valueLabel.stringValue, quota.resetDisplayText,
                                quota.paceDetail, quota.comparison?.detail].compactMap { $0 }.joined(separator: "，"))
     }
     override func updateTrackingAreas() {
@@ -251,7 +251,7 @@ final class MoonQuotaSection: NSView {
         PanelUI.addFullWidth(hero, to: stack)
         let body = PanelUI.stack(spacing: 11)
         let showsComparison = quotas.contains { $0.comparison != nil }
-        let pad: CGFloat = showsComparison && quotas.allSatisfy({ $0.notices.isEmpty }) ? 0 : 12
+        let pad: CGFloat = showsComparison && quotas.allSatisfy({ $0.notices.isEmpty || $0.usesReadingDetails }) ? 0 : 12
         let inset = ExplorerQuotaBarMetrics.horizontalInset
         body.edgeInsets = NSEdgeInsets(top: 12, left: inset, bottom: pad, right: inset)
         body.alignment = .leading
@@ -299,7 +299,7 @@ final class MoonQuotaSection: NSView {
                 explanation.centerYAnchor.constraint(equalTo: hint.centerYAnchor)
             ])
         }
-        for quota in quotas {
+        for quota in quotas where !quota.usesReadingDetails {
             for notice in quota.notices {
                 let color: NSColor
                 switch notice.level {

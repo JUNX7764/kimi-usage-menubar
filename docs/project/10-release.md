@@ -20,12 +20,14 @@ git status --short
 ./build.sh
 ./KimiUsage.app/Contents/MacOS/KimiUsage --self-test
 python3 -m unittest discover -s tests -p '*_test.py'
-bash -n build.sh scripts/update.sh scripts/release.sh
+git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 ```
 
 发布前由 Agent 对比上一正式版与目标版本，核实实际改动并编写、提交 `release-notes/vX.Y.Z.md`。脚本拒绝缺失或空白说明；已有 Release 正文与文件不一致时停止，不自动覆盖。
 
-发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。检查个人套餐缺少周窗、带旧 `usage`、额外有效周窗、Code 与 Web 回调顺序相反、备援及到期。验证已到期的 Code 不压过新 Web 余额，读取失败立刻提示，缺套餐的成功响应清空旧名称。检查 28 至 31 天模拟周期与未知起点估算。菜单栏固定 `5H`、`1M`，底栏时间对应 5 小时。月度历史专项回归应覆盖同周期下调、持续波动后换期、重启确认，以及不改写旧周历史。用 `--visual-preview-quota-one --visual-preview-month-backup --visual-preview-narrow` 检查上次记录时间、选中恢复及辅助功能。检查有周历史时能查阅「旧周额度记录」，未结束的旧周标记不完整。核对 README 的下载链接和版本提示与发布状态一致。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry`、`--visual-preview-quota-history --visual-preview-test` 和 `--visual-preview --visual-preview-moon-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+发布前用离线自检验证换号时旧回调被丢弃、配置恢复立即补查和设备统计保留。检查个人套餐缺少周窗、带旧 `usage`、额外有效周窗、Code 与 Web 回调顺序相反、备援及到期。验证已到期的 Code 不压过新 Web 余额，读取失败保留原始诊断，首次短暂网络异常与连续失败按规则分别标记，缺套餐的成功响应清空旧名称。检查 28 至 31 天模拟周期与未知起点估算。菜单栏固定 `5H`、`1M`，底栏时间对应 5 小时。月度历史专项回归应覆盖同周期下调、持续波动后换期、重启确认，以及不改写旧周历史。用 `--visual-preview-quota-one --visual-preview-month-backup --visual-preview-narrow` 检查上次记录时间、选中恢复及辅助功能。检查有周历史时能查阅「旧周额度记录」，未结束的旧周标记不完整。核对 README 的下载链接和版本提示与发布状态一致。面板验收需覆盖 `--visual-preview-tight --visual-preview-narrow --visual-preview-quota-pace-geometry`、`--visual-preview-quota-history --visual-preview-test` 和 `--visual-preview --visual-preview-moon-test`。原生预览可组合 `--visual-preview-quota-correction --visual-preview-partial` 检查两类提示。
+
+用 `--visual-preview --visual-preview-notice-test --visual-preview-zcode-failure --visual-preview-narrow` 检查读取详情和恢复。分别换用 `--visual-preview-partial`、`--visual-preview-states`、`--visual-preview-transient`、`--visual-preview-single-error`、`--visual-preview-local-stale` 和 `--visual-preview-login`。在明细分别验证 `--visual-preview-quota-save-failed` 和 `--visual-preview-quota-load-failed`。追加 `--visual-preview-update-available` 检查原有横幅和版本按钮，在下载和安装阶段确认进度替换横幅。经典与月相各跑一次。
 
 用 `--visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details` 检查月相连续分区，再加 `--visual-preview-narrow --visual-preview-tools --visual-preview-cache`，滚动到末尾核对窄面板底部的文字和比例条。在月相概览和明细中核对 5 小时主读数和下方通栏月度读数，检查连续横条、分段圆点和香槟金参考线。悬停额度读数及说明行，确认只在面板内显示差值。核对月海深蓝背景止于额度区，概览和明细中版本号均可见，默认顺序切换时日图不跳动。检查月相周期图、日期对比、缓存名称与底栏时间不会重复弹出同文。预览中切回经典，检查原有提示、独立卡片和本次预览调整的布局。
 
@@ -35,7 +37,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 确认工作区干净、HEAD 已推送且版本号符合变更类型后，执行 `scripts/release.sh vX.Y.Z`。
 
-脚本自动完成远端与身份检查、标签创建、构建、二进制自检、ad-hoc 签名验证、DMG / ZIP 打包与校验、SHA256 生成以及 Release 创建或补全。
+脚本在拉取前及推送前分别核对工作区、origin 拉取地址和所有推送地址。只接受目标仓库的单一推送地址。先确认 HEAD 与 origin/main 一致，再创建或核对标签，构建、自检、验证 ad-hoc 签名，打包 DMG 和 ZIP 并生成 SHA256。推送前再次核对 HEAD 和标签指向构建提交，只推送该标签。推送前中断时，仅清理本次创建且目标未变的本地标签。
+
+公开版缺少附件时停止，不自动覆盖或补传。草稿缺附件且已有附件摘要与本次产物一致时才补传缺失项。已齐全的正式版或草稿均保持原样。
 
 **脚本不会自动执行 Python 回归、真实面板更新、崩溃回滚或最低系统版本验收。**
 
@@ -61,7 +65,9 @@ bash -n build.sh scripts/update.sh scripts/release.sh
 
 ## 5. 回滚与事故处理
 
-更新脚本在联网下载前即校验当前构建版本可比较性/升级方向、多副本冲突与 LaunchAgent 已加载路径，异常直接中止而不下载；换包停旧通过短间隔轮询（最多 25 × 0.2s）确认旧进程退出后再切换。在停止旧进程后失败时，回滚只卸载本轮成功加载且仍指向本副本的 LaunchAgent，再恢复旧包并按自启偏好尝试重启。进程存在不等于应用健康，发布者仍需保留上一个已知可用的 Release 和安装包。
+更新脚本在联网前核对应用原名 `KimiUsage.app`、Bundle ID、可执行文件、升级方向、多副本冲突与已加载服务指向。要求 `KimiUsage.zip.sha256` 与在下载目录执行 `shasum -a 256 KimiUsage.zip` 生成的单行内容完全一致。暂存后再次核对签名、包身份、目标版本、当前安装版本和服务指向。停旧时最多轮询 25 次，每次间隔 0.2 秒，确认退出后再切换。
+
+回滚只卸载本轮加载且仍指向本副本的 LaunchAgent。优先移回旧包，失败时先向同一文件系统的临时目录复制，再移到安装位置。无法恢复时保留原备份和中断标记。下次运行脚本时只从安装目录旁符合命名规则的暂存目录恢复。进程存在不足以证明应用健康，发布者仍需保留上一个已知可用的 Release 和安装包。
 
 更新器拒绝降级。出现严重问题时，应撤回或预发布化受影响 Release，并发布版本号更高的修复版，而不是依赖自动降级。
 

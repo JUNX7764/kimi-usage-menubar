@@ -24,25 +24,56 @@ NEW_VERSION=""
 TARGET_TAG="$1"
 INSTALLED="$2"
 [[ "$TARGET_TAG" =~ ^v?[0-9]+(\.[0-9]+)+$ ]] || { echo "!! 目标版本无效"; exit 1; }
-[ -d "$(dirname "$INSTALLED")" ] || { echo "!! 应用路径无效"; exit 1; }
-INSTALLED="$(cd "$(dirname "$INSTALLED")" && pwd -P)/${APP_NAME}"
+[[ "$(basename "$INSTALLED")" = "$APP_NAME" && -d "$(dirname "$INSTALLED")" && ! -L "$INSTALLED" ]] ||
+    { echo "!! 应用路径无效，请确认应用名为 ${APP_NAME} 且不是替身"; exit 1; }
+INSTALL_DIR="$(cd "$(dirname "$INSTALLED")" && pwd -P)"
+INSTALLED="$INSTALL_DIR/$APP_NAME"
 # 换包两步 mv 之间被 SIGKILL/断电的自愈标记：应用目录缺失时从这里找回暂存的旧包
-PENDING_MARK="$(dirname "$INSTALLED")/.${APP_NAME}.update-pending"
+PENDING_MARK="$INSTALL_DIR/.${APP_NAME}.update-pending"
+
+valid_bundle() {
+    local bundle="$1" plist="$1/Contents/Info.plist"
+    [ -d "$bundle" ] && [ ! -L "$bundle" ] && [ -x "$bundle/Contents/MacOS/$EXECUTABLE" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null)" = "$LABEL" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist" 2>/dev/null)" = "$EXECUTABLE" ]
+}
+
+# 复制兜底也先在同一文件系统内完成。复制失败不能在正式位置留下半个 .app。
+restore_backup() {
+    local backup="$1" copy_dir attempt
+    for attempt in 1 2 3; do
+        [ ! -e "$INSTALLED" ] && [ ! -L "$INSTALLED" ] || return 1
+        if mv "$backup" "$INSTALLED" 2>/dev/null; then return 0; fi
+        if [ "$attempt" != 3 ]; then sleep 0.2; fi
+    done
+    copy_dir="$(mktemp -d "$INSTALL_DIR/.${APP_NAME}.restore.XXXXXX")" || return 1
+    if cp -R "$backup" "$copy_dir/$APP_NAME" 2>/dev/null &&
+       valid_bundle "$copy_dir/$APP_NAME" && [ ! -e "$INSTALLED" ] && [ ! -L "$INSTALLED" ] &&
+       mv "$copy_dir/$APP_NAME" "$INSTALLED" 2>/dev/null; then
+        rmdir "$copy_dir" 2>/dev/null || true
+        echo "!! 已改用复制恢复，原备份保留在：$backup"
+        return 0
+    fi
+    rmdir "$copy_dir" 2>/dev/null || true
+    return 1
+}
 
 heal_interrupted_update() {
     [ -f "$PENDING_MARK" ] || return 0
     local work
-    work="$(head -n 1 "$PENDING_MARK" 2>/dev/null || true)"
-    rm -f "$PENDING_MARK"
-    if [ -d "$INSTALLED" ]; then
-        # 应用目录还在：说明没走到换包半途，无需恢复
+    if valid_bundle "$INSTALLED"; then
+        rm -f "$PENDING_MARK" || return 1
         return 0
     fi
+    work="$(head -n 1 "$PENDING_MARK" 2>/dev/null || true)"
     local old="${work}/old/${APP_NAME}"
-    if [ -n "$work" ] && [ -d "$old" ]; then
+    # 标记只能指向本应用旁的暂存目录。遇到异常路径或损坏备份时保留标记，允许重试。
+    if [[ "$work" = "$INSTALL_DIR/.${APP_NAME}.update."* && "${work##*.}" =~ ^[a-zA-Z0-9]+$ &&
+          "${work%/*}" = "$INSTALL_DIR" && ! -L "$work" && ! -L "$work/old" ]] && valid_bundle "$old"; then
         echo "==> 检测到上次更新中断（应用目录缺失），从暂存目录恢复旧版本"
-        if mv "$old" "$INSTALLED" 2>/dev/null || cp -R "$old" "$INSTALLED" 2>/dev/null; then
-            rm -rf "$work"
+        if restore_backup "$old"; then
+            rm -f "$PENDING_MARK" || return 1
+            rmdir "$work/old" "$work/new" "$work" 2>/dev/null || true
             echo "✅ 已恢复旧版本：${INSTALLED}"
             return 0
         fi
@@ -54,9 +85,8 @@ if ! heal_interrupted_update; then
     exit 1
 fi
 
-[ -d "$INSTALLED" ] && [ "$(basename "$INSTALLED")" = "$APP_NAME" ] || { echo "!! 应用路径无效"; exit 1; }
+valid_bundle "$INSTALLED" || { echo "!! 当前应用路径或标识无效"; exit 1; }
 BINARY="${INSTALLED}/Contents/MacOS/${EXECUTABLE}"
-[ -x "$BINARY" ] || { echo "!! 当前应用缺少可执行文件"; exit 1; }
 # 从下载目录直接运行的应用会被 Gatekeeper 挂载到只读的 App Translocation 位置，
 # 暂存与换包必然失败；在联网下载前就给出可操作的指引。
 case "$INSTALLED" in
@@ -168,24 +198,17 @@ rollback() {
     if [ "$BOOTSTRAPPED" = 1 ] && [ "$(loaded_program)" = "$BINARY" ]; then
         launchctl bootout "gui/${MYUID}/${LABEL}" >/dev/null 2>&1
     fi
+    # 停旧超时时旧包仍在运行，避免再 open -n 拉起第二个实例。
+    if [ ! -d "$BACKUP" ] && [ -n "$(target_pids)" ]; then return 0; fi
     stop_target
     sleep 1
     if [ -d "$BACKUP" ]; then
         if [ -d "$INSTALLED" ]; then
-            rm -rf "$INSTALLED"
+            mv "$INSTALLED" "$WORK/failed.app" || { echo "!! 无法移开新版本，备份保留在：$BACKUP"; return 1; }
         fi
-        local restored=0
-        for _ in 1 2 3; do
-            if mv "$BACKUP" "$INSTALLED" 2>/dev/null; then restored=1; break; fi
-            sleep 1
-        done
-        if [ "$restored" = 0 ]; then
-            if cp -R "$BACKUP" "$INSTALLED" 2>/dev/null; then
-                echo "!! mv 恢复失败，已改用 cp 恢复（备份保留在：${BACKUP}）"
-            else
-                echo "!! 旧包恢复失败，备份保留在：${BACKUP}"
-                return 1
-            fi
+        if ! restore_backup "$BACKUP"; then
+            echo "!! 旧包恢复失败，备份保留在：${BACKUP}"
+            return 1
         fi
     fi
     start_and_wait
@@ -199,7 +222,7 @@ on_exit() {
     fi
     rm -rf "$TMP"
     # 应用目录存在（含回滚成功）即清掉自愈标记；缺失时保留，供下次运行自愈
-    if [ -e "$INSTALLED" ]; then
+    if [ "$STOPPED" = 1 ] && valid_bundle "$INSTALLED"; then
         rm -f "$PENDING_MARK"
     fi
     if [ -n "$WORK" ]; then
@@ -277,7 +300,8 @@ if ! curl -fsSL --retry 2 --retry-delay 2 --max-time 60 -o "${TMP}/KimiUsage.zip
     echo "!! 校验文件下载失败（Release 缺少 SHA256 或网络异常），已中止"
     exit 1
 fi
-if ! (cd "$TMP" && shasum -a 256 -c KimiUsage.zip.sha256); then
+# 对固定 ZIP 计算摘要，与 release.sh 生成的单行清单逐字节比对。
+if ! (cd "$TMP" && shasum -a 256 KimiUsage.zip | cmp -s - KimiUsage.zip.sha256); then
     echo "!! 发布包 SHA256 校验失败，已中止"
     exit 1
 fi
@@ -287,8 +311,8 @@ if ! unzip -q -o "${TMP}/KimiUsage.zip" -d "$TMP"; then
 fi
 NEW_APP="${TMP}/${APP_NAME}"
 NEW_BINARY="${NEW_APP}/Contents/MacOS/${EXECUTABLE}"
-if [ ! -x "$NEW_BINARY" ]; then
-    echo "!! 发布包内容异常（缺可执行文件）"
+if ! valid_bundle "$NEW_APP"; then
+    echo "!! 发布包内容异常（应用标识或可执行文件无效）"
     exit 1
 fi
 if ! NEW_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "${NEW_APP}/Contents/Info.plist")"; then
@@ -322,7 +346,18 @@ if ! cp -R "$NEW_APP" "$STAGE"; then
     echo "!! 暂存新版本失败（磁盘空间或权限不足），已中止"
     exit 1
 fi
-[ -x "${STAGE}/Contents/MacOS/${EXECUTABLE}" ] || { echo "!! 暂存后的新版本内容异常，已中止"; exit 1; }
+if ! valid_bundle "$STAGE" ||
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "$STAGE/Contents/Info.plist")" != "$NEW_VERSION" ] ||
+    ! codesign --verify --deep --strict "$STAGE"; then
+    echo "!! 暂存后的新版本内容异常，已中止"
+    exit 1
+fi
+if ! valid_bundle "$INSTALLED" ||
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CUBuildVersion' "$INSTALLED/Contents/Info.plist")" != "$OLD_VERSION" ]; then
+    echo "!! 下载期间当前应用已发生变化，已中止"
+    exit 1
+fi
+inspect_launch_agent
 
 echo "==> 4/5 停止 ${LABEL} 并切换版本"
 if other_copy_running; then echo "!! 检测到另一应用副本正在运行，已中止"; exit 1; fi

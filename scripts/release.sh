@@ -10,7 +10,7 @@ LABEL="com.local.kimi-usage"
 TAG="${1:-}"
 TMP=""
 STAGING=""
-TAG_CREATED=0
+CREATED_TAG_OID=""
 TAG_PUSHED=0
 
 on_exit() {
@@ -18,8 +18,10 @@ on_exit() {
     trap - EXIT
     if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
     if [ -n "$STAGING" ]; then rm -rf "$STAGING"; fi
-    if [ "$rc" -ne 0 ] && [ "$TAG_CREATED" = 1 ] && [ "$TAG_PUSHED" = 0 ]; then
-        git -C "$DIR" tag -d "$TAG" >/dev/null 2>&1 || echo "!! 请手动删除本地 tag ${TAG}"
+    if [ "$rc" -ne 0 ] && [ -n "$CREATED_TAG_OID" ] && [ "$TAG_PUSHED" = 0 ]; then
+        # 只清理本轮创建的原始引用，其他进程移动过的 tag 保留给用户核对。
+        git -C "$DIR" update-ref -d "refs/tags/$TAG" "$CREATED_TAG_OID" >/dev/null 2>&1 ||
+            echo "!! 本地 tag ${TAG} 已变更或无法清理，请核对"
     fi
     exit "$rc"
 }
@@ -93,27 +95,33 @@ read_plan() {
     esac
 }
 
-# git diff 忽略未跟踪文件；不能让未提交的源码或版本说明进入带标签的产物。
-DIRTY="$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
-if [ -n "$DIRTY" ]; then
-    echo "!! 工作区有未提交的发布输入，请从干净检出发布" >&2
-    exit 1
-fi
+check_release_inputs() {
+    local dirty fetch_url push_url
+    # git diff 忽略未跟踪文件；不能让未提交的源码或版本说明进入带标签的产物。
+    dirty="$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
+    if [ -n "$dirty" ]; then
+        echo "!! 工作区有未提交的发布输入，请从干净检出发布" >&2
+        exit 1
+    fi
+    # fetch 和 push 可以分别配置，多个 pushurl 会同时推送。日志不回显可能带凭据的 URL。
+    fetch_url="$(git remote get-url origin)"
+    push_url="$(git remote get-url --push --all origin)"
+    local url
+    for url in "$fetch_url" "$push_url"; do
+        case "${url%.git}" in
+            "https://github.com/$REPO"|"git@github.com:$REPO"|"ssh://git@github.com/$REPO") ;;
+            *) echo "!! origin 拉取或推送地址与唯一发布目标 ${REPO} 不一致" >&2; exit 1 ;;
+        esac
+    done
+}
+check_release_inputs
 git fetch origin main --quiet
-if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+BUILD_COMMIT="$(git rev-parse HEAD)"
+if [ "$BUILD_COMMIT" != "$(git rev-parse origin/main)" ]; then
     echo "!! 本地 HEAD 与 origin/main 不一致，先 push"
     exit 1
 fi
 
-ORIGIN="$(git remote get-url origin)"
-ORIGIN="${ORIGIN%.git}"
-ORIGIN="${ORIGIN#https://github.com/}"
-ORIGIN="${ORIGIN#git@github.com:}"
-ORIGIN="${ORIGIN#ssh://git@github.com/}"
-if [ "$ORIGIN" != "$REPO" ]; then
-    echo "!! origin 仓库 ${ORIGIN} 与发布目标 ${REPO} 不一致"
-    exit 1
-fi
 for expected in \
     "REPO=\"${REPO}\"" \
     "APP_NAME=\"${APP_NAME}\"" \
@@ -136,7 +144,7 @@ if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
     fi
 else
     git tag "$TAG"
-    TAG_CREATED=1
+    CREATED_TAG_OID="$(git rev-parse "refs/tags/$TAG")"
 fi
 
 echo "==> 构建 ${TAG}（本地 tag 用于版本注入）"
@@ -158,7 +166,7 @@ cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 hdiutil create -volname "$EXECUTABLE $TAG" -srcfolder "$STAGING" -ov -format UDZO "$TMP/$EXECUTABLE.dmg" >/dev/null
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$TMP/$EXECUTABLE.zip"
-# zip 附带 SHA256 校验文件：update.sh 下载后 shasum -c 校验，缺失或不匹配即中止
+# update.sh 对固定 ZIP 重新生成相同格式的单行清单并逐字节比对。
 (cd "$TMP" && shasum -a 256 "$EXECUTABLE.zip" > "$EXECUTABLE.zip.sha256")
 hdiutil verify "$TMP/$EXECUTABLE.dmg" >/dev/null
 unzip -t "$TMP/$EXECUTABLE.zip" >/dev/null
@@ -170,7 +178,13 @@ if [ "$INITIAL_STATE" = draft ] && [ "$STATE" = absent ]; then
     exit 1
 fi
 echo "==> 推送 tag 并创建/补全 GitHub Release"
-git push origin "$TAG"
+check_release_inputs
+if [ "$(git rev-parse HEAD)" != "$BUILD_COMMIT" ] ||
+   [ "$(git rev-parse "refs/tags/${TAG}^{commit}")" != "$BUILD_COMMIT" ]; then
+    echo "!! 构建期间提交或标签发生变化，停止发布" >&2
+    exit 1
+fi
+git push --no-follow-tags origin "refs/tags/$TAG:refs/tags/$TAG"
 TAG_PUSHED=1
 if [ "$STATE" = draft ]; then
     ASSETS=()

@@ -2,8 +2,6 @@
 
 在 Mac 菜单栏看 Kimi **5 小时和月度共享额度**各剩多少。点开查看重置时间、每期结余和各工具的 **Token 用量**。
 
-> 本页介绍开发版。双周期显示和月度额度回顾尚未发布，下方下载链接仍指向最近的正式版。
-
 **[下载 KimiUsage.dmg](https://github.com/JUNX7764/kimi-usage-menubar/releases/latest/download/KimiUsage.dmg)** · [版本说明](https://github.com/JUNX7764/kimi-usage-menubar/releases/latest) · [安装与使用](#安装与使用) · Apple Silicon Mac · macOS 13 或更高版本
 
 查账号额度需要安装并登录 Kimi 桌面端。本机 Token 统计无需登录。[匿名统计](#匿名统计)默认开启，可在首次启动前关闭。

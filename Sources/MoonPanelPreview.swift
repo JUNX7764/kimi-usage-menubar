@@ -592,6 +592,25 @@ extension UsagePanelController {
             guard button(details)?.title == "查看明细" else { return fail("close detail") }
         } else {
             let id = "kimi-heading-" + KimiPanelCardID.brief.title
+            func toggle() -> Bool {
+                guard let b = button(id) else { return false }
+                return b.sendAction(b.action, to: b.target)
+            }
+            guard toggle(), chart() == nil, toggle(), chart() != nil,
+                  button(id)?.layer?.animation(forKey: "fusion.turn") == nil
+            else { return fail("heading reversed before first frame") }
+            guard toggle(), let closing = button(id)?.layer else { return fail("heading arrow") }
+            advance(0.08)
+            let shown = closing.presentation()?.transform
+            guard toggle(), let opened = button(id)?.layer else { return fail("heading reversal") }
+            let turn = opened.animation(forKey: "fusion.turn") as? CAKeyframeAnimation
+            if reduced {
+                guard turn == nil else { return fail("reduced heading motion") }
+            } else {
+                guard let shown, shown.m12 < 0, let start = (turn?.values?.first as? NSValue)?.caTransform3DValue,
+                      abs(atan2(start.m12, start.m11) - .pi / 2 - atan2(shown.m12, shown.m11)) < 0.08
+                else { return fail("right and down chevrons must meet at the visible angle") }
+            }
             button(id)?.performClick(nil)
             guard chart() == nil else { return fail("collapse") }
             button(id)?.performClick(nil)

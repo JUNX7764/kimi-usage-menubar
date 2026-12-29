@@ -5370,13 +5370,15 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         window.makeFirstResponder(target)
     }
     private func toggleCard(_ id: KimiPanelCardID) {
+        func heading() -> KimiSectionHeading? {
+            guard let card = renderedCards[id] else { return nil }
+            return allDescendants(card).first { $0 is KimiSectionHeading } as? KimiSectionHeading
+        }
+        let priorTurn = heading()?.displayedTurn ?? 0
         let expanded = id == .history ? !historyExpanded : !panelLayout.isExpanded(id)
         setCardExpanded(expanded, for: id)
         refreshPanelLayout(replacing: id)
-        guard let card = renderedCards[id],
-              let heading = allDescendants(card).first(where: { $0 is KimiSectionHeading }) as? KimiSectionHeading
-              else { return }
-        heading.animateToggle(expanding: expanded)
+        heading()?.animateToggle(expanding: expanded, priorTurn: priorTurn)
     }
 
     @objc private func toggleUsage() { toggleCard(.usage) }
@@ -9182,10 +9184,7 @@ private final class PanelSymbolButton: PanelActionButton {
 
     private var turnOrigin = 0.0
     var activeTurn: (angle: Double, animation: CAAnimation)? {
-        guard let layer = glyph.layer, let animation = layer.animation(forKey: "fusion.turn") else { return nil }
-        // 同一轮事件中可能尚未提交，或新图层还没有展示帧，此时沿用重建前最后看到的角度。
-        let shown = animation.beginTime == 0 ? nil : layer.presentation()?.transform
-        return (shown.map { atan2($0.m12, $0.m11) } ?? turnOrigin, animation)
+        PanelMotion.activeTurn(of: glyph, origin: turnOrigin)
     }
 
     func resumeTurn(_ turn: (angle: Double, animation: CAAnimation)) {

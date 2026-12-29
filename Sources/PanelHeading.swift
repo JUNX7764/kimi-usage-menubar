@@ -118,10 +118,18 @@ final class KimiSectionHeading: NSStackView {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
-    func animateToggle(expanding: Bool) {
+    private var turnOrigin = 0.0
+    var displayedTurn: Double { PanelMotion.activeTurn(of: disclosure, origin: turnOrigin)?.angle ?? 0 }
+
+    func animateToggle(expanding: Bool, priorTurn: Double) {
         guard window != nil else { return }
         PanelMotion.pulse(self, color: .controlAccentColor)
-        PanelMotion.turn(disclosure, from: expanding ? .pi / 2 : -.pi / 2, duration: PanelMotion.content)
+        // 窗口坐标下右为 0°、下为 −90°。换符号后只转回上次已经走过的角度。
+        let quarter = Double.pi / 2
+        let remaining = quarter - abs(priorTurn)
+        guard remaining > 0 else { return }
+        turnOrigin = expanding ? remaining : -remaining
+        PanelMotion.turn(disclosure, from: turnOrigin, duration: PanelMotion.content * remaining / quarter)
     }
 }
 

@@ -70,6 +70,13 @@ enum PanelMotion {
         layer.add(rotation, forKey: "fusion.turn")
     }
 
+    /// 重建前的可见转角。同一轮事件内可能尚未提交，或新图层还没有展示帧，此时沿用记录的起点。
+    static func activeTurn(of view: NSView, origin: Double) -> (angle: Double, animation: CAAnimation)? {
+        guard let layer = view.layer, let animation = layer.animation(forKey: "fusion.turn") else { return nil }
+        let shown = animation.beginTime == 0 ? nil : layer.presentation()?.transform
+        return (shown.map { atan2($0.m12, $0.m11) } ?? origin, animation)
+    }
+
     static func appear(_ view: NSView, from opacity: Double = 0.45, offset: CGFloat = 0, delay: TimeInterval = 0) {
         guard view.window != nil, !reduced else { return }
         view.wantsLayer = true

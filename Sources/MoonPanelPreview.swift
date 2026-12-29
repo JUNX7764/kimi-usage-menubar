@@ -651,8 +651,16 @@ extension UsagePanelController {
         let prior = hover.frame
         hover.mouseEntered(with: enter)
         hover.updateLayer()
-        let hoverColor = hover.layer?.backgroundColor
-        guard (hover.layer?.animation(forKey: "fusion.hover") != nil) == !reduced else { return fail("hover feedback") }
+        guard let hoverColor = hover.layer?.backgroundColor,
+              (hover.layer?.animation(forKey: "fusion.hover") != nil) == !reduced else { return fail("hover feedback") }
+        // 在悬停途中模拟外观重解析为等透明度、不同 RGB 的颜色，不能残留旧插值。
+        let resolved = NSColor(srgbRed: 0.13, green: 0.72, blue: 0.48, alpha: hoverColor.alpha)
+        PanelMotion.tint(hover, resolved)
+        guard hover.layer?.animation(forKey: "fusion.hover") == nil,
+              hover.layer?.backgroundColor == resolved.cgColor else { return fail("stale hover after recoloring") }
+        hover.updateLayer()
+        guard hover.layer?.backgroundColor == hoverColor,
+              hover.layer?.animation(forKey: "fusion.hover") == nil else { return fail("hover color restoration") }
         hover.isHighlighted = true
         hover.updateLayer()
         guard hover.frame == prior, hover.layer?.backgroundColor != hoverColor,

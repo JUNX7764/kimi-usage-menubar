@@ -115,6 +115,9 @@ enum PanelMotion {
         // 悬停和按下通过底色透明度区分。挂窗或切换明暗外观只重新解析颜色，直接应用。
         if old?.alpha != new.alpha, old != nil || !(view is NSButton), view.window != nil {
             animate(layer, "backgroundColor", from: shown, to: new, duration: feedback, key: "hover")
+        } else {
+            // 等透明度的外观校色也要结束旧颜色的展示层插值。
+            layer.removeAnimation(forKey: "fusion.hover")
         }
     }
 

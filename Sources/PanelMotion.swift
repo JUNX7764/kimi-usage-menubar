@@ -12,7 +12,7 @@ enum PanelMotion {
     static let receipt = 0.80 / speed
     static let exit = 0.15 / speed
 
-    /// 阶梯入场总错峰有上限，长列表也不会积累等待时间。
+    /// 切换内容时总错峰有上限，长列表也不会积累等待时间。
     static func stagger(_ index: Int) -> TimeInterval {
         min(4, Double(max(0, index))) * 0.026 / speed
     }
@@ -112,7 +112,8 @@ enum PanelMotion {
         CATransaction.setDisableActions(true)
         layer.backgroundColor = new
         CATransaction.commit()
-        if old != nil || !(view is NSButton), view.window != nil {
+        // 悬停和按下通过底色透明度区分。挂窗或切换明暗外观只重新解析颜色，直接应用。
+        if old?.alpha != new.alpha, old != nil || !(view is NSButton), view.window != nil {
             animate(layer, "backgroundColor", from: shown, to: new, duration: feedback, key: "hover")
         }
     }

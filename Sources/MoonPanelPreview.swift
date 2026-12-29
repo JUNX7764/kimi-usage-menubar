@@ -443,14 +443,15 @@ extension UsagePanelController {
 
 extension UsagePanelController {
     /// 用当前 AppKit 控件的离屏绘制结果检查字形和 SF Symbol 的完整墨迹。只读假数据面板。
-    func verifyMotionForPreview(anchoredTo anchor: NSStatusBarButton) -> Bool {
+    func verifyMotionForPreview(open: (_ byHover: Bool) -> Void) -> Bool {
         func fail(_ why: String) -> Bool {
             fputs("KimiUsage motion test: FAIL: \(why)\n", stderr)
             return false
         }
-        guard previewSuppressesPersistence else { return fail("isolated preview") }
+        guard previewSuppressesPersistence, !isOpen, !popoverAnimatesForTest else { return fail("isolated static popover") }
+        open(false)
         guard isOpen else { return fail("popover not open") }
-        guard let window = keyWindowForPreview(), let root = window.contentView else { return fail("no window") }
+        guard let window = hoverPanelView.window, let root = window.contentView else { return fail("no window") }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func chart() -> DailyBarChartCanvas? {
             arrangedContentViewsForTest.flatMap(descendants).compactMap { $0 as? DailyBarChartCanvas }.first
@@ -463,7 +464,7 @@ extension UsagePanelController {
             URL(fileURLWithPath: String($0.dropFirst(output.count)), isDirectory: true)
         }
         func frame(_ name: String, check controls: [String] = []) -> Bool {
-            guard isOpen else { return fail("popover closed at \(name)") }
+            guard isOpen, let root = hoverPanelView.window?.contentView else { return fail("popover closed at \(name)") }
             root.layoutSubtreeIfNeeded()
             if let folder {
                 do {
@@ -519,7 +520,7 @@ extension UsagePanelController {
                 descendants(card).contains { $0 is DailyBarChartCanvas || $0.identifier?.rawValue == "kimi-heading-" + KimiPanelCardID.brief.title }
             }
         }
-        func sky() -> MoonPhaseView? { descendants(root).compactMap { $0 as? MoonPhaseView }.first }
+        func sky() -> MoonPhaseView? { descendants(hoverPanelView).compactMap { $0 as? MoonPhaseView }.first }
         func clearOfEffects() -> Bool {
             descendants(hoverPanelView).allSatisfy { view in
                 view.layer?.animation(forKey: "fusion.depth") == nil &&
@@ -540,17 +541,85 @@ extension UsagePanelController {
             }
             return count > 0 ? CGFloat(x) / CGFloat(count) / scale : nil
         }
+        // 同步检查首帧和错峰时段。递归读子图层，覆盖额度条填充、扫光和卡片衬底。
+        func motionKey(_ layer: CALayer) -> String? {
+            if let key = layer.animationKeys()?.first(where: { $0.hasPrefix("fusion.") || $0 == "panel.refresh" }) {
+                return key
+            }
+            for child in layer.sublayers ?? [] {
+                if let key = motionKey(child) { return key }
+            }
+            return nil
+        }
+        func stationary(_ stage: String) -> Bool {
+            guard isOpen, let layer = hoverPanelView.layer else { return fail("window missing at \(stage)") }
+            hoverPanelView.layoutSubtreeIfNeeded()
+            if let key = motionKey(layer) { return fail("\(key) at \(stage)") }
+            let views = descendants(hoverPanelView)
+            let labels = views.compactMap { $0 as? KimiAnimatedTokenLabel }
+            guard clearOfEffects(), let daily = chart(), !daily.revealing, daily.growthProgress == 1,
+                  views.compactMap({ $0 as? QuotaCycleChartCanvas }).allSatisfy({ !$0.revealing }),
+                  !labels.isEmpty, labels.allSatisfy({ !$0.isAnimatingForTest && $0.stringValue == $0.accessibilityValue() })
+            else { return fail("chart or reading at \(stage)") }
+            if design == .moon {
+                guard let section = arrangedContentViewsForTest.first as? MoonQuotaSection,
+                      let moon = sky(), moon.lighting.phase == 1, moon.lighting.orbit == 1,
+                      moon.shownRatio == section.readings.first?.quota.freshRatio,
+                      section.readings.allSatisfy({ !$0.meter.revealing && $0.meter.shownRatio == $0.quota.freshRatio })
+                else { return fail("moon or meter at \(stage)") }
+            } else {
+                guard let quota = arrangedContentViewsForTest.first as? QuotaSectionView, !quota.rows.isEmpty,
+                      quota.rows.allSatisfy({ row in
+                          guard let ratio = row.model.remainingRatio else { return false }
+                          let width = row.progress.trackFrameForTest.width
+                          return width > 0 && abs(row.progress.fillFrameForTest.width - width * ratio) < 0.01
+                      }) else { return fail("quota bar at \(stage)") }
+            }
+            print("static", stage, "daily", daily.growthProgress, "labels", labels.count)
+            return true
+        }
+        func checkOpening(_ name: String) -> Bool {
+            guard stationary(name), frame(name) else { return false }
+            let x = accents ? sky().flatMap(starX) : nil
+            advance(0.08)
+            guard stationary(name + "-mounted") else { return false }
+            // 只改变当前预览视图的外观，复现挂窗后 AppKit 再次解析动态色并布局。
+            let appearance = hoverPanelView.appearance
+            let dark = hoverPanelView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            hoverPanelView.appearance = NSAppearance(named: dark ? .aqua : .darkAqua)
+            applyBackgroundStyle()
+            hoverPanelView.needsLayout = true
+            advance(0.08)
+            guard stationary(name + "-layout") else { return false }
+            hoverPanelView.appearance = appearance
+            advance(0.08)
+            guard stationary(name + "-restored") else { return false }
+            advance(PanelMotion.light)
+            guard stationary(name + "-rest"), frame(name + "-rest") else { return false }
+            if design == .moon, accents {
+                guard let x, let end = sky().flatMap(starX), abs(x - end) < 0.5
+                else { return fail("star moved at \(name)") }
+            }
+            return true
+        }
+        guard checkOpening("01-open") else { return false }
+        // 通过设置页的「完成」动作触发整页过渡。开窗不再提供动画样本。
+        showCardSettings()
+        guard let editor = cardSettingsEditorForTest,
+              let done = descendants(editor).compactMap({ $0 as? NSButton }).first(where: { $0.title == "完成" }),
+              done.sendAction(done.action, to: done.target), !showingCardSettings,
+              let first = chart(), first.revealing == !reduced else { return fail("settings return") }
+        advance(0.08)
         let initialMoon = sky()
         let initialX = accents ? initialMoon.flatMap(starX) : nil
         let initialLight = initialMoon?.lighting
         let surfaces = arrangedContentViewsForTest.compactMap { ($0 as? PanelCardView)?.surface }
         let scales = surfaces.prefix(3).compactMap { $0.layer?.presentation()?.transform.m11 }
-        guard let first = chart(), first.revealing == !reduced, frame("01-open") else { return fail("opening") }
         advance(0.16)
         if accents {
             guard let card = briefCard(), let wave = PanelMotion.lightSample(card),
                   wave.opacity > 0.08, wave.position > 0.04, wave.position < 0.98 else { return fail("card light") }
-            print("entry", "surface scales", scales, "brief light", wave)
+            print("settings return", "surface scales", scales, "brief light", wave)
             if design == .moon {
                 guard let moon = initialMoon, let a = initialLight, let x = initialX, let y = starX(moon),
                       y > x + 3, moon.lighting.rim > 0, moon.lighting.glow > 0,
@@ -583,6 +652,7 @@ extension UsagePanelController {
         hover.mouseEntered(with: enter)
         hover.updateLayer()
         let hoverColor = hover.layer?.backgroundColor
+        guard (hover.layer?.animation(forKey: "fusion.hover") != nil) == !reduced else { return fail("hover feedback") }
         hover.isHighlighted = true
         hover.updateLayer()
         guard hover.frame == prior, hover.layer?.backgroundColor != hoverColor,
@@ -614,8 +684,15 @@ extension UsagePanelController {
             guard let b = button(toggleID) else { return false }
             return b.sendAction(b.action, to: b.target)
         }
-        if design == .moon { first.reveal(); advance(0.09) }
-        let progress = first.growthProgress
+        func switchRange() -> Bool {
+            guard let b = button(range) else { return false }
+            return b.sendAction(b.action, to: b.target)
+        }
+        if design == .moon {
+            guard switchRange(), switchRange(), chart()?.dayList.count == 30 else { return fail("range round trip") }
+            advance(0.09)
+        }
+        guard let progress = chart()?.growthProgress else { return fail("missing daily chart") }
         guard sendToggle() else { return fail("first scene change") }
         if design == .moon {
             guard sky() === initialMoon, chart()?.growthProgress == progress, chart()?.revealing == !reduced
@@ -744,24 +821,39 @@ extension UsagePanelController {
             guard new.displayedX == left, tap(toolsID) else { return fail("period did not settle") }
             if let daily = chart() { daily.scrollToVisible(daily.bounds) }
         }
-        guard let active = chart(), let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        // 固定比较后重开，恢复的月面和额度条也须直接就位。
+        let section = arrangedContentViewsForTest.first as? MoonQuotaSection
+        if design == .moon {
+            guard let section, let hero = section.readings.first, hero.sendAction(hero.action, to: hero.target),
+                  section.isComparisonPinned, hero.meter.revealing == accents,
+                  let moon = hero.moon, (moon.lighting.phase < 1) == accents else { return fail("pin lighting") }
+        }
+        // 在真实切换或展开的中途关闭，同时中断柱图和键盘读数过渡。
+        guard design == .moon ? switchRange() : (sendToggle() && sendToggle()),
+              let active = chart(), active.revealing == !reduced,
+              let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
             isARepeat: false, keyCode: 123) else { return fail("selection") }
         active.keyDown(with: key)
         let value = descendants(root).compactMap { $0 as? KimiAnimatedTokenLabel }.first
         guard value?.isAnimatingForTest == !reduced else { return fail("number transition") }
-        active.reveal()
         if let refresh = button(refresh) { refresh.isHighlighted = true }
         close()
-        guard !active.revealing, value?.isAnimatingForTest == false else { return fail("hidden animation") }
+        guard !active.revealing, value?.isAnimatingForTest == false,
+              section?.readings.first?.meter.revealing != true,
+              section?.readings.first?.moon?.lighting.phase ?? 1 == 1 else { return fail("hidden animation") }
         guard clearOfEffects() else { return fail("ornaments after close") }
-        show(anchoredTo: anchor)
-        advance(0.12)
-        guard isOpen, chart()?.revealing == !reduced, clearOfEffects() == !accents,
-              design != .moon || !accents || sky().map({ $0.lighting.phase < 1 }) == true else { return fail("reopen") }
-        let reopenedMoon = sky()
-        close()
-        guard clearOfEffects(), reopenedMoon.map({ $0.lighting.phase == 1 }) != false else { return fail("active close") }
+        for byHover in [false, true] {
+            guard !isOpen else { return fail("close before reopen") }
+            open(byHover)
+            guard presentedByHover == byHover, checkOpening(byHover ? "08-hover" : "07-reopen") else { return fail("reopen") }
+            if design == .moon, (arrangedContentViewsForTest.first as? MoonQuotaSection)?.isComparisonPinned != true {
+                return fail("lost pinned comparison")
+            }
+            let reopenedMoon = sky()
+            close()
+            guard clearOfEffects(), reopenedMoon.map({ $0.lighting.phase == 1 }) != false else { return fail("active close") }
+        }
         print("KimiUsage motion test: PASS", design.rawValue, "reduced", reduced)
         return true
     }

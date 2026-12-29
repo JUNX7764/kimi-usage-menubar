@@ -4370,6 +4370,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     /// 生产路径恒为 nil，popover 沿用系统继承外观。
     var previewAppearance: NSAppearance?
     var isOpen: Bool { popover.isShown }
+    var popoverAnimatesForTest: Bool { popover.animates }
 
     private let popover = NSPopover()
     private let contentController = NSViewController()
@@ -5155,7 +5156,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc private func cancelUpdateConfirmation() {
         updateConfirmation = nil
         refreshPanelLayout()
-        revealPanel()
+        animateContentChange()
     }
     @objc private func confirmUpdate() {
         guard let confirmation = updateConfirmation else { return }
@@ -5183,8 +5184,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     var readingOffsetForTest: CGFloat { scrollView.contentView.bounds.minY }
     var readingCardForTest: KimiPanelCardID? { readingPosition().card }
 
-    /// 主动打开、切换样式和退出设置时，按屏幕阅读顺序显现内容。滚出窗口的卡片不启动绘制。
-    private func revealPanel() {
+    /// 仅在面板内切换样式、恢复布局或返回主页面时播放。开窗、挂窗和外观重排直接显示最终内容。
+    private func animateContentChange() {
         guard isOpen, !PanelMotion.reduced else { return }
         PanelMotion.appear(headerContainer, from: 0.56)
         let visible = stack.arrangedSubviews.filter { !$0.visibleRect.isEmpty }
@@ -7381,7 +7382,6 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         } else {
             restore(savedPosition)
         }
-        revealPanel()
     }
 
     /// hover 面板第一次主动点击后固定，并恢复真实账号行。延迟到当前按钮/菜单事件结束再换展示副本。
@@ -7571,7 +7571,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         refreshPanelLayout()
         applyBackgroundStyle()
         restore(savedPosition)
-        revealPanel()
+        animateContentChange()
         contentController.view.window?.recalculateKeyViewLoop()
     }
 
@@ -7706,7 +7706,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc func finishCardSettings() {
         showingCardSettings = false
         refreshPanelLayout()
-        revealPanel()
+        animateContentChange()
         if let gear = headerSettingsButtonForTest { gear.window?.makeFirstResponder(gear) }
     }
 
@@ -7715,7 +7715,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         panelLayout.restoreDefaultArrangement()
         persistPanelLayout()
         refreshPanelLayout()
-        revealPanel()
+        animateContentChange()
     }
 
     /// 预览专用：直接覆盖卡片布局渲染（不读写生产偏好）；生产路径不经此方法。
@@ -10663,19 +10663,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.runBackgroundStyleMatrixTest(outputDirectory: String(arg.dropFirst("--visual-preview-background-test=".count)))
                 return
             }
+            if args.contains("--visual-preview-motion-test") {
+                // 在同一个事件内打开并采样，避免把开窗后的第一段动画漏掉。
+                let tick = Timer(timeInterval: 0, repeats: false) { _ in
+                    let passed = self.panelController.verifyMotionForPreview { byHover in
+                        if byHover { self.openPanel(byHover: true) } else { self.togglePanel() }
+                    }
+                    exit(passed ? 0 : 1)
+                }
+                RunLoop.main.add(tick, forMode: .common)
+                return
+            }
             self.panelController.toggle(anchoredTo: button)
             if args.contains("--visual-preview-failure-details") { self.panelController.toggleFailureDetails() }
             if args.contains("--visual-preview-notice-test") {
                 guard self.panelController.verifyNoticesForPreview() else { exit(1) }
                 print("KimiUsage notice test: PASS")
                 exit(0)
-            }
-            if args.contains("--visual-preview-motion-test") {
-                let tick = Timer(timeInterval: 0.08, repeats: false) { _ in
-                    exit(self.panelController.verifyMotionForPreview(anchoredTo: button) ? 0 : 1)
-                }
-                RunLoop.main.add(tick, forMode: .common)
-                return
             }
             if args.contains("--visual-preview-moon-test") {
                 guard self.panelController.verifyMoonForPreview() else { exit(1) }

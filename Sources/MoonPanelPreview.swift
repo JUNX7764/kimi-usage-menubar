@@ -563,6 +563,7 @@ extension UsagePanelController {
             else { return fail("chart or reading at \(stage)") }
             if design == .moon {
                 guard let section = arrangedContentViewsForTest.first as? MoonQuotaSection,
+                      section.explanation.layer?.animation(forKey: "fusion.appear") == nil,
                       let moon = sky(), moon.lighting.phase == 1, moon.lighting.orbit == 1,
                       moon.shownRatio == section.readings.first?.quota.freshRatio,
                       section.readings.allSatisfy({ !$0.meter.revealing && $0.meter.shownRatio == $0.quota.freshRatio })
@@ -832,8 +833,12 @@ extension UsagePanelController {
         // 固定比较后重开，恢复的月面和额度条也须直接就位。
         let section = arrangedContentViewsForTest.first as? MoonQuotaSection
         if design == .moon {
-            guard let section, let hero = section.readings.first, hero.sendAction(hero.action, to: hero.target),
+            guard let section, let hero = section.readings.first else { return fail("moon reading") }
+            let beforePin = section.explanation.stringValue
+            guard hero.sendAction(hero.action, to: hero.target),
                   section.isComparisonPinned, hero.meter.revealing == accents,
+                  beforePin == section.explanation.stringValue ||
+                      (section.explanation.layer?.animation(forKey: "fusion.appear") != nil) == !reduced,
                   let moon = hero.moon, (moon.lighting.phase < 1) == accents else { return fail("pin lighting") }
         }
         // 在真实切换或展开的中途关闭，同时中断柱图和键盘读数过渡。

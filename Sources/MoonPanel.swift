@@ -279,13 +279,13 @@ final class MoonQuotaSection: NSView {
                 guard let self, let row, row.quota.comparison != nil else { return }
                 self.inspected.removeAll { $0 == row.quota.title }
                 if active { self.inspected.append(row.quota.title) }
-                self.updateHint()
+                self.updateHint(animated: true)
             }
             row.onPin = { [weak self, weak row] in
                 guard let self, let row else { return }
                 self.pinned = self.pinned == row.quota.title ? nil : row.quota.title
                 self.onPin(self.pinned)
-                self.updateHint()
+                self.updateHint(animated: true)
             }
         }
         if showsComparison {
@@ -392,18 +392,19 @@ final class MoonQuotaSection: NSView {
             row.moon?.increasedContrast = increased
         }
         needsDisplay = true
-        updateHint()
+        // 重开时已固定的提示会根据实际宽度从短句切换为完整文案，布局和校色不播放交互动效。
+        updateHint(animated: false)
     }
 
     @discardableResult func cancelSelection() -> Bool {
         guard pinned != nil else { return false }
         pinned = nil
         onPin(nil)
-        updateHint()
+        updateHint(animated: true)
         return true
     }
 
-    private func updateHint() {
+    private func updateHint(animated: Bool) {
         let valid = readings.filter { $0.quota.comparison != nil }
         let selected = valid.first { $0.quota.title == (inspected.last ?? pinned) }
         let warning = valid.first { $0.quota.comparison?.needsWarning(reset: $0.quota.resetPresentation) == true }
@@ -424,7 +425,7 @@ final class MoonQuotaSection: NSView {
         }
         if explanation.stringValue != prefix + detail {
             explanation.stringValue = prefix + detail
-            PanelMotion.appear(explanation, from: 0.66, offset: 2)
+            if animated { PanelMotion.appear(explanation, from: 0.66, offset: 2) }
         }
         explanation.textColor = comparison.needsWarning(reset: row.quota.resetPresentation)
             ? MoonPalette.warning : (highContrast ? .white : MoonPalette.rgb(0xCBDCF2))

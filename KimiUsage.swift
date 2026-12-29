@@ -4743,6 +4743,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     private func installChrome(model: UsagePanelModel) {
         let window = contentController.view.window
+        let previousDetails = isOpen && canToggleMoonDetails ? moonDetailsButton : nil
+        let ongoingTurn = previousDetails?.activeTurn
         let focus = (window?.firstResponder as? NSView).flatMap { view in
             view.isDescendant(of: headerContainer) || view.isDescendant(of: footerContainer) ? view.identifier : nil
         }
@@ -4784,6 +4786,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             footer.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -16),
             footer.bottomAnchor.constraint(equalTo: footerContainer.bottomAnchor, constant: usesMoon ? -9 : -12)
         ])
+        // 固定悬停预览、切换天数或刷新也会重建底栏。同一箭头沿用原动画的时间线。
+        if let ongoingTurn, ongoingTurn.angle != 0, !PanelMotion.reduced,
+           let more = moonDetailsButton, more.title == previousDetails?.title {
+            more.resumeTurn(ongoingTurn)
+        }
         if let focus, let replacement = (allDescendants(header) + allDescendants(footer)).first(where: { $0.identifier == focus }) {
             window?.makeFirstResponder(replacement)
         }
@@ -5207,12 +5214,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
     }
 
+    private var moonDetailsButton: PanelSymbolButton? {
+        allDescendants(footerContainer).first { $0.identifier?.rawValue == "PanelRole.footer.details" } as? PanelSymbolButton
+    }
+
     private func refreshPanelLayout(reusingStableCards: Bool = false, replacing changedCard: KimiPanelCardID? = nil,
                                     anchor: NSView? = nil, changingDetails: Bool = false) {
         let reading = readingPosition()
         let clip = scrollView.contentView
         let anchorY = anchor.flatMap { $0.window == nil ? nil : PanelMotion.top($0, in: clip) }
         let animated = (changedCard != nil || changingDetails) && isOpen && !PanelMotion.reduced
+        let priorTurn = animated && changingDetails ? moonDetailsButton?.activeTurn?.angle : nil
         let cardTops = animated ? renderedCards.mapValues { PanelMotion.top($0, in: clip) } : [:]
         let rowTops = animated ? changedCard.flatMap { renderedCards[$0] }.map { motionRows(in: $0) } : nil
         let previousViews = animated ? changedCard.flatMap { renderedCards[$0] }.map(allDescendants) ?? [] : []
@@ -5305,8 +5317,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }
         }
         if changingDetails {
-            let more = allDescendants(footerContainer).first { $0.identifier?.rawValue == "PanelRole.footer.details" }
-            (more as? PanelSymbolButton)?.turnSymbol(from: .pi, duration: PanelMotion.move)
+            // 上下箭头本身相差半圈。反向时接续旧符号的可见角度，按剩余弧长缩短时长。
+            let remaining = Double.pi - abs(priorTurn ?? 0)
+            if remaining > 0 {
+                moonDetailsButton?.turnSymbol(from: showingMoonSummary ? -remaining : remaining,
+                                              duration: PanelMotion.move * remaining / .pi)
+            }
             PanelMotion.appear(footerContainer, from: 0.65)
             if let chart = activeDailyChart { PanelMotion.appear(chart, from: 0.72) }
         }
@@ -8040,8 +8056,9 @@ final class DailyBarChartCanvas: NSView, PanelMotionParticipant {
                 color = other.blended(withFraction: fraction * 0.18, of: accent) ?? other
             } else { color = other }
             let progress = PanelMotion.reveal(growth.value, index: index, count: days.count)
-            let height = amount == 0 ? 2 : min(chartHeight, max(3, chartHeight * fraction))
-            let rect = NSRect(x: x, y: 1, width: width, height: height * (0.12 + 0.88 * progress))
+            let height = KimiPanelVisuals.dailyBarHeight(isZero: amount == 0, fraction: fraction,
+                                                         chartHeight: chartHeight, progress: progress)
+            let rect = NSRect(x: x, y: 1, width: width, height: height)
             let tint = selected || fixed || amount == 0 || !growth.active ? color :
                 color.blended(withFraction: sin(progress * .pi) * 0.55, of: accent) ?? color
             tint.setFill()
@@ -9163,7 +9180,21 @@ private final class PanelSymbolButton: PanelActionButton {
         CTLineDraw(CTLineCreateWithAttributedString(attributedTitle), context)
     }
 
+    private var turnOrigin = 0.0
+    var activeTurn: (angle: Double, animation: CAAnimation)? {
+        guard let layer = glyph.layer, let animation = layer.animation(forKey: "fusion.turn") else { return nil }
+        // 同一轮事件中可能尚未提交，或新图层还没有展示帧，此时沿用重建前最后看到的角度。
+        let shown = animation.beginTime == 0 ? nil : layer.presentation()?.transform
+        return (shown.map { atan2($0.m12, $0.m11) } ?? turnOrigin, animation)
+    }
+
+    func resumeTurn(_ turn: (angle: Double, animation: CAAnimation)) {
+        turnOrigin = turn.angle
+        glyph.layer?.add(turn.animation, forKey: "fusion.turn")
+    }
+
     func turnSymbol(from angle: Double, duration: TimeInterval) {
+        turnOrigin = angle
         layoutSubtreeIfNeeded()
         PanelMotion.turn(glyph, from: angle, duration: duration)
     }
@@ -13184,6 +13215,34 @@ enum KimiOfflineRegression {
                 window.contentView = section
                 section.layoutSubtreeIfNeeded()
                 try expect(shows(lastCodeItem), "detaching a hovered chart left stale month details")
+                if !moon {
+                    // 在槽旁采样列底。用指定起点冻结移动首帧，避免依赖测试机器的帧率。
+                    chart.items = QuotaCyclePresentation.items(from: shortModel)
+                    chart.setFallback(nil)
+                    chart.finishMotion()
+                    let slots = chart.groupFramesForTest.map(\.slot)
+                    func checkBands(_ first: CGFloat, _ last: CGFloat) throws {
+                        guard let image = chart.bitmapImageRepForCachingDisplay(in: chart.bounds) else {
+                            throw Failure(description: "cannot render classic history")
+                        }
+                        chart.cacheDisplay(in: chart.bounds, to: image)
+                        let scale = CGFloat(image.pixelsWide) / chart.bounds.width
+                        for (slot, alpha) in [(slots[0], first), (slots[slots.count - 1], last)] {
+                            let pixel = image.colorAt(x: Int((slot.minX + 7) * scale), y: image.pixelsHigh / 2)
+                            try expect(abs((pixel?.alphaComponent ?? -1) - alpha) < 0.01,
+                                       "classic history doubled or lost column tint at \(chart.displayedIndex)")
+                        }
+                    }
+                    try checkBands(0, QuotaCycleVisualMetrics.selectedTintAlpha)
+                    try move(to: x)
+                    if !PanelMotion.reduced {
+                        try checkBands(0, QuotaCycleVisualMetrics.hoverTintAlpha)
+                        chart.moveSelection(from: 0.04)
+                        try checkBands(QuotaCycleVisualMetrics.hoverTintAlpha, QuotaCycleVisualMetrics.currentTintAlpha)
+                    }
+                    chart.finishMotion()
+                    try checkBands(QuotaCycleVisualMetrics.hoverTintAlpha, QuotaCycleVisualMetrics.currentTintAlpha)
+                }
                 if moon {
                     var cleared = false
                     chart.baseline = lastCodeItem

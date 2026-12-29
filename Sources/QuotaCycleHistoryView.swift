@@ -404,19 +404,17 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
         let effective = effectiveID
         guard !frames.isEmpty else { return }
         let allLabels = labelFrames(in: bounds)
-        if moonDetails, let first = frames.first {
-            let rect = first.slot.offsetBy(dx: CGFloat(cursor.value) * first.slot.width, dy: 0)
+        let slot = frames[0].slot
+        let cursorSlot = slot.offsetBy(dx: CGFloat(cursor.value) * slot.width, dy: 0)
+        if moonDetails {
             let ink = PanelAccent.codex.color
             ink.withAlphaComponent(hoveredID == nil ? 0.085 : 0.13).setFill()
-            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 0.5), xRadius: 7, yRadius: 7)
+            let path = NSBezierPath(roundedRect: cursorSlot.insetBy(dx: 1, dy: 0.5), xRadius: 7, yRadius: 7)
             path.fill()
             if PanelMotion.contrast { ink.setStroke(); path.stroke() }
-        }
-        if !moonDetails, cursor.active, let first = frames.first {
-            let x = first.slot.minX + CGFloat(cursor.value) * first.slot.width
-            PanelAccent.codex.color.withAlphaComponent(0.09).setFill()
-            NSBezierPath(roundedRect: CGRect(x: x + 1, y: 0, width: first.slot.width - 2,
-                                            height: first.track.height + 2), xRadius: 4, yRadius: 4).fill()
+        } else {
+            let current = items.firstIndex(where: \.isCurrent).map { frames[$0].slot }
+            drawClassicBackground(cursorSlot: cursorSlot, currentSlot: current)
         }
         for (index, (finalFrame, item)) in zip(frames, items).enumerated() {
             var frame = finalFrame
@@ -425,8 +423,6 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
                 let h = fill.height * (0.12 + 0.88 * progress)
                 frame.fill = CGRect(x: fill.minX, y: fill.maxY - h, width: fill.width, height: h)
             }
-            let hovered = item.id == hoveredID
-            let pinned = item.id == fallbackID && hoveredID == nil
             if moonDetails {
                 drawMoonTrack(frame, selected: item.id == effective)
                 if item.id == baseline?.id {
@@ -435,7 +431,7 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
                                  xRadius: 1, yRadius: 1).fill()
                 }
             } else {
-                drawClassicTrack(frame, hovered: hovered, pinned: pinned, current: item.isCurrent)
+                drawClassicTrack(frame, highlighted: item.id == effective)
             }
             let labels = allLabels[index]
             // 即使选中了历史记录，当前轮的圆点仍保留。
@@ -458,19 +454,33 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
         }
     }
 
-    private func drawClassicTrack(_ frame: GroupFrame, hovered: Bool, pinned: Bool, current: Bool) {
-        // 柔和列底层级（GLM v1.5.3 同款）：悬停 0.11 / 固定选中 0.08 / 当前轮 0.05；
-        // 圆角底只铺柱区（含 2pt 下探），日期/百分比行不铺。
-        if hovered || pinned || current {
-            let tint: CGFloat = hovered ? QuotaCycleVisualMetrics.hoverTintAlpha
-                : pinned ? QuotaCycleVisualMetrics.selectedTintAlpha
-                : QuotaCycleVisualMetrics.currentTintAlpha
-            PanelAccent.codex.color.withAlphaComponent(tint).setFill()
-            NSBezierPath(roundedRect: NSRect(x: frame.slot.minX + 1, y: 0,
-                width: max(0, frame.slot.width - 2),
-                height: QuotaCycleVisualMetrics.barAreaHeight + 2),
-                xRadius: 4, yRadius: 4).fill()
+    /// 悬停和固定共用一个移动底色，停下时沿用同一路径。当前轮只补画未被游标覆盖的部分。
+    private func drawClassicBackground(cursorSlot: CGRect, currentSlot: CGRect?) {
+        func band(_ slot: CGRect) -> NSBezierPath {
+            let rect = CGRect(x: slot.minX + 1, y: 0, width: max(0, slot.width - 2),
+                              height: QuotaCycleVisualMetrics.barAreaHeight + 2)
+            return NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
         }
+        let ink = PanelAccent.codex.color
+        let selection = effectiveID == nil ? nil : band(cursorSlot)
+        if let currentSlot, selection == nil || currentSlot != cursorSlot {
+            NSGraphicsContext.saveGraphicsState()
+            if let selection, currentSlot.intersects(cursorSlot) {
+                let outside = NSBezierPath(rect: bounds)
+                outside.append(selection)
+                outside.windingRule = .evenOdd
+                outside.addClip()
+            }
+            ink.withAlphaComponent(QuotaCycleVisualMetrics.currentTintAlpha).setFill()
+            band(currentSlot).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        let tint = hoveredID == nil ? QuotaCycleVisualMetrics.selectedTintAlpha : QuotaCycleVisualMetrics.hoverTintAlpha
+        ink.withAlphaComponent(tint).setFill()
+        selection?.fill()
+    }
+
+    private func drawClassicTrack(_ frame: GroupFrame, highlighted: Bool) {
         let trackPath = NSBezierPath(roundedRect: frame.track,
             xRadius: KimiPanelVisuals.slotCornerRadius,
             yRadius: KimiPanelVisuals.slotCornerRadius)
@@ -482,7 +492,7 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
             NSGraphicsContext.saveGraphicsState()
             trackPath.addClip()
             PanelAccent.codex.color.withAlphaComponent(
-                hovered || pinned ? QuotaCycleVisualMetrics.fillAlphaHighlighted
+                highlighted ? QuotaCycleVisualMetrics.fillAlphaHighlighted
                 : QuotaCycleVisualMetrics.fillAlpha).setFill()
             // isFlipped 画布：底边圆角路径渲染为视觉顶边圆角（GLM v1.5.3 同款顶边微圆）
             KimiPanelVisuals.bottomRoundedPath(

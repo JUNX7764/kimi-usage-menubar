@@ -53,6 +53,14 @@ enum KimiPanelVisuals {
         return path
     }
 
+    /// 仅用于有读数的日期。零值刻度不参与生长，正值从至少 3pt 开始，避免入场时与零值混淆。
+    static func dailyBarHeight(isZero: Bool, fraction: CGFloat, chartHeight: CGFloat, progress: CGFloat) -> CGFloat {
+        if isZero { return 2 }
+        let end = max(3, chartHeight * fraction)
+        let start = max(3, end * 0.12)
+        return min(chartHeight, start + (end - start) * progress)
+    }
+
     /// 每日柱：零值日保持直线短柱，正常柱顶边微圆（画布 y 向上，顶边 = maxY）。
     static func dailyBarPath(in rect: NSRect, isZero: Bool) -> NSBezierPath {
         isZero ? NSBezierPath(rect: rect)

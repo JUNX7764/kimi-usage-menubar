@@ -190,6 +190,19 @@ case "fusionMotion":
     }
     check(PanelMotion.reveal(0.3, index: 0, count: 30) > PanelMotion.reveal(0.3, index: 29, count: 30),
           "visible stagger independent of column count")
+    for fraction in [CGFloat(0), 0.000001, 0.1, 1] {
+        let heights = (0...20).map { step in
+            KimiPanelVisuals.dailyBarHeight(isZero: fraction == 0, fraction: fraction, chartHeight: 50,
+                progress: PanelMotion.reveal(Double(step) / 20, index: 4, count: 7))
+        }
+        if fraction == 0 {
+            check(heights.allSatisfy { $0 == 2 }, "zero day stays visible throughout reveal")
+        } else {
+            check(heights.min()! >= 3 && heights == heights.sorted() && heights.last == max(3, 50 * fraction),
+                  "positive days stay distinct from zero and grow to the recorded height")
+            if fraction > 0.06 { check(heights.first! < heights.last!, "positive wave still moves") }
+        }
+    }
     let steps = (-1...11).map { PanelMotion.ease(Double($0) / 10) }
     check(steps.first == 0 && steps.last == 1 && steps == steps.sorted(), "clamped monotonic easing")
     check(PanelMotion.ease(0.5) == 0.875 && PanelMotion.feedback < PanelMotion.content &&

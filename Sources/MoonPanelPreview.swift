@@ -557,6 +557,37 @@ extension UsagePanelController {
             advance(PanelMotion.light)
             guard frame("06-seven", check: [range, details]), button(range)?.bounds.width == width
                 else { return fail("range width") }
+            // 直接派发按钮动作，避免 performClick 的原生按下等待吞掉同一事务内的反转。
+            func pressDetails() -> Bool {
+                guard let b = button(details) else { return false }
+                return b.sendAction(b.action, to: b.target)
+            }
+            func arrow() -> CALayer? {
+                button(details)?.subviews.compactMap { ($0 as? NSImageView)?.layer }.first
+            }
+            guard pressDetails(), button(details)?.title == "查看明细",
+                  let closing = arrow(), (closing.animation(forKey: "fusion.turn") != nil) == !reduced,
+                  pressDetails(), button(details)?.title == "收起明细", let reopened = arrow(),
+                  reopened.animation(forKey: "fusion.turn") == nil
+            else { return fail("reversal before the first frame") }
+            guard pressDetails(), let moving = arrow() else { return fail("closing arrow") }
+            advance(0.10)
+            let shown = moving.presentation()?.transform
+            let began = moving.animation(forKey: "fusion.turn")?.beginTime
+            guard let change = button(range), change.sendAction(change.action, to: change.target),
+                  let replacement = arrow(), replacement.animation(forKey: "fusion.turn")?.beginTime == began
+            else { return fail("range switch interrupted the disclosure") }
+            guard pressDetails(), button(details)?.title == "收起明细", let reversed = arrow()
+            else { return fail("reverse disclosure") }
+            let turn = reversed.animation(forKey: "fusion.turn") as? CAKeyframeAnimation
+            if reduced {
+                guard turn == nil else { return fail("reduced motion reversed arrow") }
+            } else {
+                guard let shown, let start = (turn?.values?.first as? NSValue)?.caTransform3DValue,
+                      abs(shown.m12) > 0.05,
+                      hypot(shown.m11 + start.m11, shown.m12 + start.m12) < 0.08
+                else { return fail("opposite chevrons must meet at the visible angle") }
+            }
             button(details)?.performClick(nil)
             guard button(details)?.title == "查看明细" else { return fail("close detail") }
         } else {

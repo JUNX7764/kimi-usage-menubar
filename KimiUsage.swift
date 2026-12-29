@@ -12937,6 +12937,30 @@ enum KimiOfflineRegression {
                 window.contentView = section
                 section.layoutSubtreeIfNeeded()
                 try expect(shows(lastCodeItem), "detaching a hovered chart left stale month details")
+                if moon {
+                    var cleared = false
+                    chart.baseline = lastCodeItem
+                    chart.onBaseline = { cleared = $0 == nil }
+                    try expect(chart.accessibilityPerformPress() && cleared && chart.baseline == nil,
+                               "a paused monthly comparison must be dismissible")
+                    try expect(chart.accessibilityPerformPress() && chart.baseline == nil,
+                               "a paused month cannot become a new comparison baseline")
+                    for used in [43.0, 0.1] {
+                        var first = shortModel
+                        first.closed[0].startedAt = nil
+                        first.closed[0].lastObservedUsedPercent = used
+                        chart.items = QuotaCyclePresentation.items(from: first)
+                        let item = chart.items[0]
+                        chart.setFallback(item.id)
+                        section.layoutSubtreeIfNeeded()
+                        let labels = descendants(section).compactMap { $0 as? NSTextField }.filter {
+                            $0.stringValue == item.detailTitle || $0.stringValue == " · " + (item.remainderSummary ?? "")
+                        }
+                        try expect(item.detailTitle.contains("正常到期") && labels.count == 2 &&
+                                   labels.allSatisfy { $0.bounds.width + 1 >= $0.intrinsicContentSize.width },
+                                   "narrow first month must keep dates, expiry status and unused balance visible")
+                    }
+                }
             }
 
             let pendingItems = QuotaCyclePresentation.items(from: .previewPendingFixture)

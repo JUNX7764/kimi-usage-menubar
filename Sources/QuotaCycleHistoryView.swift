@@ -144,7 +144,8 @@ enum QuotaCyclePresentation {
             let first = record.startedAt == nil ? date + "起记录" : date
             title = "\(first)–\(dayLabel(record.expectedResetAt)) · 正常到期"
             let remainder = record.wasObservedFull ? "已用满" : "到期未用约 \(remaining)"
-            remainderSummary = remainder
+            // 首月多了“起记录”，窄窗中保留完整年份和“正常到期”，详细读数仍供辅助功能使用。
+            remainderSummary = record.startedAt == nil && !record.wasObservedFull ? "约余 \(remaining)" : remainder
             value = "最后观测已用 \(formattedUsed) · \(remainder)"
             spokenEnd = "正常到期"
         case .windowChanged:
@@ -237,7 +238,8 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
     }
 
     private func toggleBaseline(_ item: QuotaCycleItem) {
-        guard moonDetails, item.comparable else { return }
+        // 暂停比较只限制新固定，用户仍可主动解除已有基准。
+        guard moonDetails, item.comparable || baseline?.id == item.id else { return }
         baseline = baseline?.id == item.id ? nil : item
         onBaseline?(baseline?.id)
     }

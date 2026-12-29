@@ -224,7 +224,19 @@ enum QuotaCyclePresentation {
 final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
     private let cursor = PanelTween(0)
     private var hasCursor = false
-    func finishMotion() { cursor.finish(); needsDisplay = true }
+    private let growth = PanelTween(1)
+    var revealing: Bool { growth.active }
+    var displayedIndex: Double { cursor.value }
+    func moveSelection(from origin: Double) {
+        cursor.run(in: self, from: origin, to: cursor.target, duration: PanelMotion.feedback)
+    }
+
+    func reveal() {
+        guard !visibleRect.isEmpty, items.contains(where: { $0.usedPercent > 0 }) else { return }
+        growth.run(in: self, from: 0, to: 1, duration: PanelMotion.light, linear: true)
+    }
+
+    func finishMotion() { cursor.finish(); growth.finish(); needsDisplay = true }
     var baseline: QuotaCycleItem?
     var onBaseline: ((UUID?) -> Void)?
 
@@ -304,9 +316,11 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
     private func syncSelection() {
         let item = items.first { $0.id == effectiveID } ?? items.last
         if !moonDetails { toolTip = item.map { "\($0.detailTitle)\n\($0.detailValue)" } }
-        if moonDetails, let item, let index = items.firstIndex(where: { $0.id == item.id }) {
+        if let item, let index = items.firstIndex(where: { $0.id == item.id }) {
             cursor.run(in: self, to: Double(index), duration: hasCursor ? PanelMotion.feedback : 0)
             hasCursor = true
+        }
+        if moonDetails, let item {
             setAccessibilityHelp([item.detailValue, item.comparison(to: baseline),
                 "左右键切换订阅月，空格或回车固定比较基准，Esc 取消"].compactMap { $0 }.joined(separator: "，"))
         }
@@ -364,7 +378,7 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
     /// 仅用刻度切分轨道，填充始终按观测比例裁切，不把余量四舍五入到整格。
     private func drawMoonTrack(_ frame: GroupFrame, selected: Bool) {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let contrast = PanelMotion.contrast
         let ink = PanelAccent.codex.color
         let ruler = NSBezierPath()
         let pitch = frame.track.height / 12
@@ -398,7 +412,19 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
             path.fill()
             if PanelMotion.contrast { ink.setStroke(); path.stroke() }
         }
-        for (index, (frame, item)) in zip(frames, items).enumerated() {
+        if !moonDetails, cursor.active, let first = frames.first {
+            let x = first.slot.minX + CGFloat(cursor.value) * first.slot.width
+            PanelAccent.codex.color.withAlphaComponent(0.09).setFill()
+            NSBezierPath(roundedRect: CGRect(x: x + 1, y: 0, width: first.slot.width - 2,
+                                            height: first.track.height + 2), xRadius: 4, yRadius: 4).fill()
+        }
+        for (index, (finalFrame, item)) in zip(frames, items).enumerated() {
+            var frame = finalFrame
+            if growth.active, let fill = frame.fill {
+                let progress = PanelMotion.reveal(growth.value, index: index, count: frames.count)
+                let h = fill.height * (0.12 + 0.88 * progress)
+                frame.fill = CGRect(x: fill.minX, y: fill.maxY - h, width: fill.width, height: h)
+            }
             let hovered = item.id == hoveredID
             let pinned = item.id == fallbackID && hoveredID == nil
             if moonDetails {

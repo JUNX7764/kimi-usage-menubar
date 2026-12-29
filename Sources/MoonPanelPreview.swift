@@ -440,3 +440,144 @@ extension UsagePanelController {
         return render(original)
     }
 }
+
+extension UsagePanelController {
+    /// 用当前 AppKit 控件的离屏绘制结果检查字形和 SF Symbol 的完整墨迹。只读假数据面板。
+    func verifyMotionForPreview() -> Bool {
+        func fail(_ why: String) -> Bool {
+            fputs("KimiUsage motion test: FAIL: \(why)\n", stderr)
+            return false
+        }
+        guard previewSuppressesPersistence else { return fail("isolated preview") }
+        guard isOpen else { return fail("popover not open") }
+        guard let window = keyWindowForPreview(), let root = window.contentView else { return fail("no window") }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func chart() -> DailyBarChartCanvas? {
+            arrangedContentViewsForTest.flatMap(descendants).compactMap { $0 as? DailyBarChartCanvas }.first
+        }
+        func button(_ name: String) -> NSButton? {
+            descendants(root).first(where: { $0.identifier?.rawValue == name }) as? NSButton
+        }
+        let output = "--visual-preview-motion-output="
+        let folder = CommandLine.arguments.first { $0.hasPrefix(output) }.map {
+            URL(fileURLWithPath: String($0.dropFirst(output.count)), isDirectory: true)
+        }
+        func frame(_ name: String, check controls: [String] = []) -> Bool {
+            guard isOpen else { return fail("popover closed at \(name)") }
+            root.layoutSubtreeIfNeeded()
+            if let folder {
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    guard let shot = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return false }
+                    root.cacheDisplay(in: root.bounds, to: shot)
+                    guard let png = shot.representation(using: .png, properties: [:]) else { return false }
+                    try png.write(to: folder.appendingPathComponent(name + ".png"), options: .atomic)
+                } catch { return fail("writing \(name)") }
+            }
+            for id in controls {
+                guard let control = button(id),
+                      let image = control.bitmapImageRepForCachingDisplay(in: control.bounds)
+                    else { return fail("missing \(id)") }
+                let rect = control.bounds
+                control.cacheDisplay(in: rect, to: image)
+                let w = image.pixelsWide, h = image.pixelsHigh
+                let scale = CGFloat(w) / rect.width
+                guard w > 8, h > 8 else { return fail("empty button") }
+                let dark = control.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                func luma(_ i: Int, _ j: Int) -> CGFloat {
+                    guard let c = image.colorAt(x: i, y: j)?.usingColorSpace(.sRGB) else { return 0 }
+                    let ink = (c.redComponent + 2 * c.greenComponent + c.blueComponent) / 4
+                    return c.alphaComponent * (dark ? ink : 1 - ink)
+                }
+                let background = luma(2, h / 2)
+                var left = w, right = w, top = h, bottom = h
+                for j in 1..<(h - 1) {
+                    for i in 1..<(w - 1) where abs(luma(i, j) - background) > 0.24 {
+                        left = min(left, i)
+                        right = min(right, w - 1 - i)
+                        top = min(top, j)
+                        bottom = min(bottom, h - 1 - j)
+                    }
+                }
+                print("ink", name, id, "scale", scale, "padding px L/R/T/B", left, right, top, bottom)
+                guard left + right < w, top + bottom < h, min(left, right) >= Int(scale * (id == "kimi-trend-range" ? 3 : 7)),
+                      CGFloat(abs(left - right)) <= scale * 2, CGFloat(abs(top - bottom)) <= scale * 2
+                else { return fail("\(id) ink not centered") }
+                for fraction in [0.05, 0.5, 0.95] {
+                    let pos = control.convert(NSPoint(x: fraction * rect.width, y: rect.height / 2), to: root.superview)
+                    if root.hitTest(pos) !== control { return fail("\(id) hit area") }
+                }
+            }
+            return true
+        }
+        func advance(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        let reduced = PanelMotion.reduced
+        let details = "PanelRole.footer.details", range = "kimi-trend-range", refresh = "PanelRole.footer.refresh"
+        guard let first = chart(), first.revealing == !reduced, frame("01-open") else { return fail("opening") }
+        advance(0.16)
+        guard frame("02-growth") else { return false }
+        advance(PanelMotion.light)
+        guard !first.revealing, frame("03-rest", check: design == .moon ? [details, range, refresh] : [refresh])
+            else { return fail("settled panel") }
+        guard let hover = button(design == .moon ? details : refresh),
+              let enter = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0,
+                  windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)
+            else { return fail("hover control") }
+        let prior = hover.frame
+        hover.mouseEntered(with: enter)
+        hover.updateLayer()
+        let hoverColor = hover.layer?.backgroundColor
+        hover.isHighlighted = true
+        hover.updateLayer()
+        guard hover.frame == prior, hover.layer?.backgroundColor != hoverColor,
+              (hover.layer?.animation(forKey: "fusion.hover") != nil) == !reduced
+            else { return fail("press feedback") }
+        hover.isHighlighted = false
+        hover.mouseExited(with: enter)
+        hover.updateLayer()
+        if design == .moon {
+            let width = button(range)?.bounds.width
+            guard let more = button(details), window.makeFirstResponder(more),
+                  let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+                    isARepeat: false, keyCode: 49) else { return fail("focus") }
+            more.keyDown(with: key)
+            guard button(details)?.title == "收起明细" else { return fail("keyboard disclosure") }
+            advance(PanelMotion.move + 0.10)
+            guard frame("04-detail", check: [details, range]), button(details)?.bounds.width == prior.width
+                else { return fail("disclosure width") }
+            for days in [7, 30, 7] {
+                guard let action = button(range) else { return fail("range button") }
+                action.performClick(nil)
+                guard let daily = chart(), daily.dayList.count == days, daily.revealing == !reduced
+                    else { return fail("fast range switch") }
+            }
+            advance(0.12)
+            guard frame("05-range") else { return false }
+            advance(PanelMotion.light)
+            guard frame("06-seven", check: [range, details]), button(range)?.bounds.width == width
+                else { return fail("range width") }
+            button(details)?.performClick(nil)
+            guard button(details)?.title == "查看明细" else { return fail("close detail") }
+        } else {
+            let id = "kimi-heading-" + KimiPanelCardID.brief.title
+            button(id)?.performClick(nil)
+            guard chart() == nil else { return fail("collapse") }
+            button(id)?.performClick(nil)
+            guard chart()?.revealing == !reduced else { return fail("expand") }
+            advance(0.12)
+            guard frame("04-expand") else { return false }
+        }
+        guard let active = chart(), let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 123) else { return fail("selection") }
+        active.keyDown(with: key)
+        let value = descendants(root).compactMap { $0 as? KimiAnimatedTokenLabel }.first
+        guard value?.isAnimatingForTest == !reduced else { return fail("number transition") }
+        active.reveal()
+        close()
+        guard !active.revealing, value?.isAnimatingForTest == false else { return fail("hidden animation") }
+        print("KimiUsage motion test: PASS", design.rawValue, "reduced", reduced)
+        return true
+    }
+}

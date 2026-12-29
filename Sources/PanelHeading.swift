@@ -17,7 +17,7 @@ final class KimiSectionHeading: NSStackView {
     private var hovered = false { didSet { updateTint() } }
     private func updateTint() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            PanelMotion.tint(self, NSColor.labelColor.withAlphaComponent(pressed ? 0.10 : hovered ? 0.055 : 0))
+            PanelMotion.tint(self, NSColor.labelColor.withAlphaComponent(pressed ? 0.17 : hovered ? 0.085 : 0))
         }
     }
 
@@ -120,9 +120,8 @@ final class KimiSectionHeading: NSStackView {
 
     func animateToggle(expanding: Bool) {
         guard window != nil else { return }
-        PanelMotion.animate(disclosure.layer, "transform.rotation.z",
-                            from: expanding ? Double.pi / 2 : -Double.pi / 2, to: 0,
-                            duration: PanelMotion.content, key: "turn")
+        PanelMotion.pulse(self, color: .controlAccentColor)
+        PanelMotion.turn(disclosure, from: expanding ? .pi / 2 : -.pi / 2, duration: PanelMotion.content)
     }
 }
 

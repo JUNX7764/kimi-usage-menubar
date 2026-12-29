@@ -19,8 +19,8 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
     }
 
     func illuminate() {
-        guard remainingRatio != nil, !increasedContrast else { return }
-        glint.run(in: self, from: 0, to: 1, duration: PanelMotion.light)
+        guard remainingRatio != nil, !increasedContrast, !glint.active else { return }
+        glint.run(in: self, from: 0, to: 1, duration: PanelMotion.light, linear: true)
     }
 
     func finishMotion() {
@@ -64,10 +64,15 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
         let ratio = shownRatio ?? (glint.active ? fadingRatio : nil)
         let pulse = sin(glint.value * .pi)
         if !increasedContrast {
-            Self.drawSky(ctx, ratio: shownRatio, pulse: pulse)
+            Self.drawSky(ctx, ratio: shownRatio, pulse: pulse, phase: glint.value)
         }
         guard let ratio, let image = Self.moon(for: ratio) else { return }
         if remainingRatio == nil { ctx.setAlpha(1 - glint.value) }
+        if !increasedContrast && remainingRatio != nil {
+            // 只改变月盘光照，不借用虚假的中间额度或移动读数。
+            let lift = 1 + pulse * 0.024
+            ctx.scaleBy(x: lift, y: lift)
+        }
         ctx.rotate(by: -16 * .pi / 180)
         let disc = CGRect(x: -49, y: -49, width: 98, height: 98)
         ctx.interpolationQuality = .high
@@ -100,18 +105,18 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
         CGColor(red: 0.77, green: 0.88, blue: 1, alpha: alpha)
     }
 
-    private static func drawSky(_ ctx: CGContext, ratio: Double?, pulse: Double) {
+    private static func drawSky(_ ctx: CGContext, ratio: Double?, pulse: Double, phase: Double) {
         // 顶端不越过固定页眉，左下的金色伴星与匀速标记呼应。
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         // 月晕与轨道共用边缘渐隐，避免在固定页眉下方裁出一条亮边。
         if let ratio, let glow = CGGradient(colorsSpace: nil,
-            colors: [silver(0.05 + ratio * 0.20 + pulse * 0.13), silver(0.04 + ratio * 0.045), silver(0)] as CFArray,
+            colors: [silver(0.05 + ratio * 0.20 + pulse * 0.30), silver(0.04 + ratio * 0.045), silver(0)] as CFArray,
             locations: [0, 0.38, 1]) {
             // 月下反光随亮面面积变化，最亮处跟随朝右受光的月牙。
             ctx.saveGState()
             ctx.translateBy(x: (1 - ratio) * 20, y: -55)
             ctx.scaleBy(x: 1, y: 0.10)
-            ctx.setAlpha(0.22 + ratio * 0.65 + pulse * 0.12)
+            ctx.setAlpha(0.22 + ratio * 0.65 + pulse * 0.30)
             if let pool = CGGradient(colorsSpace: nil, colors: [silver(0.94), silver(0.37), silver(0)] as CFArray,
                                      locations: [0, 0.28, 1]) {
                 ctx.drawRadialGradient(pool, startCenter: .zero, startRadius: 0,
@@ -128,10 +133,25 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
             ctx.setLineWidth(0.7)
             ctx.strokeEllipse(in: CGRect(x: -rx, y: -ry, width: 2 * rx, height: 2 * ry))
         }
+        // 伴星沿原有内轨运行一小段，尾迹和月晕用同一个有限时钟，到点恢复静态画面。
+        ctx.saveGState()
+        let angle = 4.155 + 1.06 * sin(phase * .pi)
+        let point = CGPoint(x: 101 * cos(angle), y: 47 * sin(angle))
+        if pulse > 0.001, ratio != nil {
+            for i in 1...12 {
+                let a = angle - Double(i) * 0.027 * cos(phase * .pi)
+                let alpha = pulse * (1 - CGFloat(i) / 13)
+                ctx.setFillColor(MoonPalette.gold.withAlphaComponent(alpha).cgColor)
+                ctx.fillEllipse(in: CGRect(x: 101 * cos(a) - 1, y: 47 * sin(a) - 1, width: 2, height: 2))
+            }
+            ctx.setShadow(offset: .zero, blur: 7, color: MoonPalette.gold.cgColor)
+        }
+        ctx.translateBy(x: point.x, y: point.y)
         ctx.setFillColor(MoonPalette.gold.cgColor)
-        ctx.fillEllipse(in: CGRect(x: -55.7, y: -42.1, width: 4.4, height: 4.4))
-        ctx.setStrokeColor(MoonPalette.gold.withAlphaComponent(0.38).cgColor)
-        ctx.strokeEllipse(in: CGRect(x: -58.2, y: -44.6, width: 9.4, height: 9.4))
+        ctx.fillEllipse(in: CGRect(x: -2.2, y: -2.2, width: 4.4, height: 4.4))
+        ctx.setStrokeColor(MoonPalette.gold.withAlphaComponent(0.46 + 0.45 * pulse).cgColor)
+        ctx.strokeEllipse(in: CGRect(x: -4.7, y: -4.7, width: 9.4, height: 9.4))
+        ctx.restoreGState()
         ctx.setFillColor(silver(0.94))
         ctx.fillEllipse(in: CGRect(x: 86, y: 22, width: 3, height: 3))
         ctx.fillEllipse(in: CGRect(x: 40.8, y: -54.6, width: 2.4, height: 2.4))

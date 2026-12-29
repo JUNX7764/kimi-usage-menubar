@@ -337,7 +337,7 @@ final class PanelHoverController {
                 if !geometry.isWithinHoverArea(self.pointerLocation()) { self.onLeaving?(true) }
             }
             exitFeedback = feedback
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay - PanelMotion.feedback, execute: feedback)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay - PanelMotion.exit, execute: feedback)
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.intent.consume(token) else { return }

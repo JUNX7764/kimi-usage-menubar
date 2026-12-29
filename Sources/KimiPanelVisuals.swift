@@ -126,12 +126,12 @@ final class KimiDeltaChip: NSView {
     }
 }
 
-// MARK: - 数值过渡（320ms cubic ease-out，纯状态可离线断言）
+// MARK: - 数值过渡（cubic ease-out，纯状态可离线断言）
 
-/// 选中日数值的过渡状态：0.320s cubic ease-out；快速重定向从当前显示值续走（不排队、不归零）；
+/// 选中日数值的过渡状态：cubic ease-out；快速重定向从当前显示值续走（不排队、不归零）；
 /// 首次显示/无变化/非有限值不播放。时间轴用单调时钟（ProcessInfo.systemUptime），不用 wall clock。
 struct KimiTokenTransition {
-    static let duration: TimeInterval = 0.320
+    static let duration = PanelMotion.number
     private(set) var display: Double?
     private(set) var target: Double?
     private(set) var isAnimating = false
@@ -164,9 +164,9 @@ struct KimiTokenTransition {
     }
 }
 
-/// 每日图选中行数值标签：交互切换时 320ms 过渡；首显/重建/缺数即时；AX 与 tooltip 始终报目标准确值。
+/// 每日图选中行数值标签：交互切换时 按统一节奏过渡；首显/重建/缺数即时；AX 与 tooltip 始终报目标准确值。
 /// 只在交互路径播放：面板重建经 `animated: false` 同步，不做后台常驻动画；窗口移除立即收尾。
-final class KimiAnimatedTokenLabel: NSTextField {
+final class KimiAnimatedTokenLabel: NSTextField, PanelMotionParticipant {
     private let format: (Double) -> String
     private let valueColor: NSColor
     private let missingText: String
@@ -193,7 +193,7 @@ final class KimiAnimatedTokenLabel: NSTextField {
             object: nil, queue: .main
         ) { [weak self] _ in
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                self?.finishImmediately()
+                self?.finishMotion()
             }
         }
     }
@@ -210,9 +210,7 @@ final class KimiAnimatedTokenLabel: NSTextField {
     func setTokens(_ tokens: Double?, animated: Bool) {
         timer?.invalidate()
         timer = nil
-        let allowed = animated && window != nil
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            && !CommandLine.arguments.contains("--visual-preview-reduce-motion")
+        let allowed = animated && window != nil && !PanelMotion.reduced
         transition.set(tokens, at: ProcessInfo.processInfo.systemUptime, animated: allowed)
         exactText = transition.target.map(format) ?? "数据不足"
         render()
@@ -240,7 +238,7 @@ final class KimiAnimatedTokenLabel: NSTextField {
         }
     }
 
-    private func finishImmediately() {
+    func finishMotion() {
         setTokens(transition.target, animated: false)
     }
 
@@ -248,6 +246,6 @@ final class KimiAnimatedTokenLabel: NSTextField {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { finishImmediately() }
+        if window == nil { finishMotion() }
     }
 }

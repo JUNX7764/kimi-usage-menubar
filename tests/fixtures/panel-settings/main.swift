@@ -177,6 +177,19 @@ case "dailyCorners":
     print("PASS: dailyCorners")
 
 case "fusionMotion":
+    let durations = [PanelMotion.feedback, PanelMotion.content, PanelMotion.move,
+                     KimiTokenTransition.duration, PanelMotion.light, PanelMotion.receipt, PanelMotion.exit]
+    for (scaled, original) in zip(durations, [0.12, 0.18, 0.24, 0.32, 0.48, 0.80, 0.15]) {
+        check(abs(scaled * 0.75 - original) < 0.000001, "visual clock runs at 0.75x")
+    }
+    for count in [1, 6, 7, 30] {
+        for i in 0..<count {
+            let wave = (0...20).map { PanelMotion.reveal(Double($0) / 20, index: i, count: count) }
+            check(wave.first == 0 && wave.last == 1 && wave == wave.sorted(), "bounded chart growth")
+        }
+    }
+    check(PanelMotion.reveal(0.3, index: 0, count: 30) > PanelMotion.reveal(0.3, index: 29, count: 30),
+          "visible stagger independent of column count")
     let steps = (-1...11).map { PanelMotion.ease(Double($0) / 10) }
     check(steps.first == 0 && steps.last == 1 && steps == steps.sorted(), "clamped monotonic easing")
     check(PanelMotion.ease(0.5) == 0.875 && PanelMotion.feedback < PanelMotion.content &&
@@ -197,11 +210,11 @@ case "tokenTransition":
     s.set(200, at: 10, animated: true)
     check(s.isAnimating, "interaction animates")
     check(s.advance(at: 10) == 100, "starts at current value")
-    let middle = s.advance(at: 10.160)!
-    check(abs(middle - 187.5) < 0.001, "320ms cubic ease-out midpoint")
-    s.set(50, at: 10.160, animated: true)
+    let middle = s.advance(at: 10 + KimiTokenTransition.duration / 2)!
+    check(abs(middle - 187.5) < 0.001, "scaled cubic ease-out midpoint")
+    s.set(50, at: 10 + KimiTokenTransition.duration / 2, animated: true)
     check(abs(s.display! - middle) < 0.001, "retarget continues from current value")
-    check(s.advance(at: 10.481) == 50 && !s.isAnimating, "latest target wins")
+    check(s.advance(at: 10 + 1.5 * KimiTokenTransition.duration + 0.001) == 50 && !s.isAnimating, "latest target wins")
     s.set(nil, at: 11, animated: true)
     check(s.display == nil && s.target == nil && !s.isAnimating, "missing cancels")
     s.set(0, at: 12, animated: true)

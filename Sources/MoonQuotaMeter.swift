@@ -18,16 +18,25 @@ enum ExplorerQuotaBarMetrics {
 final class MoonQuotaMeter: NSView, PanelMotionParticipant {
     private let fillMotion: PanelTween
     private let gapMotion = PanelTween(0)
+    private let light = PanelTween(1)
+    var revealing: Bool { light.active }
+
+    func illuminate() {
+        guard !muted, let remaining, remaining > 0, !increasedContrast, !light.active, !visibleRect.isEmpty else { return }
+        light.run(in: self, from: 0, to: 1, duration: PanelMotion.light, linear: true)
+    }
     var shownRatio: Double? { remaining == nil ? nil : fillMotion.value }
 
     func transition(from ratio: Double) {
         guard let remaining, !muted else { return }
+        illuminate()
         fillMotion.run(in: self, from: ratio, to: Double(remaining), duration: PanelMotion.move)
     }
 
     func finishMotion() {
         fillMotion.finish()
         gapMotion.finish()
+        light.finish()
         needsDisplay = true
     }
 
@@ -147,6 +156,7 @@ final class MoonQuotaMeter: NSView, PanelMotionParticipant {
         NSColor.white.withAlphaComponent(increasedContrast ? 0.8 : 0.52).setFill()
         dots.fill()
 
+        // 保持整条真实余量可读，银光沿填充扫过，始终不越过读数或盖住金线。
         let fillWidth = bounds.width * CGFloat(fillMotion.value)
         if fillWidth > 0 {
             // 低于 1% 时仍按真实宽度画。跨过填充边界的圆点分两色显示。
@@ -160,6 +170,16 @@ final class MoonQuotaMeter: NSView, PanelMotionParticipant {
             }
             NSGraphicsContext.saveGraphicsState()
             fill.addClip()
+            if light.active, !increasedContrast {
+                let t = PanelMotion.reveal(light.value, index: hero ? 0 : 1, count: 2)
+                MoonPalette.sky.withAlphaComponent(0.48).setFill()
+                NSRect(x: t * fillWidth, y: rect.minY, width: fillWidth * (1 - t), height: rect.height).fill()
+                let x = (fillWidth + 84) * light.value - 42
+                let glow = MoonPalette.silver
+                NSGradient(colorsAndLocations: (glow.withAlphaComponent(0), 0),
+                    (glow.withAlphaComponent(0.88), 0.5), (glow.withAlphaComponent(0), 1))?
+                    .draw(from: NSPoint(x: x - 42, y: 0), to: NSPoint(x: x + 42, y: 0), options: [])
+            }
             MoonPalette.sky.withAlphaComponent(increasedContrast ? 0.75 : 0.44).setFill()
             dots.fill()
             NSGraphicsContext.restoreGraphicsState()

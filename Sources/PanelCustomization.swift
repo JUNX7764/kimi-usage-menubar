@@ -460,6 +460,12 @@ final class KimiCardSettingsView: NSView {
         rows.first { $0.cardID == id }
     }
 
+    func revealRows() {
+        for (i, row) in rows.enumerated() {
+            PanelMotion.appear(row, from: 0.36, delay: PanelMotion.stagger(i))
+        }
+    }
+
     private func rebuildRows(placing movedID: KimiPanelCardID? = nil) {
         _ = cancelDragIfNeeded()
         for row in rows {
@@ -527,6 +533,7 @@ final class KimiCardSettingsView: NSView {
             layout.restoreDefaultArrangement()
         }
         rebuildRows()
+        revealRows()
         onLayoutChange?(layout)
     }
 
@@ -697,6 +704,7 @@ final class KimiCardSettingsView: NSView {
         // 恢复默认 → 同一会话内撤销；折叠集合在两种操作中均不改变。
         layout.setVisible(false, for: .tools)
         rebuildRows()
+        revealRows()
         onLayoutChange?(layout)
         let collapsed = layout.collapsed
         restoreDefault()
@@ -707,6 +715,7 @@ final class KimiCardSettingsView: NSView {
         layout.setVisible(true, for: .tools)
         layoutBeforeReset = nil
         rebuildRows()
+        revealRows()
         onLayoutChange?(layout)
         return layout == .default && rows.map(\.cardID) == defaults
     }

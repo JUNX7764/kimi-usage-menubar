@@ -2,10 +2,27 @@ import AppKit
 
 /// 动画只改变展示层。尺寸、可读值、命中区域和键盘焦点始终使用新的最终状态。
 enum PanelMotion {
-    static let feedback = 0.12
-    static let content = 0.18
-    static let move = 0.24
-    static let light = 0.48
+    // 只缩放视觉时间。悬停开关、刷新忙碌提示、回执和网络时钟保持原值。
+    static let speed = 0.75
+    static let feedback = 0.12 / speed
+    static let content = 0.18 / speed
+    static let move = 0.24 / speed
+    static let number = 0.32 / speed
+    static let light = 0.48 / speed
+    static let receipt = 0.80 / speed
+    static let exit = 0.15 / speed
+
+    /// 阶梯入场总错峰有上限，长列表也不会积累等待时间。
+    static func stagger(_ index: Int) -> TimeInterval {
+        min(4, Double(max(0, index))) * 0.026 / speed
+    }
+
+    /// 全组共用一个线性时钟。首尾柱在同一个有限窗口内依次生长。
+    static func reveal(_ progress: Double, index: Int, count: Int) -> CGFloat {
+        let phase = Double(index) / Double(max(1, count - 1))
+        return CGFloat(ease((progress - phase * 0.38) / 0.62))
+    }
+
     static var reduced: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ||
             CommandLine.arguments.contains("--visual-preview-reduce-motion")
@@ -21,30 +38,57 @@ enum PanelMotion {
     }
 
     static func animate(_ layer: CALayer?, _ path: String, from: Any, to: Any,
-                        duration: TimeInterval, key: String) {
-        guard let layer, !reduced else { return }
+                        duration: TimeInterval, key: String, delay: TimeInterval = 0) {
+        guard let layer else { return }
+        guard !reduced else { layer.removeAnimation(forKey: "fusion." + key); return }
         let animation = CABasicAnimation(keyPath: path)
         animation.fromValue = from
         animation.toValue = to
         animation.duration = duration
+        if delay > 0 {
+            animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+            animation.fillMode = .backwards
+        }
         animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.21, 0.78, 0.26, 1)
         layer.add(animation, forKey: "fusion." + key)
     }
 
-    static func appear(_ view: NSView, from opacity: Double = 0.45, offset: CGFloat = 0) {
+    /// AppKit 管理的图层往往以左下角为锚点。围绕符号自身中心旋转，避免绕角甩出按钮。
+    /// 不改图层的锚点、frame 和命中区。
+    static func turn(_ view: NSView, from angle: Double, duration: TimeInterval) {
+        guard view.window != nil, let layer = view.layer, !reduced else { return }
+        let x = (0.5 - layer.anchorPoint.x) * layer.bounds.width
+        let y = (0.5 - layer.anchorPoint.y) * layer.bounds.height
+        let rotation = CAKeyframeAnimation(keyPath: "transform")
+        rotation.duration = duration
+        rotation.values = (0...32).map { step in
+            let t = ease(Double(step) / 32)
+            let start = CATransform3DMakeTranslation(x, y, 0)
+            let turn = CATransform3DRotate(start, angle * (1 - t), 0, 0, 1)
+            return NSValue(caTransform3D: CATransform3DTranslate(turn, -x, -y, 0))
+        }
+        layer.add(rotation, forKey: "fusion.turn")
+    }
+
+    static func appear(_ view: NSView, from opacity: Double = 0.45, offset: CGFloat = 0, delay: TimeInterval = 0) {
         guard view.window != nil, !reduced else { return }
         view.wantsLayer = true
-        animate(view.layer, "opacity", from: opacity, to: 1, duration: content, key: "appear")
+        let layer = view.layer
+        let start = layer?.animation(forKey: "fusion.appear") == nil ? opacity :
+            Double(layer?.presentation()?.opacity ?? Float(opacity))
+        animate(layer, "opacity", from: contrast ? max(0.85, start) : start, to: 1,
+                duration: content, key: "appear", delay: delay)
         // offset 只用于不可交互的文字和装饰。整卡、行与控件不能平移出 AppKit 命中区。
         guard abs(offset) > 0.5 else { return }
         let distance = view.superview?.isFlipped == true ? offset : -offset
-        animate(view.layer, "transform.translation.y", from: distance, to: 0, duration: move, key: "move")
+        animate(view.layer, "transform.translation.y", from: distance, to: 0, duration: move, key: "move", delay: delay)
     }
 
     static func pulse(_ view: NSView, color: NSColor) {
         guard view.window != nil, !reduced else { return }
         view.wantsLayer = true
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.layer?.removeAnimation(forKey: "fusion.hover")
             animate(view.layer, "backgroundColor", from: color.withAlphaComponent(0.21).cgColor,
                     to: view.layer?.backgroundColor ?? NSColor.clear.cgColor, duration: light, key: "pulse")
         }
@@ -56,11 +100,12 @@ enum PanelMotion {
         let new = color.cgColor
         guard old != new else { return }
         let shown = layer.presentation()?.backgroundColor ?? old ?? NSColor.clear.cgColor
+        if old != nil { layer.removeAnimation(forKey: "fusion.pulse") }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.backgroundColor = new
         CATransaction.commit()
-        if view.window != nil {
+        if old != nil || !(view is NSButton), view.window != nil {
             animate(layer, "backgroundColor", from: shown, to: new, duration: feedback, key: "hover")
         }
     }
@@ -102,19 +147,20 @@ final class PanelTween {
         value = target
     }
 
-    func run(in view: NSView, from start: Double? = nil, to end: Double, duration: TimeInterval) {
+    func run(in view: NSView, from start: Double? = nil, to end: Double, duration: TimeInterval,
+             linear: Bool = false) {
         let origin = start ?? value
         target = end
         finish()
         view.needsDisplay = true
-        guard origin != end, view.window != nil, !PanelMotion.reduced, duration > 0 else { return }
+        guard origin != end, view.window != nil, !view.isHiddenOrHasHiddenAncestor, !PanelMotion.reduced, duration > 0 else { return }
         value = origin
         let began = CACurrentMediaTime()
         let tick = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak view] timer in
-            guard let self, let view, view.window != nil else { timer.invalidate(); self?.finish(); return }
+            guard let self, let view, view.window != nil, !view.isHiddenOrHasHiddenAncestor else { timer.invalidate(); self?.finish(); return }
             let t = (CACurrentMediaTime() - began) / duration
             if t >= 1 { self.finish() }
-            else { self.value = origin + (end - origin) * PanelMotion.ease(t) }
+            else { self.value = origin + (end - origin) * (linear ? t : PanelMotion.ease(t)) }
             view.needsDisplay = true
         }
         timer = tick

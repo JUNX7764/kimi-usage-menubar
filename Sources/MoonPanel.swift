@@ -186,8 +186,14 @@ final class MoonReading: NSButton {
         meter.comparing = comparing
         let newPin = pinned && pinMark.isHidden
         pinMark.isHidden = !pinned
-        if newPin { PanelMotion.appear(pinMark, offset: -3) }
-        if changed { PanelMotion.appear(resetLabel, from: 0.75) }
+        if newPin {
+            PanelMotion.appear(pinMark, offset: -4)
+            meter.illuminate()
+        }
+        if changed {
+            PanelMotion.appear(resetLabel, from: 0.65)
+            if comparing { moon?.illuminate() }
+        }
         caption.textColor = comparing ? MoonPalette.gold : highContrast ? .white : MoonPalette.caption
         resetLabel.textColor = comparing ? MoonPalette.gold : highContrast ? .white : MoonPalette.reset
         setAccessibilityValue([pinned ? "已固定" : nil, quota.compactIssue, valueLabel.stringValue, quota.resetDisplayText,
@@ -345,6 +351,7 @@ final class MoonQuotaSection: NSView {
             case .expired:
                 if let ratio = prior.ratio { row.moon?.transition(from: ratio, change: change) }
             case .reset:
+                row.meter.illuminate()
                 row.moon?.illuminate()
                 PanelMotion.pulse(row.resetLabel, color: MoonPalette.gold)
             default: break

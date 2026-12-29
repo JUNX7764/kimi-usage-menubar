@@ -2955,7 +2955,9 @@ struct UsagePanelModel: Equatable {
                 return old.freshRatio != nil && previousEnd == end ? .expired : .direct
             }
             if end != previousEnd {
-                return previousEnd <= now && end > previousEnd &&
+                // 刚过期又被校时到未来的同一窗口，只恢复读数，不播放重置高光。
+                let advanced = end.timeIntervalSince(previousEnd) > QuotaCyclePolicy().resetJitter
+                return previousEnd <= now && advanced &&
                     (old.freshRatio != nil || old.resetPresentation?.phase == .elapsed) ? .reset : .direct
             }
             guard let before = old.freshRatio else { return .direct }
@@ -11662,6 +11664,9 @@ enum KimiOfflineRegression {
             next.generation = 1
             next.resetAt = end.addingTimeInterval(1)
             try expect(next.change(from: first, now: now) == .direct, "same minute is not the same reset")
+            try expect(next.change(from: first, now: end) == .direct, "expired edge plus one second is still clock jitter")
+            next.resetAt = end.addingTimeInterval(QuotaCyclePolicy().resetJitter)
+            try expect(next.change(from: first, now: end) == .direct, "clock tolerance includes the boundary")
             next.resetAt = nil
             try expect(next.change(from: first, now: now) == .direct, "unknown reset boundary")
             next.resetAt = end.addingTimeInterval(duration)

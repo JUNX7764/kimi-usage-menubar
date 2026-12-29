@@ -35,14 +35,9 @@ enum PanelMotion {
         guard view.window != nil, !reduced else { return }
         view.wantsLayer = true
         animate(view.layer, "opacity", from: opacity, to: 1, duration: content, key: "appear")
-        translate(view, fromTop: offset)
-    }
-
-    /// 上沿坐标采用从上向下为正。只让图层让位，不改变 AppKit 的布局和滚动范围。
-    static func translate(_ view: NSView, fromTop delta: CGFloat) {
-        guard abs(delta) > 0.5, view.window != nil, !reduced else { return }
-        view.wantsLayer = true
-        let distance = view.superview?.isFlipped == true ? delta : -delta
+        // offset 只用于不可交互的文字和装饰。整卡、行与控件不能平移出 AppKit 命中区。
+        guard abs(offset) > 0.5 else { return }
+        let distance = view.superview?.isFlipped == true ? offset : -offset
         animate(view.layer, "transform.translation.y", from: distance, to: 0, duration: move, key: "move")
     }
 

@@ -300,6 +300,14 @@ extension UsagePanelController {
         }) as? NSButton else { return fail("daily disclosure") }
         fold.performClick(nil)
         let folded = panelLayout
+        // 折叠日图会让下面几张卡大幅让位。任何可点击控件的祖先都不能带平移动画。
+        for button in arrangedContentViewsForTest.flatMap(descendants).compactMap({ $0 as? NSButton }) {
+            var ancestor: NSView? = button
+            while let view = ancestor {
+                if view.layer?.animation(forKey: "fusion.move") != nil { return fail("moving hit target") }
+                ancestor = view.superview
+            }
+        }
         guard !folded.isExpanded(.brief), chart() == nil, let close = footer("details") else { return fail("fold daily") }
         close.performClick(nil)
         guard fixedSummary(folded), let again = footer("details") else { return fail("folded summary") }
@@ -355,5 +363,80 @@ extension UsagePanelController {
         guard globe.shownRatio == target, reading.meter.shownRatio == target,
               preferencesIntact() else { return fail("motion cancellation") }
         return true
+    }
+
+    /// 月相明细中的异步刷新和布局，使用 --visual-preview-test 的内存模型和真实窗口。
+    func verifyFusionUpdatesForPreview(_ original: UsagePanelModel, render: (UsagePanelModel) -> Bool) -> Bool {
+        func fail(_ reason: String) -> Bool {
+            fputs("KimiUsage fusion update test: FAIL: \(reason)\n", stderr)
+            return false
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        guard previewSuppressesPersistence, let root = keyWindowForPreview()?.contentView,
+              original.brief.days.count == 30 else { return fail("preview model") }
+        func rangeFits(_ count: Int, amount: Double?, status: String?) -> NSButton? {
+            root.layoutSubtreeIfNeeded()
+            let views = arrangedContentViewsForTest.flatMap(descendants)
+            guard let button = views.first(where: { $0.identifier?.rawValue == "kimi-trend-range" }) as? NSButton,
+                  let readout = views.first(where: { $0.identifier?.rawValue == "kimi-moon-daily-reading" }),
+                  let daily = views.compactMap({ $0 as? DailyBarChartCanvas }).first,
+                  let value = views.first(where: { $0.identifier?.rawValue == "kimi-brief-value" }) as? NSTextField
+            else { return nil }
+            readout.scrollToVisible(readout.bounds)
+            let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: root.superview)
+            let fields = descendants(readout).compactMap { $0 as? NSTextField }.filter { !$0.isHiddenOrHasHiddenAncestor }
+            let coverage = views.first(where: { $0.identifier?.rawValue == "kimi-trend-coverage" }) as? NSTextField
+            guard button.attributedTitle.string == "近 \(count) 天", daily.dayList.count == count,
+                  button.bounds.width + 0.5 >= button.intrinsicContentSize.width, root.hitTest(point) === button,
+                  fields.allSatisfy({ $0.frame.width + 1 >= $0.intrinsicContentSize.width }),
+                  value.stringValue == (amount.map(Fmt.tokens) ?? "数据不足"), coverage?.stringValue == status,
+                  coverage?.isHiddenOrHasHiddenAncestor != true, daily.dayList.last?.covered == (amount != nil),
+                  button.convert(button.bounds, to: readout).maxX <= readout.bounds.maxX + 1
+            else { return nil }
+            return button
+        }
+        for (amount, status) in [(123_456_789.0, nil), (123_456_789.0, "部分记录"),
+                                 (12_345_678_910_111.0, "统计不完整"), (nil, nil)] as [(Double?, String?)] {
+            var sample = original
+            sample.brief.readFailed = status == "部分记录"
+            for i in sample.brief.days.indices {
+                sample.brief.days[i].total = amount ?? 0
+                sample.brief.days[i].covered = amount != nil
+                sample.brief.days[i].scanComplete = status == nil
+            }
+            guard render(sample) else { return false }
+            for count in [30, 7] {
+                guard let button = rangeFits(count, amount: amount, status: status) else {
+                    return fail("\(count)-day range or readout clipped (\(status ?? "normal"), \(amount ?? -1))")
+                }
+                button.performClick(nil)
+            }
+        }
+
+        func hasReceipt(_ text: String) -> Bool { containsReceiptForPreview(footerContainerForTest, text) }
+        var sample = original
+        sample.quotas[1].resetAt = nil
+        sample.quotas[1].resetPresentation = nil
+        for cause in ["reading", "reset", "failure"] {
+            sample.quotas[0].remainingRatio = 0.64
+            sample.refreshInFlight = false
+            guard render(sample) else { return false }
+            sample.refreshInFlight = true
+            guard render(sample) else { return false }
+            sample.quotas[0].remainingRatio = 0.58
+            sample.quotas[1].remainingRatio = 0.39
+            sample.refreshInFlight = false
+            let message = "5 小时 64% → 58%"
+            guard render(sample), hasReceipt(message) else { return fail("undated month suppressed 5H receipt") }
+            sample.quotaLastOKText += " "
+            guard render(sample), hasReceipt(message) else { return fail("unrelated update removed receipt") }
+            switch cause {
+            case "reading": sample.quotas[0].remainingRatio = 0.53
+            case "reset": sample.quotas[0].resetAt = sample.quotas[0].resetAt?.addingTimeInterval(1)
+            default: sample.usage.readFailed = true
+            }
+            guard render(sample), !hasReceipt(message) else { return fail("stale receipt after \(cause)") }
+        }
+        return render(original)
     }
 }

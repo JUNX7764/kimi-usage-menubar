@@ -461,7 +461,6 @@ final class KimiCardSettingsView: NSView {
     }
 
     private func rebuildRows(placing movedID: KimiPanelCardID? = nil) {
-        let previous = Dictionary(uniqueKeysWithValues: rows.map { ($0.cardID, PanelMotion.top($0, in: rowsStack)) })
         _ = cancelDragIfNeeded()
         for row in rows {
             rowsStack.removeArrangedSubview(row)
@@ -494,13 +493,11 @@ final class KimiCardSettingsView: NSView {
         for row in rows { KimiSettingsWidget.addFullWidth(row, to: rowsStack) }
         refreshRowStates()
         rowsStack.needsLayout = true
-        if window != nil, !previous.isEmpty {
+        if let movedID, let moved = row(movedID), window != nil {
             rowsStack.layoutSubtreeIfNeeded()
-            for row in rows {
-                guard let y = previous[row.cardID] else { continue }
-                PanelMotion.translate(row, fromTop: y - PanelMotion.top(row, in: rowsStack))
-                if row.cardID == movedID { PanelMotion.pulse(row, color: .controlAccentColor) }
-            }
+            // AppKit 按最终 frame 命中。只在落点强调这一行，复选框和箭头始终原位可点。
+            PanelMotion.pulse(moved, color: .controlAccentColor)
+            PanelMotion.appear(moved.titleLabel, from: 0.58)
         }
     }
 
@@ -605,7 +602,7 @@ final class KimiCardSettingsView: NSView {
     func verifyDragForPreview() -> Bool {
         let defaults = moon ? KimiPanelLayout.moonOrder : KimiPanelCardID.allCases
         guard layout == .default, rows.map(\.cardID) == defaults,
-              let window, let first = row(.quota), let third = row(defaults[2]) else { return false }
+              let window, let first = row(.quota), let last = rows.last else { return false }
         let originalOnChange = onLayoutChange
         var commits = 0
         onLayoutChange = { value in commits += 1; originalOnChange?(value) }
@@ -631,8 +628,8 @@ final class KimiCardSettingsView: NSView {
         let belowThreshold = NSPoint(x: start.x + 2, y: start.y)
         guard send(.leftMouseDown, at: start), send(.leftMouseDragged, at: belowThreshold),
               drag?.active != true, send(.leftMouseUp, at: belowThreshold), commits == 0 else { return false }
-        let end = position(third, fromTop: 0.75)
-        let afterDrop: [KimiPanelCardID] = [defaults[1], defaults[2], .quota, .history, .tools, .cache]
+        let end = position(last, fromTop: 0.75)
+        let afterDrop = Array(defaults.dropFirst()) + [.quota]
         guard send(.leftMouseDown, at: start), send(.leftMouseDragged, at: end),
               drag?.active == true, layout == .default, first.isDragging,
               send(.leftMouseUp, at: end),
@@ -640,6 +637,19 @@ final class KimiCardSettingsView: NSView {
               let moved = row(.quota), let newFirst = row(defaults[1]) else { return false }
 
         window.contentView?.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+        let dropped = CACurrentMediaTime()
+        for delay in [0.05, 0.08] {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: max(0, dropped + delay - CACurrentMediaTime())))
+            for row in rows {
+                let center = rowsStack.convert(position(row.checkbox), from: nil)
+                let shift = row.layer?.presentation()?.transform.m42 ?? 0
+                let shown = NSPoint(x: center.x, y: center.y + shift)
+                guard abs(shift) < 0.5,
+                      rowsStack.hitTest(rowsStack.convert(shown, to: rowsStack.superview)) === row.checkbox
+                else { return false }
+            }
+        }
         let handle = position(moved.handle)
         let top = position(newFirst, fromTop: 0.25)
         guard send(.leftMouseDown, at: handle), send(.leftMouseDragged, at: top),

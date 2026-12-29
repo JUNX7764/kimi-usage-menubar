@@ -3285,7 +3285,8 @@ extension UsagePanelModel {
 
     // 失败回执依据原始读数，不能因为原因从卡片移进详情就误报刷新成功。
     var hasRefreshFailure: Bool {
-        if usage.readFailed || (!loginRequired && quotas.contains(where: { $0.notices.contains { $0.level == .error } })) {
+        if usage.readFailed || brief.readFailed || tools.readFailed || cache.readFailed
+            || (!loginRequired && (fiveHourErrorLine != nil || quotas.contains { $0.notices.contains { $0.level == .error } })) {
             return true
         }
         return [usage.notices, brief.notices, tools.notices, notices].contains { $0.contains { $0.level == .error } }
@@ -3296,19 +3297,43 @@ extension UsagePanelModel {
             KimiPanelRefreshResult.Window(
                 title: quota.title,
                 remaining: quota.remainingRatio,
-                valid: quota.remainingRatio != nil && quota.notices.isEmpty
-                    && quota.resetPresentation?.phase != .elapsed)
+                valid: quota.freshRatio != nil && quota.notices.isEmpty)
         }
     }
 
-    func refreshResult(from before: [Quota]) -> KimiPanelRefreshResult? {
-        guard !hasRefreshFailure, before.count == quotas.count else { return nil }
-        // 没有明确相同的账号代际和周期时，禁止用旧读数生成跨周期的增减回执。
-        for (a, b) in zip(before, quotas) {
-            guard a.generation == b.generation, a.windowDuration == b.windowDuration,
-                  a.resetAt == b.resetAt, a.resetAt != nil, b.generation != nil else { return nil }
+    /// 回执只属于产生它的那组读数。倒计时、匀速参考或历史快照单独更新不撤销回执。
+    func keepsRefreshReceipt(from previous: Self) -> Bool {
+        guard !loginRequired, !hasRefreshFailure, quotas.count == previous.quotas.count else { return false }
+        return zip(previous.quotas, quotas).allSatisfy { a, b in
+            a.generation == b.generation && a.title == b.title && a.windowDuration == b.windowDuration
+                && a.resetAt == b.resetAt && a.remainingRatio == b.remainingRatio
+                && b.freshRatio != nil && b.notices.isEmpty
         }
-        return KimiPanelRefreshResult.comparing(Self.refreshWindows(before), Self.refreshWindows(quotas), format: Fmt.quotaPct)
+    }
+
+    func refreshResult(from before: [Quota], recovering: Bool = false, now: Date = Date()) -> KimiPanelRefreshResult? {
+        guard !hasRefreshFailure, !loginRequired, before.count == quotas.count,
+              let generation = quotas.first?.generation else { return nil }
+        var confirmed = [Int]()
+        for (i, b) in quotas.enumerated() {
+            let a = before[i]
+            guard a.generation == generation, b.generation == generation, a.title == b.title,
+                  a.windowDuration == b.windowDuration, b.windowDuration != nil,
+                  b.freshRatio != nil, b.notices.isEmpty, b.resetAt.map({ $0 > now }) ?? true else { return nil }
+            if recovering { continue }
+            guard a.freshRatio != nil, a.notices.isEmpty else { return nil }
+            // 缺时间的窗口可正常读取，但不能推断它的增减，也不能据此宣称全部无变化。
+            guard let oldEnd = a.resetAt, let end = b.resetAt else { continue }
+            guard oldEnd == end else { return nil }
+            confirmed.append(i)
+        }
+        if recovering { return .init(text: "已恢复更新", changedWindows: []) }
+        let result = KimiPanelRefreshResult.comparing(Self.refreshWindows(confirmed.map { before[$0] }),
+            Self.refreshWindows(confirmed.map { quotas[$0] }), format: Fmt.quotaPct)
+        if confirmed.count < quotas.count, result?.changedWindows.isEmpty ?? true {
+            return .init(text: "刷新成功", changedWindows: [])
+        }
+        return result
     }
 }
 
@@ -4540,6 +4565,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         initialQuotas = nil
         recovering = false
         pendingHighlights = []
+        if refreshReceipt != nil, let card = renderedCards[.quota] {
+            for view in allDescendants(card) { view.layer?.removeAnimation(forKey: "panel.refresh") }
+        }
         refreshReceipt = nil
         receiptDismissal?.cancel()
         receiptDismissal = nil
@@ -4547,7 +4575,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
 
     private func updateRefreshFeedback(previous: UsagePanelModel?, next: UsagePanelModel) {
         guard isOpen else { return }
-        if next.hasRefreshFailure && !next.refreshInFlight { invalidateRefreshFeedback() }
+        if refreshReceipt != nil, let previous, !next.keepsRefreshReceipt(from: previous) {
+            invalidateRefreshFeedback()
+        }
         if next.refreshInFlight && previous?.refreshInFlight != true {
             invalidateRefreshFeedback()
             initialQuotas = previous?.quotas
@@ -4555,14 +4585,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         guard !next.refreshInFlight, previous?.refreshInFlight == true else { return }
         defer { initialQuotas = nil; recovering = false }
-        guard let before = initialQuotas else { return }
-        let result: KimiPanelRefreshResult
-        if recovering, !next.hasRefreshFailure, !next.loginRequired, !next.quotas.isEmpty,
-           next.quotas.allSatisfy({ $0.freshRatio != nil && $0.resetAt != nil }),
-           before.first?.generation == next.quotas.first?.generation {
-            result = .init(text: "已恢复更新", changedWindows: [])
-        } else if let receipt = next.refreshResult(from: before) { result = receipt }
-        else { return }
+        guard let before = initialQuotas,
+              let result = next.refreshResult(from: before, recovering: recovering) else { return }
         refreshReceipt = result
         if showingMainPage { pendingHighlights = result.changedWindows }
         let dismissal = DispatchWorkItem { [weak self] in
@@ -5101,8 +5125,9 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         for (id, view) in renderedCards where !view.visibleRect.isEmpty {
             if let top = cardTops[id] {
                 let delta = top - PanelMotion.top(view, in: clip)
-                if abs(delta) < clip.bounds.height { PanelMotion.translate(view, fromTop: delta) }
-            } else { PanelMotion.appear(view, offset: 9) }
+                // 折叠让位时新位置立即可点。只淡入，避免视觉中的旧卡片覆盖其他卡片的命中区。
+                if abs(delta) > 0.5 { PanelMotion.appear(view, from: 0.76) }
+            } else { PanelMotion.appear(view) }
         }
         if let changedCard, let card = renderedCards[changedCard] {
             let selector = allDescendants(card).compactMap { $0 as? KimiPeriodSelector }.first
@@ -5110,9 +5135,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             if let oldChip, switched { selector?.slide(from: oldChip) }
             for (key, row) in motionRows(in: card) where !row.view.visibleRect.isEmpty {
                 if let old = rowTops?[key] {
-                    PanelMotion.translate(row.view, fromTop: old.y - row.y)
-                    if switched { PanelMotion.appear(row.view, from: 0.55) }
-                } else { PanelMotion.appear(row.view, from: 0.28, offset: -6) }
+                    if switched || abs(old.y - row.y) > 0.5 { PanelMotion.appear(row.view, from: 0.55) }
+                } else { PanelMotion.appear(row.view, from: 0.28) }
             }
         }
         if changingDetails {
@@ -5181,7 +5205,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         briefSelectedLabel = nil
         briefSelectedIndex = nil
         refreshPanelLayout(replacing: .brief)
-        if let chart = activeDailyChart { PanelMotion.appear(chart, from: 0.28, offset: 4) }
+        if let chart = activeDailyChart { PanelMotion.appear(chart, from: 0.28) }
     }
     @objc private func toggleTools() { toggleCard(.tools) }
     @objc private func toggleCache() { toggleCard(.cache) }
@@ -5219,7 +5243,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             total: total, windowSize: windowSize, pageOffset: quotaBrowser.olderPage)
         let browsable = QuotaCycleBrowser.browsableCount(total: total, windowSize: windowSize)
         let pageCount = browsable == 0 ? 0 : (browsable - 1) / QuotaCyclePresentation.pageSize + 1
-        let baseline = items.first { $0.id == cycleBaselineID && $0.comparable }
+        // 额度与观测快照独立到达。同一条当前记录暂不可比时仅暂停，保留基准供追平或 Esc 取消。
+        let baseline = items.first {
+            $0.id == cycleBaselineID && ($0.comparable || $0.id == model.history.current?.id)
+        }
         if baseline == nil { cycleBaselineID = nil }
         let state = QuotaCycleViewState(
             visibleItems: Array(items[range]),
@@ -5352,7 +5379,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         // 临时检查更新反馈只改固定底栏，不重建更新说明、卡片或滚动区。
         if isOpen, let model {
             installChrome(model: presentation(model))
-            if message != nil { PanelMotion.appear(footerContainer, from: 0.72, offset: 2) }
+            if message != nil { PanelMotion.appear(footerContainer, from: 0.72) }
         }
         if message != nil, let delay = dismissAfter {
             let dismissal = DispatchWorkItem { [weak self] in self?.setUpdateMessage(nil) }
@@ -6510,6 +6537,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return true
         }
 
+        // 命令行假数据窗口激活是异步的，等首击能交给画布再分发合成鼠标事件。
+        guard runLoopUntil("active history window", { window.isKeyWindow }) else { return false }
         // A. 初始态：默认最新页、默认选中当前轮；VoiceOver 详情齐全。
         guard let initial = section(), let initialCanvas = canvas(initial) else { return fail("section missing") }
         guard initialCanvas.items.count == QuotaCyclePresentation.pageSize else {
@@ -6575,6 +6604,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         guard let clickPoint = slotCenter(initial, 3) else { return fail("slot 3 frame") }
         guard initialCanvas.visibleRect.contains(initialCanvas.convert(clickPoint, from: nil)) else {
             return fail("slot 3 outside visible chart after scrolling: \(initialCanvas.visibleRect)")
+        }
+        guard let root = window.contentView,
+              root.hitTest(root.superview?.convert(clickPoint, from: nil) ?? clickPoint) === initialCanvas else {
+            return fail("monthly chart does not own the visible slot")
         }
         guard postMouse(.leftMouseDown, at: clickPoint, clickCount: 1),
               postMouse(.leftMouseUp, at: clickPoint, clickCount: 1) else { return fail("post click events") }
@@ -6785,6 +6818,66 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             guard postKey(124, "\u{2192}") else { return fail("post pinned clamp arrow") }
         }
         guard quotaBrowser.selectedCycleID == newestID else { return fail("pinned newest clamp") }
+        if continuousDetails {
+            // 在悬停列开始操作，不能退回之前固定的第六列。跨页后也检查辅助读数。
+            func at(_ index: Int) -> Bool {
+                guard let view = section(), let chart = canvas(view) else { return false }
+                return chart.effectiveID == items[index].id && view.viewState.pinnedID == items[index].id
+                    && quotaBrowser.selectedCycleID == items[index].id && view.showsInlineDetailsForPreview(items[index])
+                    && window.firstResponder === chart
+            }
+            guard let view = section(), let chart = canvas(view), let first = slotCenter(view, 0),
+                  postEnterExit(.mouseEntered, at: first, in: chart),
+                  postKey(49, " "), at(7), cycleBaselineID == items[7].id,
+                  postKey(124, "\u{2192}"), at(8),
+                  let current = section(), let hovered = canvas(current), let point = slotCenter(current, 0),
+                  postEnterExit(.mouseEntered, at: point, in: hovered), postKey(36, "\r"), at(7),
+                  cycleBaselineID == nil, hovered.accessibilityPerformPress(), cycleBaselineID == items[7].id,
+                  hovered.accessibilityPerformDecrement(), at(6), quotaBrowser.olderPage == 1,
+                  let older = section(), let olderChart = canvas(older), olderChart.accessibilityPerformIncrement(),
+                  at(7), quotaBrowser.olderPage == 0, postKey(53, "\u{1b}"), cycleBaselineID == nil
+            else { return fail("hover, Space, Return, AX and paging must share one selection") }
+            resetQuotaHistoryBrowsing()
+            guard let latest = section(), let active = canvas(latest), window.makeFirstResponder(active),
+                  postKey(49, " "), cycleBaselineID == newestID else { return fail("pin current cycle") }
+
+            // 通过真实 Code 读数匹配函数构造两种到达顺序，确保中间态确实经过一次异步布局。
+            let now = Date()
+            guard let reset = model.history.current?.expectedResetAt else { return fail("fixture reset") }
+            for quotaFirst in [true, false] {
+                for settled in [false, true] {
+                    var sample = model
+                    let usage = quotaFirst || settled ? 0.43 : 0.42
+                    sample.history.current?.lastObservedAt = now
+                    sample.history.current?.lastObservedUsedPercent = !quotaFirst || settled ? 43 : 42
+                    sample.quotas[sample.quotas.count - 1].remainingRatio = 1 - usage
+                    var live = UsageData()
+                    live.applyCodeUsage(UsageData(monthUsed: usage, monthReset: reset), at: now)
+                    sample.historyLastRecordOnly = !live.matchesMonthlyRecord(sample.history.current, freshSince: now)
+                    update(model: sample)
+                    guard sample.historyLastRecordOnly != settled, runLoopUntil("monthly observation", {
+                        self.renderedModel == sample
+                    }), let updated = section(), let selected = canvas(updated),
+                    cycleBaselineID == newestID, selected.baseline?.id == newestID,
+                    selected.baseline?.comparable == settled,
+                    updated.comparisonForPreview.contains(settled ? "已固定" : "已暂停"),
+                    selected.accessibilityHelp()?.contains(updated.comparisonForPreview) == true,
+                    !settled || selected.baseline?.usedPercent == 43 else { return fail("lost current baseline") }
+                }
+                update(model: model)
+                guard runLoopUntil("restore monthly observation", { self.renderedModel == model }) else { return false }
+            }
+            var invalid = model
+            guard var closed = invalid.history.current else { return fail("current cycle") }
+            closed.end = .gap
+            invalid.history.closed.append(closed)
+            invalid.history.current = nil
+            update(model: invalid)
+            guard runLoopUntil("permanent gap", { self.renderedModel == invalid }), cycleBaselineID == nil
+            else { return fail("permanently invalid baseline retained") }
+            update(model: model)
+            guard runLoopUntil("restore monthly fixture", { self.renderedModel == model }) else { return false }
+        }
         // 跨过重置点后尚无新观测，历史快照不变也要刷新状态行、当前标识和提示。
         var expired = model
         expired.historyResetElapsed = true
@@ -6803,6 +6896,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             guard let view = section() else { return false }
             return view.displayedItem?.isCurrent == true && hasLabel("● 当前", in: view)
         }) else { return false }
+        if continuousDetails, !model.hasRefreshFailure, model.quotas.count == 2 {
+            return verifyFusionUpdatesForPreview(model) { fixture in
+                self.update(model: fixture)
+                return runLoopUntil("fusion update") { self.renderedModel == fixture }
+            }
+        }
         return true
     }
 
@@ -7033,7 +7132,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             restore(savedPosition)
         }
         if usesMoon, isOpen {
-            PanelMotion.appear(contentController.view, from: presentedByHover ? 0.68 : 0.46, offset: -5)
+            PanelMotion.appear(contentController.view, from: presentedByHover ? 0.68 : 0.46)
             (renderedCards[.quota] as? MoonQuotaSection)?.readings.first?.moon?.illuminate()
         }
     }
@@ -7048,7 +7147,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.presentationID == id, self.isOpen, !self.presentedByHover,
                   let model = self.model else { return }
-            defer { if self.usesMoon { PanelMotion.appear(self.headerContainer, from: 0.72, offset: -2) } }
+            defer { if self.usesMoon { PanelMotion.appear(self.headerContainer, from: 0.72) } }
             if resumeDetails && self.usesMoon {
                 self.refreshPanelLayout()
                 self.restore(self.savedPosition)
@@ -7347,7 +7446,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc func showCardSettings() {
         showingCardSettings = true
         refreshPanelLayout()
-        if let editor = currentCardSettingsEditor { PanelMotion.appear(editor, offset: 7) }
+        if let editor = currentCardSettingsEditor { PanelMotion.appear(editor) }
         // 焦点接管（GLM 实测坑）：否则焦点残留 ⚙ 设置按钮，Space 会再弹菜单，
         // 菜单跟踪期间 transient popover 失去 key 被关闭。
         if let editor = currentCardSettingsEditor {
@@ -7359,7 +7458,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     @objc func finishCardSettings() {
         showingCardSettings = false
         refreshPanelLayout()
-        PanelMotion.appear(scrollView, from: 0.72, offset: -4)
+        PanelMotion.appear(scrollView, from: 0.72)
         if let gear = headerSettingsButtonForTest { gear.window?.makeFirstResponder(gear) }
     }
 
@@ -7850,8 +7949,7 @@ private final class DailyBriefSectionView: NSView {
     private let comparisonMessage = PanelUI.label("", size: 11, color: .secondaryLabelColor)
     private var fixedComparison: ComparisonRowView?
     private var compactTicks: NSStackView?
-    private let rangeText: String
-    private var topReadoutLayout: (row: NSStackView, scope: NSView)?
+    private var topReadoutLayout: (row: NSStackView, scope: NSView, local: NSTextField?)?
     private let rangeDays: Int
 
     init(model: UsagePanelModel.BriefSection, expanded: Bool, selectedIndex: Int?, baselineLabel: String?,
@@ -7865,7 +7963,7 @@ private final class DailyBriefSectionView: NSView {
         // 概览保留日期轴和缺失读数，未覆盖的日期不画零值柱。
         let showChart = expanded && (!values.isEmpty || ((compact || rangeAction != nil) && !model.days.isEmpty))
         let topReadout = (compact || seaLead) && showChart
-        rangeText = complete ? "近 \(rangeDays) 天" : values.isEmpty ? "数据不足" : (model.readFailed ? "部分记录" : "统计不完整")
+        let rangeText = complete ? "近 \(rangeDays) 天" : values.isEmpty ? "数据不足" : (model.readFailed ? "部分记录" : "统计不完整")
         dateLabel = PanelUI.label("", size: topReadout ? 13 : 10, weight: topReadout ? .medium : .regular,
                                   color: topReadout ? .labelColor : .secondaryLabelColor, wrapping: false,
                                   monospacedDigits: true)
@@ -7894,8 +7992,7 @@ private final class DailyBriefSectionView: NSView {
             button.isBordered = false
             button.target = target
             button.action = selector
-            let scope = complete || values.isEmpty ? "本机 · " : (model.readFailed ? "部分记录 · " : "统计不完整 · ")
-            button.attributedTitle = NSAttributedString(string: (topReadout ? scope : "") + "近 \(rangeDays) 天", attributes: [
+            button.attributedTitle = NSAttributedString(string: "近 \(rangeDays) 天", attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: KimiPanelMaterial.secondary
             ])
             button.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)?
@@ -7904,6 +8001,8 @@ private final class DailyBriefSectionView: NSView {
             button.contentTintColor = KimiPanelMaterial.secondary
             button.setAccessibilityLabel("本机近 \(rangeDays) 天，切换为近 \(rangeDays == 30 ? 7 : 30) 天")
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(button.intrinsicContentSize.width)).isActive = true
+            if !complete { button.setAccessibilityHelp(rangeText) }
             return button
         }
         if topReadout {
@@ -7937,6 +8036,14 @@ private final class DailyBriefSectionView: NSView {
                 moonDetails: moonDetails,
                 preview: moonDetails && !expanded && complete ? .trend(Array(amounts.suffix(12))) : nil)
             PanelUI.addFullWidth(header, to: root)
+        }
+
+        if showChart, rangeButton != nil, !complete, !values.isEmpty {
+            // 范围是动作，覆盖情况是状态。分行避免长数值挤掉 7/30 天，也保留切日时的异常说明。
+            let status = PanelUI.label(rangeText, size: 11, color: .secondaryLabelColor, wrapping: false)
+            status.identifier = .init("kimi-trend-coverage")
+            PanelUI.addFullWidth(status, to: root)
+            root.setCustomSpacing(2, after: status)
         }
 
         if showChart && !moonDetails && !compact {
@@ -8042,9 +8149,16 @@ private final class DailyBriefSectionView: NSView {
             text.allowsExpansionToolTips = true
             scope = text
         }
-        [dateLabel, valueLabel, unitLabel, PanelUI.spacer(), scope].forEach { row.addArrangedSubview($0) }
+        [dateLabel, valueLabel, unitLabel, PanelUI.spacer()].forEach { row.addArrangedSubview($0) }
+        let local = rangeButton.map { _ in PanelUI.label("本机 ·", size: 11, color: KimiPanelMaterial.secondary, wrapping: false) }
+        if let local {
+            local.setAccessibilityElement(false)
+            row.addArrangedSubview(local)
+            row.setCustomSpacing(0, after: local)
+        }
+        row.addArrangedSubview(scope)
         row.setCustomSpacing(2, after: valueLabel)
-        topReadoutLayout = (row, scope)
+        topReadoutLayout = (row, scope, local)
         return row
     }
 
@@ -8053,36 +8167,40 @@ private final class DailyBriefSectionView: NSView {
         fitTopReadout()
     }
 
-    /// NSStackView 会先截断文字再尝试移除单位。按四个标签的完整宽度判断，
-    /// 不依赖已经被压缩的实际 frame，保证 Token 要么完整显示，要么整段让位。
+    /// 只用完整字宽决定取舍，不能回读已被 NSStackView 压缩的 frame。
     private func fitTopReadout() {
-        guard let (row, scope) = topReadoutLayout,
-              canvas.dayList.indices.contains(canvas.selectedIndex) else { return }
-        let labels = [dateLabel, valueLabel, unitLabel, scope]
-        let textWidth = labels.reduce(CGFloat.zero) { $0 + ceil($1.intrinsicContentSize.width) }
-        let gaps = 3 * row.spacing + row.customSpacing(after: valueLabel)
-        let hidden = canvas.dayList[canvas.selectedIndex].displayAmount == nil
-            || row.bounds.width < textWidth + gaps + 2
+        guard let (row, scope, local) = topReadoutLayout,
+              canvas.dayList.indices.contains(canvas.selectedIndex), let font = dateLabel.font else { return }
+        let day = canvas.dayList[canvas.selectedIndex]
+        let date = day.isToday ? "今日用量" : "\(day.label) 用量"
+        let dateWidth = ceil((date as NSString).size(withAttributes: [.font: font]).width) + 4
+        let available = row.bounds.width - ceil(valueLabel.intrinsicContentSize.width)
+            - ceil(scope.intrinsicContentSize.width) - 3 * row.spacing - 2
+        let text = available < dateWidth ? (day.isToday ? "今日" : day.label) : date
+        if dateLabel.stringValue != text { dateLabel.stringValue = text }
+        let localWidth = ceil(local?.intrinsicContentSize.width ?? 0)
+        let hideLocal = available < dateWidth + localWidth
+        if let local, local.isHidden != hideLocal { local.isHidden = hideLocal }
+        let hidden = day.displayAmount == nil || hideLocal ||
+            available < dateWidth + localWidth + ceil(unitLabel.intrinsicContentSize.width) + row.customSpacing(after: valueLabel)
         if unitLabel.isHidden != hidden { unitLabel.isHidden = hidden }
     }
 
     private func syncSelection(_ index: Int, animated: Bool = false) {
         guard canvas.dayList.indices.contains(index) else { return }
         let day = canvas.dayList[index]
+        valueLabel.setTokens(day.displayAmount, animated: animated)
         if canvas.hasTopReadout {
-            dateLabel.stringValue = day.isToday ? "今日用量" : "\(day.label) 用量"
+            fitTopReadout()
         } else if canvas.moonDetails {
             let idle = day.isToday && canvas.selectionSource == .initial && canvas.baselineLabel == nil
             let dayText = day.isToday ? "今天" : day.label
-            dateLabel.stringValue = idle ? (rangeText.hasPrefix("近 ") ? "" : rangeText) :
-                dayText + (day.scanComplete ? " ·" : "（不完整）·")
+            dateLabel.stringValue = idle ? "" : dayText + " ·"
             valueLabel.isHidden = idle
         } else {
             dateLabel.stringValue = canvas.selectionDateText(day)
+            unitLabel.isHidden = day.displayAmount == nil
         }
-        valueLabel.setTokens(day.displayAmount, animated: animated)
-        if canvas.hasTopReadout { fitTopReadout() }
-        else { unitLabel.isHidden = day.displayAmount == nil }
         let comparison = canvas.comparisonText
         if canvas.isMoon, comparisonMessage.stringValue != (comparison ?? "") {
             if comparison != nil { PanelMotion.appear(comparisonMessage, from: 0.7, offset: 1) }
@@ -11493,6 +11611,41 @@ enum KimiOfflineRegression {
                    "quota formatting near full, warning, or empty boundary")
     }
 
+    private static func verifyRefreshReceipts(_ model: UsagePanelModel) throws {
+        // 缺失月度重置时间时只比较同一 5H 窗口，不把已知跨窗或旧账号当作刷新成功。
+        var feedback = model
+        let receiptNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let before = [
+            UsagePanelModel.Quota(title: "5 小时", resetText: "", remainingRatio: 0.64,
+                windowDuration: QuotaPace.fiveHourDuration, notices: [], generation: 7,
+                resetAt: receiptNow.addingTimeInterval(9000)),
+            UsagePanelModel.Quota(title: "月度", resetText: "", remainingRatio: 0.58,
+                windowDuration: QuotaPace.monthDuration, notices: [], generation: 7)
+        ]
+        feedback.quotas = before
+        feedback.quotas[1].remainingRatio = 0.48
+        func receipt() -> KimiPanelRefreshResult? { feedback.refreshResult(from: before, now: receiptNow) }
+        try expect(receipt() == .init(text: "刷新成功", changedWindows: []), "unconfirmed delta or false unchanged")
+        feedback.quotas[0].remainingRatio = 0.58
+        try expect(receipt() == .init(text: "5 小时 64% → 58%", changedWindows: ["5 小时"]),
+                   "valid 5H change hidden by undated month")
+        let success = feedback
+        feedback.quotas[0].resetAt = receiptNow.addingTimeInterval(9001)
+        try expect(receipt() == nil && !feedback.keepsRefreshReceipt(from: success), "receipt crossed reset")
+        feedback = success
+        feedback.quotas[1].generation = 8
+        try expect(receipt() == nil && !feedback.keepsRefreshReceipt(from: success), "receipt crossed accounts")
+        feedback = success
+        feedback.quotas[1].readingIssue = .stale
+        try expect(receipt() == nil && !feedback.keepsRefreshReceipt(from: success), "receipt on stale window")
+        feedback = success
+        feedback.quotas[1].remainingRatio = nil
+        try expect(receipt() == nil && !feedback.keepsRefreshReceipt(from: success), "receipt on missing quota")
+        feedback = success
+        feedback.quotas[1].remainingRatio = 0.4799
+        try expect(!feedback.keepsRefreshReceipt(from: success), "rounded reads kept stale receipt")
+    }
+
     private static func verifyFusionPresentation() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for duration in [QuotaPace.fiveHourDuration, QuotaPace.sevenDayDuration, QuotaPace.monthDuration] {
@@ -11526,6 +11679,19 @@ enum KimiOfflineRegression {
             try expect(next.freshRatio == 0 && next.change(from: first, now: now) == .interpolate,
                        "actual exhaustion lost")
         }
+        var history = QuotaCycleSnapshot.previewFixture
+        let calendar = Calendar(identifier: .gregorian)
+        history.closed[0].startedAt = calendar.date(from: DateComponents(year: 2025, month: 12, day: 13))
+        history.current?.startedAt = calendar.date(from: DateComponents(year: 2026, month: 12, day: 13))
+        history.closed[0].lastObservedUsedPercent = 42.02
+        history.current?.lastObservedUsedPercent = 42.04
+        let cycles = QuotaCyclePresentation.items(from: history)
+        guard let prior = cycles.first, let current = cycles.last else { throw Failure(description: "cycle fixture") }
+        try expect(prior.startLabel == current.startLabel && current.startLabel == "12/13" &&
+                   prior.detailTitle.contains("2025/12/13") && current.detailTitle.contains("2026/12/13") &&
+                   current.comparison(to: prior) == "已用比 2025/12/13 多 <0.1 个百分点" &&
+                   prior.comparison(to: current) == "已用比 2026/12/13 少 <0.1 个百分点",
+                   "same month/day in different years or sub-percent precision lost")
         let a = StackImage.Line.quota(label: "5H", used: 0.36, stale: false, reset: nil, now: now)
         let b = StackImage.Line.quota(label: "1M", used: 0.42, stale: false, reset: nil, now: now)
         try expect([a.label, a.value, b.label, b.value] == ["5H", "64%", "1M", "58%"],
@@ -12586,6 +12752,7 @@ enum KimiOfflineRegression {
                     notices: [], version: "版本 --",
                     refreshItem: NSMenuItem(title: "刷新", action: nil, keyEquivalent: ""))
             }
+            try verifyRefreshReceipts(skipFixtureModel(total: "1K"))
             let skipController = UsagePanelController()
             func pumpPanelQueue() {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.3))

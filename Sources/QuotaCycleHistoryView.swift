@@ -24,6 +24,7 @@ enum QuotaCycleVisualMetrics {
 struct QuotaCycleItem: Equatable {
     let id: UUID
     let startLabel: String     // 精简开始日期 MM/DD
+    let comparisonDate: String // 图下读数和基准保留年份，柱下仍用 MM/dd
     let usedPercent: Double    // 0...100 原始观测值（非四舍五入）
     let usedText: String       // 顶部主数值与逐轮百分比
     let isCurrent: Bool
@@ -40,14 +41,15 @@ struct QuotaCycleItem: Equatable {
 
     /// 从原始观测百分数相减。缺口、备援旧记录和未确认的换窗均不进入比较。
     func comparison(to baseline: Self?) -> String? {
-        guard let baseline, baseline.comparable else { return nil }
-        if id == baseline.id { return "已固定 " + startLabel + " · 选择另一月比较已用比例" }
+        guard let baseline else { return nil }
+        guard baseline.comparable else { return "比较已暂停，等待本期读数确认" }
+        if id == baseline.id { return "已固定 " + comparisonDate + " · 选择另一月比较" }
         guard comparable else { return "记录不完整，无法比较已用比例" }
         let delta = usedPercent - baseline.usedPercent
         let absolute = abs(delta)
         let value = absolute < 0.05 ? "<0.1" : String(format: "%.1f", absolute)
         let change = delta == 0 ? "持平" : (delta > 0 ? "多 " : "少 ") + value + " 个百分点"
-        return "已用比 " + baseline.startLabel + " " + change
+        return "已用比 " + baseline.comparisonDate + " " + change
     }
 }
 
@@ -58,6 +60,13 @@ enum QuotaCyclePresentation {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "MM/dd"
+        return formatter
+    }()
+
+    private static let comparisonFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy/MM/dd"
         return formatter
     }()
 
@@ -120,6 +129,7 @@ enum QuotaCyclePresentation {
 
     private static func makeClosedItem(_ record: QuotaCycleRecord) -> QuotaCycleItem {
         let start = dayLabel(record.startedAt ?? record.firstObservedAt)
+        let date = comparisonFormatter.string(from: record.startedAt ?? record.firstObservedAt)
         let observedStart = record.startedAt == nil ? start + "起记录" : start
         let used = record.lastObservedUsedPercent
         let formattedUsed = usedText(used)
@@ -131,7 +141,8 @@ enum QuotaCyclePresentation {
         switch record.end {
         case .natural:
             // 正常到期：到期时刻 = 接口 reset，非约值。
-            title = "\(observedStart)–\(dayLabel(record.expectedResetAt)) · 正常到期"
+            let first = record.startedAt == nil ? date + "起记录" : date
+            title = "\(first)–\(dayLabel(record.expectedResetAt)) · 正常到期"
             let remainder = record.wasObservedFull ? "已用满" : "到期未用约 \(remaining)"
             remainderSummary = remainder
             value = "最后观测已用 \(formattedUsed) · \(remainder)"
@@ -155,7 +166,7 @@ enum QuotaCyclePresentation {
             + (record.end == .gap ? "" : "，剩余 \(remaining)")
             + "，最后观测时间 \(fullLabel(record.lastObservedAt))"
         return QuotaCycleItem(
-            id: record.id, startLabel: start, usedPercent: used,
+            id: record.id, startLabel: start, comparisonDate: date, usedPercent: used,
             usedText: formattedUsed,
             isCurrent: false, detailTitle: title, detailValue: value,
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility, currentSummary: nil,
@@ -165,6 +176,7 @@ enum QuotaCyclePresentation {
     private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?,
                                         resetElapsed: Bool, lastRecordOnly: Bool) -> QuotaCycleItem {
         let start = dayLabel(record.startedAt ?? record.firstObservedAt)
+        let date = comparisonFormatter.string(from: record.startedAt ?? record.firstObservedAt)
         let used = record.lastObservedUsedPercent
         let formattedUsed = usedText(used)
         let remaining = Fmt.quotaPct(record.remainingAtLastObservation / 100)
@@ -182,9 +194,10 @@ enum QuotaCyclePresentation {
             summary = pendingText ?? title
         } else {
             let end = dayLabel(record.expectedResetAt)
+            let first = isCurrent ? date : start
             title = record.startedAt == nil
-                ? "\(start) 起记录 · " + (pendingText ?? "\(end) 重置")
-                : "\(start)–\(end) · \(pendingText ?? "本期")"
+                ? "\(first) 起记录 · " + (pendingText ?? "\(end) 重置")
+                : "\(first)–\(end) · \(pendingText ?? "本期")"
             summary = pendingText ?? "本期已用 \(formattedUsed)"
         }
         let value = isCurrent
@@ -194,7 +207,7 @@ enum QuotaCyclePresentation {
         let accessibility = "\(startPrecision(record))，\(spokenState)，\(value)"
             + "，最后观测时间 \(fullLabel(record.lastObservedAt))"
         return QuotaCycleItem(
-            id: record.id, startLabel: start, usedPercent: used,
+            id: record.id, startLabel: start, comparisonDate: date, usedPercent: used,
             usedText: formattedUsed,
             isCurrent: isCurrent, detailTitle: title, detailValue: value,
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility,
@@ -293,7 +306,7 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
             cursor.run(in: self, to: Double(index), duration: hasCursor ? PanelMotion.feedback : 0)
             hasCursor = true
             setAccessibilityHelp([item.detailValue, item.comparison(to: baseline),
-                "左右键切换订阅月，空格固定比较基准，Esc 取消"].compactMap { $0 }.joined(separator: "，"))
+                "左右键切换订阅月，空格或回车固定比较基准，Esc 取消"].compactMap { $0 }.joined(separator: "，"))
         }
         setAccessibilityValue(item?.accessibilityText)
         onDisplay?(item)
@@ -504,31 +517,46 @@ final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
     override func mouseDown(with event: NSEvent) {
         let x = convert(event.locationInWindow, from: nil).x
         guard let index = itemIndex(atX: x) else { setHover(nil); return }
-        hoveredID = nil
-        window?.makeFirstResponder(self)   // 点击后即可用方向键继续逐组（无外框，仅列级高亮）
-        toggleBaseline(items[index])
-        setFallback(items[index].id)
-        onPin?(items[index].id)
+        window?.makeFirstResponder(self)
+        select(items[index], toggleComparison: true)
     }
+
+    /// 点击、键盘和辅助功能都从正在读的列起步。只悬停时不改固定选择。
+    private func select(_ item: QuotaCycleItem, toggleComparison: Bool) {
+        hoveredID = nil
+        if toggleComparison { toggleBaseline(item) }
+        onPin?(item.id)
+        setFallback(item.id)
+    }
+
+    private func activateSelection() -> Bool {
+        guard moonDetails, let item = items.first(where: { $0.id == effectiveID }) else { return false }
+        select(item, toggleComparison: true)
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
-        case 36, 49:
-            if moonDetails, let item = items.first(where: { $0.id == effectiveID }) {
-                if !event.isARepeat { toggleBaseline(item); syncSelection() }
-            } else { super.keyDown(with: event) }
+        case 36, 49, 76:
+            if !event.isARepeat && !activateSelection() { super.keyDown(with: event) }
         case 123: step(-1)   // ← 向更早一组
         case 124: step(1)    // → 向更新一组
         default: super.keyDown(with: event)
         }
     }
 
+    override func accessibilityPerformPress() -> Bool { activateSelection() }
     override func accessibilityPerformIncrement() -> Bool { step(1) }
     override func accessibilityPerformDecrement() -> Bool { step(-1) }
 
     @discardableResult
     private func step(_ delta: Int) -> Bool {
         guard let onStep, !items.isEmpty else { return false }
-        setHover(nil)
+        if moonDetails, let hovered = items.first(where: { $0.id == hoveredID }) {
+            select(hovered, toggleComparison: false)
+        } else {
+            setHover(nil)
+        }
         onStep(delta)
         return true
     }

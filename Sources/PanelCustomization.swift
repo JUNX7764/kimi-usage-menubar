@@ -313,6 +313,8 @@ final class KimiCardSettingsRowView: NSView {
 
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
         checkbox.target = self
         checkbox.action = #selector(toggleCard(_:))
         upButton.target = self
@@ -333,7 +335,24 @@ final class KimiCardSettingsRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    @objc private func toggleCard(_ sender: NSButton) { onToggle?(sender.state == .on) }
+    @objc private func toggleCard(_ sender: NSButton) {
+        onToggle?(sender.state == .on)
+        PanelMotion.pulse(self, color: .controlAccentColor)
+        PanelMotion.appear(titleLabel, from: 0.58)
+    }
+
+    private var hoverArea: NSTrackingArea?
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        PanelMotion.tint(self, NSColor.labelColor.withAlphaComponent(0.055))
+    }
+    override func mouseExited(with event: NSEvent) { PanelMotion.tint(self, .clear) }
     @objc private func rowMoveUp(_ sender: NSButton) { onMove?(.up) }
     @objc private func rowMoveDown(_ sender: NSButton) { onMove?(.down) }
 
@@ -441,7 +460,8 @@ final class KimiCardSettingsView: NSView {
         rows.first { $0.cardID == id }
     }
 
-    private func rebuildRows() {
+    private func rebuildRows(placing movedID: KimiPanelCardID? = nil) {
+        let previous = Dictionary(uniqueKeysWithValues: rows.map { ($0.cardID, PanelMotion.top($0, in: rowsStack)) })
         _ = cancelDragIfNeeded()
         for row in rows {
             rowsStack.removeArrangedSubview(row)
@@ -460,7 +480,7 @@ final class KimiCardSettingsView: NSView {
                 guard let self else { return }
                 self.layout.move(id, direction: direction, moon: self.moon)
                 self.layoutBeforeReset = nil
-                self.rebuildRows()
+                self.rebuildRows(placing: id)
                 if let moved = self.row(id) {
                     let same = direction == .up ? moved.upButton : moved.downButton
                     let other = direction == .up ? moved.downButton : moved.upButton
@@ -474,6 +494,14 @@ final class KimiCardSettingsView: NSView {
         for row in rows { KimiSettingsWidget.addFullWidth(row, to: rowsStack) }
         refreshRowStates()
         rowsStack.needsLayout = true
+        if window != nil, !previous.isEmpty {
+            rowsStack.layoutSubtreeIfNeeded()
+            for row in rows {
+                guard let y = previous[row.cardID] else { continue }
+                PanelMotion.translate(row, fromTop: y - PanelMotion.top(row, in: rowsStack))
+                if row.cardID == movedID { PanelMotion.pulse(row, color: .controlAccentColor) }
+            }
+        }
     }
 
     private func refreshRowStates() {
@@ -521,6 +549,9 @@ final class KimiCardSettingsView: NSView {
             guard KimiPanelDragLogic.shouldBegin(from: drag.start, to: point) else { return }
             self.drag?.active = true
             row(drag.id)?.isDragging = true
+            if let lifted = row(drag.id) {
+                PanelMotion.appear(lifted, from: 0.71)
+            }
         }
         let insertion = insertionIndex(at: point)
         let source = rows.firstIndex { $0.cardID == drag.id }
@@ -544,7 +575,7 @@ final class KimiCardSettingsView: NSView {
         _ = cancelDragIfNeeded()
         guard drag.active, let insertion, layout.move(drag.id, toInsertionIndex: insertion, moon: moon) else { return }
         layoutBeforeReset = nil
-        rebuildRows()
+        rebuildRows(placing: drag.id)
         if let checkbox = row(drag.id)?.checkbox, checkbox.window?.makeFirstResponder(checkbox) == true {
             checkbox.scrollToVisible(checkbox.bounds)
         }

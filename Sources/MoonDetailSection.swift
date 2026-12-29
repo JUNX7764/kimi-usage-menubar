@@ -4,6 +4,12 @@ import AppKit
 /// 内容边线与上方 5 小时轨道对齐（16pt + 5pt）。
 final class MoonDetailSection: NSView {
     let rule = PanelUI.separator()
+    override func draw(_ dirtyRect: NSRect) {
+        guard rule.isHidden, !PanelMotion.contrast else { return }
+        let ink = MoonDetailSection.ink
+        NSGradient(starting: ink.withAlphaComponent(0.065), ending: ink.withAlphaComponent(0))?
+            .draw(from: NSPoint(x: 0, y: bounds.maxY), to: NSPoint(x: 0, y: bounds.maxY - 34), options: [])
+    }
 
     init(containing content: NSView, expanded: Bool, followsQuota: Bool = false) {
         super.init(frame: .zero)

@@ -16,6 +16,7 @@ CASES = [
     "slotGeometry",
     "dailyCorners",
     "tokenTransition",
+    "fusionMotion",
 ]
 
 
@@ -26,7 +27,8 @@ class PanelSettingsTest(unittest.TestCase):
         cls.runner = Path(cls._tmp.name) / "panel-settings-runner"
         compile_result = subprocess.run(
             ["swiftc", "-target", "arm64-apple-macos13.0",
-             str(LAYOUT), str(PRESENTATION), str(VISUALS), str(FIXTURE), "-o", str(cls.runner)],
+             str(ROOT / "Sources" / "PanelMotion.swift"), str(LAYOUT), str(PRESENTATION),
+             str(VISUALS), str(FIXTURE), "-o", str(cls.runner)],
             capture_output=True, text=True)
         if compile_result.returncode != 0:
             raise RuntimeError(
@@ -57,6 +59,9 @@ class PanelSettingsTest(unittest.TestCase):
 
     def test_daily_corners(self):
         self.run_case("dailyCorners")
+
+    def test_fusion_motion(self):
+        self.run_case("fusionMotion")
 
     def test_token_transition(self):
         self.run_case("tokenTransition")

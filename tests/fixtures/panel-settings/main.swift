@@ -1,6 +1,6 @@
 import AppKit
 
-// 面板设置与视觉原语离线 fixture：只编译 Sources/PanelCustomization.swift + PanelPresentation.swift + KimiPanelVisuals.swift，
+// 面板设置与视觉原语离线 fixture：编译 PanelCustomization、PanelPresentation、PanelMotion 和 KimiPanelVisuals，
 // 不引入主文件入口；每项断言独立 case，输出「PASS: <case>」供 tests/panel_settings_test.py 驱动。
 
 func check(_ value: @autoclosure () -> Bool, _ message: String) {
@@ -175,6 +175,20 @@ case "dailyCorners":
     check(topPath.contains(NSPoint(x: 1.1, y: 9.3)), "top path corner arc interior filled")
     check(!topPath.contains(NSPoint(x: 11.8, y: 9.8)), "top path corner outside arc stays empty")
     print("PASS: dailyCorners")
+
+case "fusionMotion":
+    let steps = (-1...11).map { PanelMotion.ease(Double($0) / 10) }
+    check(steps.first == 0 && steps.last == 1 && steps == steps.sorted(), "clamped monotonic easing")
+    check(PanelMotion.ease(0.5) == 0.875 && PanelMotion.feedback < PanelMotion.content &&
+          PanelMotion.content < PanelMotion.move && PanelMotion.move < PanelMotion.light,
+          "short feedback, longer geometric travel and one light accent")
+    let meter = PanelTween(0.3)
+    let detached = NSView()
+    meter.run(in: detached, to: 0.42, duration: 0.24)
+    check(!meter.active && meter.value == 0.42, "detached views never start timers")
+    meter.run(in: detached, to: 0, duration: 0)
+    check(!meter.active && meter.value == 0, "real zero is preserved")
+    print("PASS: fusionMotion")
 
 case "tokenTransition":
     var s = KimiTokenTransition()

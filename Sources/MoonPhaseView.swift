@@ -1,8 +1,40 @@
 import AppKit
 
 /// 月球是 5 小时读数的辅助表达。无有效数据时不画球体，避免把未知画成用尽。
-/// 没有定时器或动画，键盘、辅助功能和指针始终交给实际的额度行。
-final class MoonPhaseView: NSView {
+/// 键盘、辅助功能和指针始终交给实际的额度行。
+final class MoonPhaseView: NSView, PanelMotionParticipant {
+    private let phase: PanelTween
+    private let glint = PanelTween(1)
+    private var fadingRatio: Double?
+    var shownRatio: Double? { remainingRatio == nil ? nil : phase.value }
+
+    func transition(from old: Double, change: UsagePanelModel.Quota.Change) {
+        if change == .interpolate, let remainingRatio {
+            phase.run(in: self, from: old, to: remainingRatio, duration: PanelMotion.move)
+            illuminate()
+        } else if change == .expired && remainingRatio == nil && !increasedContrast {
+            fadingRatio = old
+            glint.run(in: self, from: 0, to: 1, duration: PanelMotion.content)
+        }
+    }
+
+    func illuminate() {
+        guard remainingRatio != nil, !increasedContrast else { return }
+        glint.run(in: self, from: 0, to: 1, duration: PanelMotion.light)
+    }
+
+    func finishMotion() {
+        phase.finish()
+        glint.finish()
+        fadingRatio = nil
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { finishMotion() }
+    }
+
     private let remainingRatio: Double?
     var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
         didSet { if oldValue != increasedContrast { needsDisplay = true } }
@@ -10,7 +42,9 @@ final class MoonPhaseView: NSView {
 
     init(remainingRatio: Double?) {
         self.remainingRatio = remainingRatio.flatMap { (0...1).contains($0) ? $0 : nil }
+        phase = PanelTween(self.remainingRatio ?? 0)
         super.init(frame: .zero)
+        wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityElement(false)
     }
@@ -27,12 +61,34 @@ final class MoonPhaseView: NSView {
         ctx.translateBy(x: bounds.width * 0.53, y: bounds.height - 56)
         let scale = min(bounds.width / 170, bounds.height / 130, 1)
         ctx.scaleBy(x: scale, y: scale)
-        if !increasedContrast { Self.drawSky(ctx, showGlow: remainingRatio != nil) }
-        guard let ratio = remainingRatio, let image = Self.moon(for: ratio) else { return }
+        let ratio = shownRatio ?? (glint.active ? fadingRatio : nil)
+        let pulse = sin(glint.value * .pi)
+        if !increasedContrast {
+            Self.drawSky(ctx, ratio: shownRatio, pulse: pulse)
+        }
+        guard let ratio, let image = Self.moon(for: ratio) else { return }
+        if remainingRatio == nil { ctx.setAlpha(1 - glint.value) }
         ctx.rotate(by: -16 * .pi / 180)
         let disc = CGRect(x: -49, y: -49, width: 98, height: 98)
         ctx.interpolationQuality = .high
         ctx.draw(image, in: disc)
+        // 月面光照与高光使用同一正交投影。明暗交界从右缘经直径移向左缘。
+        if !increasedContrast, ratio > 0, ratio < 1 {
+            ctx.saveGState()
+            ctx.addEllipse(in: disc)
+            ctx.clip()
+            let edge = 1 - 2 * ratio
+            for step in 0...64 {
+                let a = Double(step) * .pi / 64
+                let point = CGPoint(x: 49 * edge * sin(a), y: 49 * cos(a))
+                if step == 0 { ctx.move(to: point) } else { ctx.addLine(to: point) }
+            }
+            ctx.setLineWidth(0.65)
+            ctx.setStrokeColor(Self.silver(0.22 + 0.42 * pulse))
+            ctx.setShadow(offset: CGSize(width: 1, height: 0), blur: 4, color: Self.silver(0.65))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
         if increasedContrast {
             ctx.setStrokeColor(Self.silver(0.8))
             ctx.setLineWidth(1)
@@ -44,12 +100,24 @@ final class MoonPhaseView: NSView {
         CGColor(red: 0.77, green: 0.88, blue: 1, alpha: alpha)
     }
 
-    private static func drawSky(_ ctx: CGContext, showGlow: Bool) {
+    private static func drawSky(_ ctx: CGContext, ratio: Double?, pulse: Double) {
         // 顶端不越过固定页眉，左下的金色伴星与匀速标记呼应。
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         // 月晕与轨道共用边缘渐隐，避免在固定页眉下方裁出一条亮边。
-        if showGlow, let glow = CGGradient(colorsSpace: nil,
-            colors: [silver(0.15), silver(0.055), silver(0)] as CFArray, locations: [0, 0.38, 1]) {
+        if let ratio, let glow = CGGradient(colorsSpace: nil,
+            colors: [silver(0.05 + ratio * 0.20 + pulse * 0.13), silver(0.04 + ratio * 0.045), silver(0)] as CFArray,
+            locations: [0, 0.38, 1]) {
+            // 月下反光随亮面面积变化，最亮处跟随朝右受光的月牙。
+            ctx.saveGState()
+            ctx.translateBy(x: (1 - ratio) * 20, y: -55)
+            ctx.scaleBy(x: 1, y: 0.10)
+            ctx.setAlpha(0.22 + ratio * 0.65 + pulse * 0.12)
+            if let pool = CGGradient(colorsSpace: nil, colors: [silver(0.94), silver(0.37), silver(0)] as CFArray,
+                                     locations: [0, 0.28, 1]) {
+                ctx.drawRadialGradient(pool, startCenter: .zero, startRadius: 0,
+                                       endCenter: .zero, endRadius: 56, options: [])
+            }
+            ctx.restoreGState()
             ctx.drawRadialGradient(glow, startCenter: .zero, startRadius: 48,
                                    endCenter: .zero, endRadius: 75, options: [.drawsBeforeStartLocation])
         }

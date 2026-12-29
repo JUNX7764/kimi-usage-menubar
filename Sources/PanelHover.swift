@@ -207,6 +207,8 @@ final class PanelHoverController {
     var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
     var performShow: () -> Void = {}
     var performHide: () -> Void = {}
+    var onLeaving: ((Bool) -> Void)?
+    private var exitFeedback: DispatchWorkItem?
 
     private(set) var isEnabled = false
     private var intent = PanelHoverIntent()
@@ -311,12 +313,32 @@ final class PanelHoverController {
         intent.cancel()
         pendingWork?.cancel()
         pendingWork = nil
+        cancelExitFeedback()
+    }
+
+    private func cancelExitFeedback() {
+        guard let exitFeedback else { return }
+        exitFeedback.cancel()
+        self.exitFeedback = nil
+        onLeaving?(false)
     }
 
     private func schedule(_ transition: PanelHoverIntent.Transition) {
         cancelPending()
         let token = intent.begin(transition)
         let delay = transition == .show ? Self.showDelay : Self.hideDelay
+        // 复用原有 300ms 等待窗口的末段。经过桥区、拖动、菜单跟踪、返回或固定立即取消。
+        if transition == .hide, onLeaving != nil {
+            let feedback = DispatchWorkItem { [weak self] in
+                guard let self, self.isEnabled, self.isPanelShown(), self.presentedByHover(),
+                      NSEvent.pressedMouseButtons == 0, RunLoop.current.currentMode != .eventTracking else { return }
+                let geometry = PanelHoverGeometry(statusItemFrame: self.statusItemFrame(),
+                                                 panelFrames: [self.panelFrame()].compactMap { $0 })
+                if !geometry.isWithinHoverArea(self.pointerLocation()) { self.onLeaving?(true) }
+            }
+            exitFeedback = feedback
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay - PanelMotion.feedback, execute: feedback)
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.intent.consume(token) else { return }
             switch transition {
@@ -337,6 +359,7 @@ final class PanelHoverController {
     }
 
     private func fireHide() {
+        cancelExitFeedback()
         guard isEnabled, isPanelShown(), presentedByHover() else { return }
         // 面板内拖拽滑块/按钮或 `…` 菜单跟踪期间指针在面板外是正常交互，挂起重判
         if NSEvent.pressedMouseButtons != 0 || RunLoop.current.currentMode == .eventTracking {

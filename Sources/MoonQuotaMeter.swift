@@ -15,7 +15,27 @@ enum ExplorerQuotaBarMetrics {
 
 /// 月相面板的连续额度条。圆点等分周期，金色竖线标出匀速参考。
 /// 由整块读数接管鼠标和键盘，标尺不增加 Tab 停靠点。
-final class MoonQuotaMeter: NSView {
+final class MoonQuotaMeter: NSView, PanelMotionParticipant {
+    private let fillMotion: PanelTween
+    private let gapMotion = PanelTween(0)
+    var shownRatio: Double? { remaining == nil ? nil : fillMotion.value }
+
+    func transition(from ratio: Double) {
+        guard let remaining, !muted else { return }
+        fillMotion.run(in: self, from: ratio, to: Double(remaining), duration: PanelMotion.move)
+    }
+
+    func finishMotion() {
+        fillMotion.finish()
+        gapMotion.finish()
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { finishMotion() }
+    }
+
     private typealias Metrics = ExplorerQuotaBarMetrics
     private let hero: Bool
     private let divisions: Int
@@ -28,7 +48,11 @@ final class MoonQuotaMeter: NSView {
         didSet { if increasedContrast != oldValue { needsDisplay = true } }
     }
     var comparing = false {
-        didSet { if comparing != oldValue { needsDisplay = true } }
+        didSet {
+            if comparing != oldValue {
+                gapMotion.run(in: self, to: comparing ? 1 : 0, duration: PanelMotion.content)
+            }
+        }
     }
 
     /// 绘制高度独立于读数区域的交互范围。填充和差值都按原始比例计算。
@@ -78,10 +102,12 @@ final class MoonQuotaMeter: NSView {
         remaining = model.remainingRatio.flatMap {
             !elapsed && $0.isFinite && (0...1).contains($0) ? CGFloat($0) : nil
         }
+        fillMotion = PanelTween(Double(remaining ?? 0))
         comparison = model.comparison
         tier = RemainingColorTier(remaining: model.remaining)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
         // 居中竖线和底部差值线间保留 1pt，整块读数仍负责命中。
         heightAnchor.constraint(equalToConstant: Metrics.canvasHeight).isActive = true
         setAccessibilityElement(false)
@@ -121,12 +147,17 @@ final class MoonQuotaMeter: NSView {
         NSColor.white.withAlphaComponent(increasedContrast ? 0.8 : 0.52).setFill()
         dots.fill()
 
+        let fillWidth = bounds.width * CGFloat(fillMotion.value)
         if fillWidth > 0 {
             // 低于 1% 时仍按真实宽度画。跨过填充边界的圆点分两色显示。
             let rect = NSRect(x: 0, y: track.minY, width: fillWidth, height: track.height)
             let fill = NSBezierPath(roundedRect: rect, xRadius: min(radius, fillWidth / 2), yRadius: radius)
             ink.setFill()
-            fill.fill()
+            if muted || increasedContrast { fill.fill() }
+            else {
+                NSGradient(starting: ink.blended(withFraction: 0.23, of: MoonPalette.rgb(0x669FE0)) ?? ink,
+                           ending: ink)?.draw(in: fill, angle: 0)
+            }
             NSGraphicsContext.saveGraphicsState()
             fill.addClip()
             MoonPalette.sky.withAlphaComponent(increasedContrast ? 0.75 : 0.44).setFill()
@@ -139,8 +170,20 @@ final class MoonQuotaMeter: NSView {
         MoonPalette.sky.withAlphaComponent(increasedContrast ? 1 : 0.8).setFill()
         NSBezierPath(roundedRect: marker, xRadius: 1, yRadius: 1).fill()
         MoonPalette.gold.setFill()
+        NSGraphicsContext.saveGraphicsState()
+        if !increasedContrast, gapMotion.value > 0 {
+            let shadow = NSShadow()
+            shadow.shadowBlurRadius = 5
+            shadow.shadowOffset = .zero
+            shadow.shadowColor = MoonPalette.gold.withAlphaComponent(0.75 * gapMotion.value)
+            shadow.set()
+        }
         core.fill()
-        guard let gap = gapRect else { return }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let x = markerX, gapMotion.value > 0 else { return }
+        let tip = x + (fillWidth - x) * CGFloat(gapMotion.value)
+        let gap = NSRect(x: min(tip, x), y: 0, width: abs(tip - x), height: Metrics.gapHeight)
+        guard gap.width > 0 else { return }
         NSBezierPath(roundedRect: gap, xRadius: min(gap.width, gap.height) / 2, yRadius: gap.height / 2).fill()
     }
 }

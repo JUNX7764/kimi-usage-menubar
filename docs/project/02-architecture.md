@@ -31,7 +31,8 @@ KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 S
 | `UsagePanelController` | 原生 Popover、额度与模型明细交互、周期浏览状态、卡片布局（`KimiPanelLayout` 显隐/排序/折叠）、⚙ 面板设置菜单与面板背景样式（纯色/液态玻璃/经典毛玻璃）；`PanelRootView` 承接面板窗口内 ⌘Q 兜底 |
 | `MoonPanel` / `MoonPhaseView` / `MoonQuotaMeter` | 样式偏好、双周期读数与可选周窗、按 5 小时余额绘制月球、连续额度条和匀速比较。原生预览回归见 `MoonPanelPreview`。 |
 | `MoonDetailSection` | 月相明细中五个可折叠分区共用面板背景，各自保留滚动定位和键盘焦点。`MoonSectionPreview` 传递趋势、周期、工具和缓存数据，`MoonSummaryGraphic` 绘制缩略图。 |
-| `PanelHeading` | 五张可折叠卡片通过 `KimiSectionHeading` 提供整行点击和独立周期控件，收起时放摘要。卡头只有一个键盘焦点。切换时复用其他卡片，按控件标识恢复焦点。主动开合使用 160ms 箭头旋转、展开时 120ms 渐显。系统减少动态效果时禁用。 |
+| `PanelHeading` | 五张可折叠卡片通过 `KimiSectionHeading` 提供整行点击和独立周期控件，收起时放摘要。卡头只有一个键盘焦点。切换时复用其他卡片，按控件标识恢复焦点。主动开合联动箭头、同组子行和后续分区。系统减少动态效果时禁用。 |
+| `PanelMotion` | 120ms 指针反馈、180ms 内容过渡、240ms 几何变化、480ms 一次性月光。关闭面板或减少动态效果时停止动画。自绘变化只在有限时间内重绘局部视图。 |
 | `PanelHover` | 悬停显示状态面板：`PanelHoverGeometry`（inclusive 边缘与 8pt 桥区）、`PanelHoverIntent`（延迟转换 token 簿记）、`panelHoverClickOutcome`（点击决策矩阵）、`PanelHoverPreference`（`panel.hoverOpen.enabled`，缺省开）与 `PanelHoverController`（NSTrackingArea 边界事件驱动，闭包注入可测） |
 | `QuotaCycleHistory` | 订阅月额度观测模型、候选/确认状态机、UI 快照与稳定分页 |
 | `QuotaCycleStore` | 加盐凭据作用域、0700/0600 权限、版本化 JSON 与保存节奏 |
@@ -98,6 +99,8 @@ GitHub Release → 按 `update.sh` 接受的目标格式筛选版本，读取对
 月相概览固定展示剩余额度和展开的每日趋势，忽略旧布局的显隐、排序和折叠状态，不回写偏好。「查看明细」按 `KimiPanelLayout.visibleOrder(moon:)` 展示完整布局，排序编辑器同样按当前样式展示。各窗口共用 `MoonQuotaSection` 内的深蓝背景，绘制限制在额度区内。在明细里隐藏全部卡片后仍能返回概览。顶部月亮的亮面跟随有效的 5 小时剩余比例，异常或到期时不画月球。月度读数在下方通栏展示。有明确周窗时才拆为左侧 7 天、右侧月度。`MoonQuotaMeter` 按原始剩余比例填充连续圆角横条，圆点位置由 `Quota.divisions` 决定。香槟金竖线和差值线复用同一份有效比较数据。悬停或 Tab 临时查看，点击固定。差值显示在独立说明行，重置时间保持可见。月相额度读数与说明行将完整折算说明交给辅助功能，不注册鼠标悬浮提示。月相模式下重复的文字说明由控件在构造时省略，截断文字使用 AppKit 的 allowsExpansionToolTips。工具精确读数和环比口径只挂在对应的名称上。切换回经典版重新构造控件，不改系统提示偏好。
 
 `UsagePanelController.makeCard` 在月相明细里用 `MoonDetailSection` 包裹本机用量、每日趋势、月度额度回顾、工具明细和缓存命中。分隔线和正文对齐上方的 5 小时额度条，距面板边缘 21pt。分区共用原有数据模型和展开操作，缩略图让位于标题和数值，不参与点击或键盘导航。经典版沿用独立卡片。月相概览与紧随额度的每日趋势共用读数和日图位置，进入明细时在原位增加折叠入口与环比。
+
+月相使用同一份本机日序列，切换 7 天和 30 天只截取尾部日期。月度回顾使用 Kimi Code 观测记录的稳定 ID 标记比较基准，独立保留翻页时选中的周期。没有新增按账号归属的 Token 统计。自动刷新保持展示安静。手动刷新只在窗口种类、账号代际和完整重置时间一致时过渡，缺失值与过期值没有动画起点。关闭后通过展示批次丢弃延迟的布局和悬停转固定操作。
 
 `panelBackgroundStyle` 经 `applyBackgroundStyle()` 就地应用。`panelCardLayout.v1` 保存 order、hidden、collapsed 和可选的 explicitMoonOrder、useMoonHistoryDefault。经典版默认先本机用量后每日趋势，月相版默认先每日趋势后本机用量。两种样式共享用户自定义顺序。在月相版手动排成经典默认序时，explicitMoonOrder 为 true，避免下次打开时丢失该选择。恢复默认会清除此标记。只有新布局且用户尚未手动开合过周期回顾时，才保存该标记。调整其他分区或排序后，月相的周期回顾仍默认收起。已有旧布局、或用户明确开合过周期时，两种样式都使用原有折叠偏好。切换样式本身不写布局。旧 JSON 缺 collapsed 时仅工具和缓存收起，显式 `[]` 表示全部展开。额度不可折叠。未知 ID 丢弃、重复项去重、缺卡按默认相对位置插入。拖动把手、标题或空白达到 4pt 显示插入线，拖出松手或 Esc 不提交；上下箭头保留。恢复默认只改顺序和显隐，本次编辑中可撤销。
 

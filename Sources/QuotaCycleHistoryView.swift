@@ -36,6 +36,19 @@ struct QuotaCycleItem: Equatable {
     /// 月相状态行只补充可说明语义的余量。观测缺口、未确认的变化不能当成可用余额。
     let remainderSummary: String?
     var showsLastRecordTime = false
+    var comparable = false
+
+    /// 从原始观测百分数相减。缺口、备援旧记录和未确认的换窗均不进入比较。
+    func comparison(to baseline: Self?) -> String? {
+        guard let baseline, baseline.comparable else { return nil }
+        if id == baseline.id { return "已固定 " + startLabel + " · 选择另一月比较已用比例" }
+        guard comparable else { return "记录不完整，无法比较已用比例" }
+        let delta = usedPercent - baseline.usedPercent
+        let absolute = abs(delta)
+        let value = absolute < 0.05 ? "<0.1" : String(format: "%.1f", absolute)
+        let change = delta == 0 ? "持平" : (delta > 0 ? "多 " : "少 ") + value + " 个百分点"
+        return "已用比 " + baseline.startLabel + " " + change
+    }
 }
 
 enum QuotaCyclePresentation {
@@ -146,7 +159,7 @@ enum QuotaCyclePresentation {
             usedText: formattedUsed,
             isCurrent: false, detailTitle: title, detailValue: value,
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility, currentSummary: nil,
-            remainderSummary: remainderSummary)
+            remainderSummary: remainderSummary, comparable: record.end == .natural)
     }
 
     private static func makeCurrentItem(_ record: QuotaCycleRecord, pending: PendingQuotaTransition?,
@@ -187,14 +200,35 @@ enum QuotaCyclePresentation {
             lastObservedAt: record.lastObservedAt, accessibilityText: accessibility,
             currentSummary: summary,
             remainderSummary: pendingText == nil ? (isCurrent ? "记录剩余 " : "当时剩余 ") + remaining : nil,
-            showsLastRecordTime: lastRecordOnly && pendingText == nil)
+            showsLastRecordTime: lastRecordOnly && pendingText == nil, comparable: isCurrent)
     }
 }
 
 // MARK: - 图表画布（灰色槽为上限，蓝色填充为已用比例）
 // 经典版保留原生延迟提示，月相版通过图下状态行和辅助功能呈现详情。
 
-final class QuotaCycleChartCanvas: NSView {
+final class QuotaCycleChartCanvas: NSView, PanelMotionParticipant {
+    private let cursor = PanelTween(0)
+    private var hasCursor = false
+    func finishMotion() { cursor.finish(); needsDisplay = true }
+    var baseline: QuotaCycleItem?
+    var onBaseline: ((UUID?) -> Void)?
+
+    @discardableResult
+    func cancelComparison() -> Bool {
+        guard moonDetails, baseline != nil else { return false }
+        baseline = nil
+        onBaseline?(nil)
+        syncSelection()
+        return true
+    }
+
+    private func toggleBaseline(_ item: QuotaCycleItem) {
+        guard moonDetails, item.comparable else { return }
+        baseline = baseline?.id == item.id ? nil : item
+        onBaseline?(baseline?.id)
+    }
+
     struct GroupFrame: Equatable {
         var slot: CGRect    // 整列命中区（翻页对齐、日期/百分比都按列）
         var track: CGRect   // 上限槽（恒为 100% 高度，经典 12pt，月相 17pt）
@@ -255,6 +289,12 @@ final class QuotaCycleChartCanvas: NSView {
     private func syncSelection() {
         let item = items.first { $0.id == effectiveID } ?? items.last
         if !moonDetails { toolTip = item.map { "\($0.detailTitle)\n\($0.detailValue)" } }
+        if moonDetails, let item, let index = items.firstIndex(where: { $0.id == item.id }) {
+            cursor.run(in: self, to: Double(index), duration: hasCursor ? PanelMotion.feedback : 0)
+            hasCursor = true
+            setAccessibilityHelp([item.detailValue, item.comparison(to: baseline),
+                "左右键切换订阅月，空格固定比较基准，Esc 取消"].compactMap { $0 }.joined(separator: "，"))
+        }
         setAccessibilityValue(item?.accessibilityText)
         onDisplay?(item)
         needsDisplay = true
@@ -307,14 +347,10 @@ final class QuotaCycleChartCanvas: NSView {
     }
 
     /// 仅用刻度切分轨道，填充始终按观测比例裁切，不把余量四舍五入到整格。
-    private func drawMoonTrack(_ frame: GroupFrame, selected: Bool, hovered: Bool) {
+    private func drawMoonTrack(_ frame: GroupFrame, selected: Bool) {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let ink = PanelAccent.codex.color
-        if selected {
-            ink.withAlphaComponent(hovered ? 0.12 : 0.085).setFill()
-            NSBezierPath(roundedRect: frame.slot.insetBy(dx: 1, dy: 0), xRadius: 7, yRadius: 7).fill()
-        }
         let ruler = NSBezierPath()
         let pitch = frame.track.height / 12
         for i in 0..<12 {
@@ -339,11 +375,24 @@ final class QuotaCycleChartCanvas: NSView {
         let effective = effectiveID
         guard !frames.isEmpty else { return }
         let allLabels = labelFrames(in: bounds)
+        if moonDetails, let first = frames.first {
+            let rect = first.slot.offsetBy(dx: CGFloat(cursor.value) * first.slot.width, dy: 0)
+            let ink = PanelAccent.codex.color
+            ink.withAlphaComponent(hoveredID == nil ? 0.085 : 0.13).setFill()
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 0.5), xRadius: 7, yRadius: 7)
+            path.fill()
+            if PanelMotion.contrast { ink.setStroke(); path.stroke() }
+        }
         for (index, (frame, item)) in zip(frames, items).enumerated() {
             let hovered = item.id == hoveredID
             let pinned = item.id == fallbackID && hoveredID == nil
             if moonDetails {
-                drawMoonTrack(frame, selected: item.id == effective, hovered: hovered)
+                drawMoonTrack(frame, selected: item.id == effective)
+                if item.id == baseline?.id {
+                    NSColor.labelColor.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: frame.track.minX, y: 1, width: frame.track.width, height: 2),
+                                 xRadius: 1, yRadius: 1).fill()
+                }
             } else {
                 drawClassicTrack(frame, hovered: hovered, pinned: pinned, current: item.isCurrent)
             }
@@ -415,7 +464,7 @@ final class QuotaCycleChartCanvas: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         // 面板重建、Popover 关开切换：不依赖 AppKit 时机，入窗/布局时主动重挂
-        if window == nil { setHover(nil) }
+        if window == nil { setHover(nil); finishMotion() }
         installTrackingArea()
     }
     override func layout() {
@@ -457,11 +506,16 @@ final class QuotaCycleChartCanvas: NSView {
         guard let index = itemIndex(atX: x) else { setHover(nil); return }
         hoveredID = nil
         window?.makeFirstResponder(self)   // 点击后即可用方向键继续逐组（无外框，仅列级高亮）
+        toggleBaseline(items[index])
         setFallback(items[index].id)
         onPin?(items[index].id)
     }
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
+        case 36, 49:
+            if moonDetails, let item = items.first(where: { $0.id == effectiveID }) {
+                if !event.isARepeat { toggleBaseline(item); syncSelection() }
+            } else { super.keyDown(with: event) }
         case 123: step(-1)   // ← 向更早一组
         case 124: step(1)    // → 向更新一组
         default: super.keyDown(with: event)
@@ -512,6 +566,9 @@ final class QuotaCycleHistorySectionView: NSView {
     private let canvas = QuotaCycleChartCanvas()
     private let statusLabel = PanelUI.label("", size: 11, wrapping: false)
     private var remainderLabel: NSTextField?
+    private let comparisonLabel = PanelUI.label("", size: 11, color: MoonDetailSection.ink, wrapping: false,
+                                                monospacedDigits: true)
+    var comparisonForPreview: String { comparisonLabel.stringValue }
     private let pagerStack = PanelUI.stack(orientation: .horizontal, alignment: .centerY, spacing: 4)
     private let pageLabel = PanelUI.label("", size: 10, color: .secondaryLabelColor,
                                           wrapping: false, monospacedDigits: true)
@@ -543,7 +600,8 @@ final class QuotaCycleHistorySectionView: NSView {
          onPage: @escaping (Int) -> Void,
          onExtendWindow: @escaping () -> Void,
          onStep: @escaping (Int) -> Void,
-         moonDetails: Bool = false) {
+         moonDetails: Bool = false, baseline: QuotaCycleItem? = nil,
+         onBaseline: @escaping (UUID?) -> Void = { _ in }) {
         viewState = state
         onPageCallback = onPage
         onExtendCallback = onExtendWindow
@@ -555,6 +613,11 @@ final class QuotaCycleHistorySectionView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         canvas.moonDetails = moonDetails
+        canvas.baseline = baseline
+        canvas.onBaseline = onBaseline
+        canvas.identifier = .init("kimi-row-history")
+        back.identifier = .init("kimi-history-back")
+        forward.identifier = .init("kimi-history-forward")
         let root = PanelUI.stack(spacing: moonDetails ? 4 : 6)
         let summary: String?
         if model.persistenceFailed {
@@ -643,6 +706,9 @@ final class QuotaCycleHistorySectionView: NSView {
                     [leading, statusLabel, remainder, trailing].forEach(status.addArrangedSubview)
                     leading.widthAnchor.constraint(equalTo: trailing.widthAnchor).isActive = true
                     PanelUI.addFullWidth(status, to: root)
+                    comparisonLabel.alignment = .center
+                    comparisonLabel.heightAnchor.constraint(equalToConstant: 16).isActive = true
+                    PanelUI.addFullWidth(comparisonLabel, to: root)
                 } else {
                     PanelUI.addFullWidth(statusLabel, to: root)
                 }
@@ -729,6 +795,16 @@ final class QuotaCycleHistorySectionView: NSView {
 
     /// 主数值、状态条与高亮统一跟随「悬停 ?? 固定 ?? 本屏最新」。
     private func updateSelectionDisplay(_ item: QuotaCycleItem?) {
+        if canvas.moonDetails {
+            let next = item?.comparison(to: canvas.baseline) ?? (item?.comparable == true
+                ? "点选固定基准，比较各月已用比例" : "当前记录不参与已用比例比较")
+            if comparisonLabel.stringValue != next {
+                comparisonLabel.stringValue = next
+                comparisonLabel.textColor = canvas.baseline == nil ? KimiPanelMaterial.secondary : MoonDetailSection.ink
+                PanelMotion.appear(comparisonLabel, from: 0.65, offset: 1)
+            }
+            if item?.id != displayedItem?.id { PanelMotion.appear(statusLabel, from: 0.7) }
+        }
         displayedItem = item
         statusLabel.stringValue = item?.detailTitle ?? ""
         if let remainderLabel {

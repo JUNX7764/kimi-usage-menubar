@@ -182,10 +182,14 @@ final class MoonReading: NSButton {
     override func draw(_ dirtyRect: NSRect) {} // 各窗口共用父视图的夜空底色。
 
     func display(comparing: Bool, pinned: Bool, highContrast: Bool) {
+        let changed = comparing != meter.comparing
         meter.comparing = comparing
+        let newPin = pinned && pinMark.isHidden
         pinMark.isHidden = !pinned
+        if newPin { PanelMotion.appear(pinMark, offset: -3) }
+        if changed { PanelMotion.appear(resetLabel, from: 0.75) }
         caption.textColor = comparing ? MoonPalette.gold : highContrast ? .white : MoonPalette.caption
-        resetLabel.textColor = highContrast ? .white : MoonPalette.reset
+        resetLabel.textColor = comparing ? MoonPalette.gold : highContrast ? .white : MoonPalette.reset
         setAccessibilityValue([pinned ? "已固定" : nil, quota.compactIssue, valueLabel.stringValue, quota.resetDisplayText,
                                quota.paceDetail, quota.comparison?.detail].compactMap { $0 }.joined(separator: "，"))
     }
@@ -243,6 +247,7 @@ final class MoonQuotaSection: NSView {
         }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
         let stack = PanelUI.stack(spacing: 0)
         addSubview(stack)
         PanelUI.pin(stack, to: self)
@@ -316,6 +321,38 @@ final class MoonQuotaSection: NSView {
         applyContrast(highContrast)
     }
 
+    struct Snapshot {
+        let quota: UsagePanelModel.Quota
+        let ratio: Double?
+    }
+
+    var motionSnapshot: [Snapshot] {
+        readings.map { Snapshot(quota: $0.quota, ratio: $0.meter.shownRatio) }
+    }
+
+    func updateMotion(from old: [Snapshot]?, manual: Bool, highlights: [String]) {
+        guard let old, window != nil, !PanelMotion.reduced else { return }
+        let now = Date()
+        for row in readings {
+            guard let prior = old.first(where: { $0.quota.title == row.quota.title }) else { continue }
+            let change = row.quota.change(from: prior.quota, now: now)
+            switch change {
+            case .interpolate where manual:
+                if let ratio = prior.ratio {
+                    row.meter.transition(from: ratio)
+                    row.moon?.transition(from: ratio, change: change)
+                }
+            case .expired:
+                if let ratio = prior.ratio { row.moon?.transition(from: ratio, change: change) }
+            case .reset:
+                row.moon?.illuminate()
+                PanelMotion.pulse(row.resetLabel, color: MoonPalette.gold)
+            default: break
+            }
+            if highlights.contains(row.quota.title) { QuotaSectionView.flash(row.valueLabel) }
+        }
+    }
+
     private func secondaryRow(month: MoonReading) -> NSView {
         guard let week = readings.first(where: { $0.quota.windowDuration == QuotaPace.sevenDayDuration })
             else { return month }
@@ -378,7 +415,10 @@ final class MoonQuotaSection: NSView {
             let width = ((prefix + full) as NSString).size(withAttributes: [.font: font]).width
             detail = width <= available ? full : comparison.compactDetail
         }
-        explanation.stringValue = prefix + detail
+        if explanation.stringValue != prefix + detail {
+            explanation.stringValue = prefix + detail
+            PanelMotion.appear(explanation, from: 0.66, offset: 2)
+        }
         explanation.textColor = comparison.needsWarning(reset: row.quota.resetPresentation)
             ? MoonPalette.warning : (highContrast ? .white : MoonPalette.rgb(0xCBDCF2))
         explanation.setAccessibilityValue((isComparisonPinned ? "已固定 " : "") + explanation.stringValue)
@@ -407,16 +447,42 @@ final class MoonQuotaSection: NSView {
             (MoonPalette.rgb(0x253F63), 0.42), (MoonPalette.rgb(0x152D4B), 0.66),
             (MoonPalette.rgb(0x12253E), 1))
         base?.draw(from: .zero, to: NSPoint(x: 0, y: height), options: .drawsAfterEndingLocation)
+        let ratio = readings.first(where: { $0.moon != nil })?.quota.freshRatio
         let glow = NSGradient(colorsAndLocations:
             (MoonPalette.rgb(0x5276A2), 0), (MoonPalette.rgb(0x304D75), 0.46),
             (MoonPalette.rgb(0x304D75).withAlphaComponent(0), 1))
         ctx.saveGState()
+        ctx.setAlpha(ratio.map { 0.36 + 0.64 * $0 } ?? 0)
         ctx.translateBy(x: bounds.width * 0.79, y: 79)
         ctx.scaleBy(x: bounds.width * 0.54, y: height * 0.42)
         glow?.draw(fromCenter: .zero, radius: 0, toCenter: .zero, radius: 1, options: [])
         ctx.restoreGState()
         NSGradient(starting: MoonPalette.sky, ending: MoonPalette.sky.withAlphaComponent(0))?
             .draw(from: .zero, to: NSPoint(x: 0, y: 45), options: [])
+        let edge = MoonPalette.quietTick
+        let end = bounds.height
+        NSGradient(starting: edge.withAlphaComponent(0), ending: edge.withAlphaComponent(0.085))?
+            .draw(from: NSPoint(x: 0, y: end - 24), to: NSPoint(x: 0, y: end), options: [])
+        ctx.clip(to: CGRect(x: 0, y: end - 1, width: bounds.width, height: 1))
+        NSGradient(colorsAndLocations: (edge.withAlphaComponent(0.08), 0),
+                   (edge.withAlphaComponent(0.52), 0.72), (edge.withAlphaComponent(0.12), 1))?
+            .draw(in: bounds, angle: 0)
     }
     required init?(coder: NSCoder) { nil }
+}
+
+/// 与滚动区首行共用夜空底色，避免浮窗的材质影响账号对比度。
+final class MoonHeaderBackground: NSView {
+    var enabled = false { didSet { needsDisplay = true } }
+    var contrast = false { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        guard enabled else { return }
+        MoonPalette.sky.setFill()
+        bounds.fill()
+        guard !contrast else { return }
+        NSGradient(starting: MoonPalette.rgb(0x233955), ending: MoonPalette.sky)?
+            .draw(in: bounds, angle: -90)
+        MoonPalette.silver.withAlphaComponent(0.17).setFill()
+        NSRect(x: 0, y: bounds.maxY - 1, width: bounds.width, height: 1).fill()
+    }
 }

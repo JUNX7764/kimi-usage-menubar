@@ -323,6 +323,37 @@ extension UsagePanelController {
         previewOverridePanelLayout(.default)
         guard choose(.moon), panelLayout == .default, chart()?.compact == true,
               preferencesIntact() else { return fail("preference isolation") }
+
+        func rangeButton() -> NSButton? {
+            arrangedContentViewsForTest.flatMap(descendants).first {
+                $0.identifier?.rawValue == "kimi-trend-range"
+            } as? NSButton
+        }
+        guard let thirty = chart(), let short = rangeButton(), pointAtDay(0, click: true, in: thirty),
+              thirty.baselineLabel != nil else { return fail("range action or baseline") }
+        short.performClick(nil)
+        guard let seven = chart(), seven.dayList == Array(thirty.dayList.suffix(7)), seven.selectedIndex == 6,
+              seven.baselineLabel == nil, seven.accessibilityLabel()?.contains("近 7 天") == true,
+              let full = rangeButton() else { return fail("local 7-day range") }
+        full.performClick(nil)
+        guard chart()?.dayList == thirty.dayList, chart()?.selectedIndex == 29,
+              let section = arrangedContentViewsForTest.first as? MoonQuotaSection,
+              let reading = section.readings.first, let target = reading.quota.freshRatio,
+              let globe = reading.moon else { return fail("restore 30 days") }
+        var before = reading.quota
+        before.remainingRatio = 0.17
+        let old = [MoonQuotaSection.Snapshot(quota: before, ratio: before.remainingRatio)]
+        section.updateMotion(from: old, manual: false, highlights: [])
+        guard globe.shownRatio == target, reading.meter.shownRatio == target else { return fail("passive refresh") }
+        section.updateMotion(from: old, manual: true, highlights: [])
+        let expected = PanelMotion.reduced ? target : 0.17
+        guard globe.shownRatio == expected, reading.meter.shownRatio == expected,
+              reading.valueLabel.stringValue == Fmt.quotaPct(target),
+              (reading.accessibilityValue() as? String)?.contains(Fmt.quotaPct(target)) == true
+              else { return fail("manual transition or exact accessible target") }
+        PanelMotion.stop(in: section)
+        guard globe.shownRatio == target, reading.meter.shownRatio == target,
+              preferencesIntact() else { return fail("motion cancellation") }
         return true
     }
 }

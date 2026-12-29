@@ -13,7 +13,13 @@ final class KimiSectionHeading: NSStackView {
     let disclosure = KimiDisclosureButton()
     private weak var accessory: NSView?
     private var tracking: NSTrackingArea?
-    private var pressed = false
+    private var pressed = false { didSet { updateTint() } }
+    private var hovered = false { didSet { updateTint() } }
+    private func updateTint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            PanelMotion.tint(self, NSColor.labelColor.withAlphaComponent(pressed ? 0.10 : hovered ? 0.055 : 0))
+        }
+    }
 
     static func make(title: String, icon: String, expanded: Bool, target: AnyObject,
                      action: Selector, accessory: NSView? = nil, summary: String? = nil,
@@ -85,6 +91,7 @@ final class KimiSectionHeading: NSStackView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
         if let accessory, hit === accessory || hit.isDescendant(of: accessory) { return hit }
+        if hit.identifier?.rawValue == "kimi-trend-range" { return hit }
         return hit === disclosure ? hit : self
     }
 
@@ -108,28 +115,14 @@ final class KimiSectionHeading: NSStackView {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.055).cgColor
-    }
-    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
 
-    /// 只在用户开合时播放。布局直接使用最终尺寸，不让浮窗在菜单栏下跳动。
-    func animateToggle(expanding: Bool, card: NSView) {
-        guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              !CommandLine.arguments.contains("--visual-preview-reduce-motion") else { return }
-        let rotate = CABasicAnimation(keyPath: "transform.rotation.z")
-        rotate.fromValue = expanding ? Double.pi / 2 : -Double.pi / 2
-        rotate.toValue = 0
-        rotate.duration = 0.16
-        rotate.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        disclosure.layer?.add(rotate, forKey: "heading.turn")
-        if expanding {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0.45
-            fade.toValue = 1
-            fade.duration = 0.12
-            card.layer?.add(fade, forKey: "heading.open")
-        }
+    func animateToggle(expanding: Bool) {
+        guard window != nil else { return }
+        PanelMotion.animate(disclosure.layer, "transform.rotation.z",
+                            from: expanding ? Double.pi / 2 : -Double.pi / 2, to: 0,
+                            duration: PanelMotion.content, key: "turn")
     }
 }
 

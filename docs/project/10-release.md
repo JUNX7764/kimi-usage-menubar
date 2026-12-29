@@ -31,7 +31,7 @@ git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 
 用 `--visual-preview --visual-preview-moon --visual-preview-moon-sample --visual-preview-details` 检查月相连续分区，再加 `--visual-preview-narrow --visual-preview-tools --visual-preview-cache`，滚动到末尾核对窄面板底部的文字和比例条。在月相概览和明细中核对 5 小时主读数和下方通栏月度读数，检查连续横条、分段圆点和香槟金参考线。悬停额度读数及说明行，确认只在面板内显示差值。核对月海深蓝背景止于额度区，概览和明细中版本号均可见，默认顺序切换时日图不跳动。检查月相周期图、日期对比、缓存名称与底栏时间不会重复弹出同文。预览中切回经典，检查原有提示、独立卡片和本次预览调整的布局。
 
-用 `--visual-preview --visual-preview-narrow --visual-preview-motion-test` 分别跑经典、加 `--visual-preview-moon` 的月相，再叠加深色与减少动态效果。核对按钮墨迹、图表播放与停止、连续切换。可加 `--visual-preview-motion-output=<目录>` 保留原生窗口关键帧。
+用 `--visual-preview --visual-preview-narrow --visual-preview-motion-test` 分别跑经典、加 `--visual-preview-moon` 的月相，再叠加深色与减少动态效果。核对按钮墨迹、图表播放与停止、反向衔接和重开。叠加 `--visual-preview-increase-contrast` 确认省略装饰性光带和边框。可加 `--visual-preview-motion-output=<目录>` 保留原生窗口关键帧。
 
 月相回归加跑 `--visual-preview --visual-preview-moon-test --visual-preview-reduce-motion` 和 `--visual-preview --visual-preview-moon --visual-preview-details --visual-preview-quota-history --visual-preview-test --visual-preview-narrow`，核对跨页比较、双向到达的月度观测、窄窗天数与回执撤销。用 `--visual-preview-moon --visual-preview-details --visual-preview-card-settings-test` 检查拖动后复选框命中。
 

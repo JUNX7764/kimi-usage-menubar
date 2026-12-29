@@ -3609,7 +3609,13 @@ class PanelActionButton: NSButton {
     var menuTracking = false { didSet { needsDisplay = true } }
     private var available = false
     override var isHighlighted: Bool {
-        didSet { if isHighlighted != oldValue { needsDisplay = true } }
+        didSet {
+            guard isHighlighted != oldValue else { return }
+            needsDisplay = true
+            // 重建控件的操作在动作接收处播放一次，避免按下和派发各弹一次。
+            if isEnabled && isHighlighted, identifier?.rawValue != "PanelRole.footer.details",
+               identifier?.rawValue != "kimi-trend-range" { PanelMotion.press(self) }
+        }
     }
     var style: Style = .plain { didSet { needsDisplay = true } }
     private var hovered = false { didSet { needsDisplay = true } }
@@ -4900,7 +4906,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func rebuildContent(reusingStableCards: Bool = false, replacing changedCard: KimiPanelCardID? = nil) {
+    private func rebuildContent(reusingStableCards: Bool = false, replacing changedCard: KimiPanelCardID? = nil,
+                                changingDetails: Bool = false) {
         guard let raw = model else { return }
         let model = presentation(raw)
         if raw.readingDetails.isEmpty { showingFailures = false }
@@ -4943,7 +4950,13 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             renderedLayout = panelLayout
             return
         }
-        for row in stack.arrangedSubviews {
+        // 两页顶部的同一块夜空保持挂窗，保留在途光照、额度插值与键盘焦点。
+        // 只有读数、代际和顺序完全匹配才复用。换号、提示、重排沿用正常重建。
+        let keepSky = changingDetails && lunarFirst && oldModel?.quotas == model.quotas
+            && oldModel?.accountLine == model.accountLine && oldCards[.quota] is MoonQuotaSection
+            && stack.arrangedSubviews.first === oldCards[.quota]
+        let sky = keepSky ? oldCards[.quota] : nil
+        for row in stack.arrangedSubviews where row !== sky {
             stack.removeArrangedSubview(row)
             row.removeFromSuperview()
         }
@@ -4984,6 +4997,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         } else {
             var addedScanPrompt = false
             for id in visibleCards {
+                if id == .quota, let sky { renderedCards[id] = sky; continue }
                 // 首轮扫描完成前只占用第一张可见本机卡的位置。
                 if model.scanningLocalUsage, !showingMoonSummary, id != .quota, id != .history {
                     if !addedScanPrompt {
@@ -5182,10 +5196,11 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                     PanelMotion.appear(row.valueLabel, from: 0.32, offset: 7, delay: PanelMotion.stagger(i))
                     PanelMotion.appear(row.resetLabel, from: 0.48, offset: 3, delay: PanelMotion.stagger(i + 1))
                     row.meter.illuminate()
-                    row.moon?.illuminate()
+                    row.moon?.illuminate(opening: true)
                 }
                 PanelMotion.appear(moon.explanation, from: 0.40, offset: 3, delay: PanelMotion.stagger(3))
             } else {
+                revealDepth(in: card, index: index, delay: delay)
                 PanelMotion.appear(card, from: presentedByHover ? 0.54 : 0.36, delay: delay)
                 if let classic = card as? QuotaSectionView {
                     for (i, row) in classic.rows.enumerated() {
@@ -5198,6 +5213,19 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }
         }
         PanelMotion.appear(footerContainer, from: 0.60, delay: PanelMotion.stagger(3))
+    }
+
+    private func revealDepth(in card: NSView, index: Int, delay: TimeInterval) {
+        let views = allDescendants(card)
+        let point: CGPoint
+        if usesMoon, let chart = views.first(where: { $0 is DailyBarChartCanvas }) as? DailyBarChartCanvas {
+            point = chart.convert(chart.selectedPoint, to: card)
+        } else if let heading = views.first(where: { $0 is KimiSectionHeading }) as? KimiSectionHeading {
+            point = heading.lightOrigin(in: card)
+        } else {
+            point = CGPoint(x: 22, y: card.isFlipped ? 12 : card.bounds.height - 12)
+        }
+        PanelMotion.enter(card, at: point, depth: index, delay: delay)
     }
 
     private func revealGraphics(in card: NSView) {
@@ -5225,6 +5253,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         let anchorY = anchor.flatMap { $0.window == nil ? nil : PanelMotion.top($0, in: clip) }
         let animated = (changedCard != nil || changingDetails) && isOpen && !PanelMotion.reduced
         let priorTurn = animated && changingDetails ? moonDetailsButton?.activeTurn?.angle : nil
+        let priorPress = animated && changingDetails ? moonDetailsButton.flatMap(PanelMotion.pressSample) : nil
+        let sharedChart = animated && changingDetails ? activeDailyChart : nil
+        let growth = sharedChart?.growthProgress
+        let chartLight = sharedChart == nil ? nil : renderedCards[.brief].flatMap(PanelMotion.lightSample)
         let cardTops = animated ? renderedCards.mapValues { PanelMotion.top($0, in: clip) } : [:]
         let rowTops = animated ? changedCard.flatMap { renderedCards[$0] }.map { motionRows(in: $0) } : nil
         let previousViews = animated ? changedCard.flatMap { renderedCards[$0] }.map(allDescendants) ?? [] : []
@@ -5242,7 +5274,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let focusedID = responder.flatMap { $0.isDescendant(of: stack) ? $0.identifier : nil }
-        rebuildContent(reusingStableCards: reusingStableCards || changedCard != nil, replacing: changedCard)
+        rebuildContent(reusingStableCards: reusingStableCards || changedCard != nil, replacing: changedCard,
+                       changingDetails: changingDetails)
         if let focusedID, focusedID.rawValue.hasPrefix("kimi-"),
            responder?.window == nil,
            let replacement = allDescendants(stack).first(where: { $0.identifier == focusedID && $0.acceptsFirstResponder }) {
@@ -5285,6 +5318,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                     PanelMotion.appear(view, from: 0.67, delay: PanelMotion.stagger(i))
                 }
             } else {
+                revealDepth(in: view, index: i, delay: PanelMotion.stagger(i))
                 PanelMotion.appear(view, from: 0.32, delay: PanelMotion.stagger(i))
                 revealGraphics(in: view)
             }
@@ -5313,6 +5347,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             }
             if let name = anchor?.identifier, !switched,
                let button = views.first(where: { $0.identifier == name }) {
+                PanelMotion.press(button)
                 PanelMotion.pulse(button, color: PanelAccent.codex.color)
             }
         }
@@ -5323,8 +5358,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
                 moonDetailsButton?.turnSymbol(from: showingMoonSummary ? -remaining : remaining,
                                               duration: PanelMotion.move * remaining / .pi)
             }
-            PanelMotion.appear(footerContainer, from: 0.65)
-            if let chart = activeDailyChart { PanelMotion.appear(chart, from: 0.72) }
+            if let button = moonDetailsButton { PanelMotion.press(button, from: priorPress) }
+            if let previous = sharedChart, let chart = activeDailyChart, let card = renderedCards[.brief],
+               previous.dayList == chart.dayList, let growth {
+                chart.continueGrowth(from: growth)
+                // 以同一列为起点连接日图和下方环比。没有旧读数图层或截图。
+                PanelMotion.focus(card, at: chart.convert(chart.selectedPoint, to: card),
+                                  opening: !showingMoonSummary, from: chartLight)
+                if !showingMoonSummary, let comparisons = allDescendants(card).first(where: { $0 is ComparisonRowView }),
+                   !comparisons.isHiddenOrHasHiddenAncestor {
+                    PanelMotion.appear(comparisons, from: 0.40, offset: 3, delay: PanelMotion.stagger(1))
+                }
+            }
         }
     }
 
@@ -5375,24 +5420,41 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return allDescendants(card).first { $0 is KimiSectionHeading } as? KimiSectionHeading
         }
         let priorTurn = heading()?.displayedTurn ?? 0
+        let rim = heading().flatMap(PanelMotion.pressSample)
+        let light = renderedCards[id].flatMap(PanelMotion.lightSample)
         let expanded = id == .history ? !historyExpanded : !panelLayout.isExpanded(id)
         setCardExpanded(expanded, for: id)
         refreshPanelLayout(replacing: id)
-        heading()?.animateToggle(expanding: expanded, priorTurn: priorTurn)
+        if let heading = heading(), let card = renderedCards[id] {
+            heading.animateToggle(expanding: expanded, priorTurn: priorTurn)
+            PanelMotion.press(heading, from: rim)
+            PanelMotion.focus(card, at: heading.lightOrigin(in: card), opening: expanded, from: light)
+        }
     }
 
     @objc private func toggleUsage() { toggleCard(.usage) }
     @objc private func toggleBrief() { toggleCard(.brief) }
     @objc private func toggleTrendRange() {
         guard usesMoon, showingMainPage, model?.brief.days.count == 30 else { return }
+        func rangeButton() -> PanelSymbolButton? {
+            renderedCards[.brief].flatMap { card in
+                allDescendants(card).first { $0.identifier?.rawValue == "kimi-trend-range" } as? PanelSymbolButton
+            }
+        }
+        let old = rangeButton()
+        let prior = old.flatMap(PanelMotion.pressSample)
+        let remaining = Double.pi - abs(old?.activeTurn?.angle ?? 0)
         briefRangeDays = briefRangeDays == 30 ? 7 : 30
         briefBaselineLabel = nil
         briefSelectedLabel = nil
         briefSelectedIndex = nil
         refreshPanelLayout(replacing: .brief)
-        if let card = renderedCards[.brief] {
-            let button = allDescendants(card).first { $0.identifier?.rawValue == "kimi-trend-range" }
-            (button as? PanelSymbolButton)?.turnSymbol(from: .pi, duration: PanelMotion.move)
+        if let button = rangeButton() {
+            PanelMotion.press(button, from: prior)
+            if remaining > 0 {
+                button.turnSymbol(from: briefRangeDays == 7 ? remaining : -remaining,
+                                  duration: PanelMotion.move * remaining / .pi)
+            }
         }
     }
     @objc private func toggleTools() { toggleCard(.tools) }
@@ -7891,9 +7953,12 @@ final class DailyBarChartCanvas: NSView, PanelMotionParticipant {
     private let cursor = PanelTween(0)
     private let growth = PanelTween(1)
     var revealing: Bool { growth.active }
-    func reveal() {
-        guard days.contains(where: { ($0.displayAmount ?? 0) > 0 }), !visibleRect.isEmpty else { return }
-        growth.run(in: self, from: 0, to: 1, duration: PanelMotion.light, linear: true)
+    var growthProgress: Double { growth.value }
+    var selectedPoint: CGPoint { CGPoint(x: (CGFloat(selectedIndex) + 0.5) * columnWidth, y: bounds.midY) }
+    func reveal() { continueGrowth(from: 0) }
+    func continueGrowth(from progress: Double) {
+        guard progress < 1, days.contains(where: { ($0.displayAmount ?? 0) > 0 }), !visibleRect.isEmpty else { return }
+        growth.run(in: self, from: progress, to: 1, duration: PanelMotion.light * (1 - progress), linear: true)
     }
     func finishMotion() { cursor.finish(); growth.finish(); needsDisplay = true }
     enum SelectionSource { case initial, hover, click, keyboard }
@@ -8587,7 +8652,11 @@ final class KimiPeriodSelector: NSStackView, PanelMotionParticipant {
     private let chip = CALayer()
     private let periodIndex: Int
     var selectionX: CGFloat { chip.position.x }
-    var displayedX: CGFloat { chip.presentation()?.position.x ?? selectionX }
+    var displayedX: CGFloat {
+        guard let slide = chip.animation(forKey: "fusion.select") as? CAKeyframeAnimation else { return selectionX }
+        if slide.beginTime != 0, let shown = chip.presentation() { return shown.position.x }
+        return (slide.values?.first as? NSNumber).map { CGFloat($0.doubleValue) } ?? selectionX
+    }
 
     private init(card: KimiPanelCardID, periodIndex: Int, target: AnyObject, action: Selector, moonDetails: Bool) {
         self.periodIndex = periodIndex
@@ -8637,7 +8706,7 @@ final class KimiPeriodSelector: NSStackView, PanelMotionParticipant {
         CATransaction.commit()
     }
     func slide(from x: CGFloat) {
-        PanelMotion.animate(chip, "position.x", from: x, to: selectionX, duration: PanelMotion.move, key: "select")
+        PanelMotion.settle(chip, from: x, to: selectionX)
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -10603,7 +10672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if args.contains("--visual-preview-motion-test") {
                 let tick = Timer(timeInterval: 0.08, repeats: false) { _ in
-                    exit(self.panelController.verifyMotionForPreview() ? 0 : 1)
+                    exit(self.panelController.verifyMotionForPreview(anchoredTo: button) ? 0 : 1)
                 }
                 RunLoop.main.add(tick, forMode: .common)
                 return

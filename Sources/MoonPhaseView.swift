@@ -18,9 +18,27 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
         }
     }
 
-    func illuminate() {
+    private var entering = false
+    // 入场才从远处推进。悬停和手动更新只重新照亮月缘，不把已经停稳的星点拉回起点。
+    func illuminate(opening: Bool = false) {
         guard remainingRatio != nil, !increasedContrast, !glint.active else { return }
+        entering = opening
         glint.run(in: self, from: 0, to: 1, duration: PanelMotion.light, linear: true)
+    }
+
+    struct Lighting {
+        let phase: Double
+        let orbit: Double
+        var goldAngle: Double { 4.155 - 0.76 * (1 - orbit) }
+        var silverAngle: Double { 5.07 - 0.48 * (1 - orbit) }
+        var glow: Double { sin(.pi * max(0, min(1, (phase - 0.13) / 0.87))) }
+        var rim: Double { sin(.pi * min(1, phase / 0.78)) }
+    }
+
+    var lighting: Lighting {
+        let t = glint.active && remainingRatio != nil ? glint.value : 1
+        let travel = min(1, t / 0.9)
+        return Lighting(phase: t, orbit: entering ? travel * travel * (3 - 2 * travel) : 1)
     }
 
     func finishMotion() {
@@ -62,21 +80,30 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
         let scale = min(bounds.width / 170, bounds.height / 130, 1)
         ctx.scaleBy(x: scale, y: scale)
         let ratio = shownRatio ?? (glint.active ? fadingRatio : nil)
-        let pulse = sin(glint.value * .pi)
-        if !increasedContrast {
-            Self.drawSky(ctx, ratio: shownRatio, pulse: pulse, phase: glint.value)
-        }
+        let light = lighting
+        if !increasedContrast { Self.drawSky(ctx, ratio: shownRatio, light: light) }
         guard let ratio, let image = Self.moon(for: ratio) else { return }
         if remainingRatio == nil { ctx.setAlpha(1 - glint.value) }
-        if !increasedContrast && remainingRatio != nil {
-            // 只改变月盘光照，不借用虚假的中间额度或移动读数。
-            let lift = 1 + pulse * 0.024
-            ctx.scaleBy(x: lift, y: lift)
-        }
         ctx.rotate(by: -16 * .pi / 180)
         let disc = CGRect(x: -49, y: -49, width: 98, height: 98)
         ctx.interpolationQuality = .high
         ctx.draw(image, in: disc)
+        // 掠光沿真实受光侧的外缘向上走，内侧光带沿明暗分界亮起。月球半径和明暗分界保持原值。
+        if !increasedContrast, ratio > 0, light.rim > 0.001 {
+            ctx.saveGState()
+            let angle = -1.26 + 2.52 * min(1, light.phase / 0.78)
+            let limit = acos(1 - 2 * ratio)
+            let arc = min(0.54, limit * 0.45)
+            for (radius, width, alpha, span) in [(49.7, 2.6, 0.32, arc * 1.5), (49.3, 1.1, 0.96, arc)] {
+                ctx.setLineCap(.round)
+                ctx.setStrokeColor(Self.silver(light.rim * alpha))
+                ctx.setLineWidth(width)
+                ctx.setShadow(offset: .zero, blur: 5, color: Self.silver(light.rim))
+                ctx.addArc(center: .zero, radius: radius, startAngle: angle - span, endAngle: angle + span, clockwise: false)
+                ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
         // 月面光照与高光使用同一正交投影。明暗交界从右缘经直径移向左缘。
         if !increasedContrast, ratio > 0, ratio < 1 {
             ctx.saveGState()
@@ -89,7 +116,7 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
                 if step == 0 { ctx.move(to: point) } else { ctx.addLine(to: point) }
             }
             ctx.setLineWidth(0.65)
-            ctx.setStrokeColor(Self.silver(0.22 + 0.42 * pulse))
+            ctx.setStrokeColor(Self.silver(0.22 + 0.48 * light.glow))
             ctx.setShadow(offset: CGSize(width: 1, height: 0), blur: 4, color: Self.silver(0.65))
             ctx.strokePath()
             ctx.restoreGState()
@@ -105,7 +132,9 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
         CGColor(red: 0.77, green: 0.88, blue: 1, alpha: alpha)
     }
 
-    private static func drawSky(_ ctx: CGContext, ratio: Double?, pulse: Double, phase: Double) {
+    private static func drawSky(_ ctx: CGContext, ratio: Double?, light: Lighting) {
+        let pulse = (ratio ?? 0) > 0 ? light.glow : 0
+        let drift = 1 - light.orbit
         // 顶端不越过固定页眉，左下的金色伴星与匀速标记呼应。
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         // 月晕与轨道共用边缘渐隐，避免在固定页眉下方裁出一条亮边。
@@ -123,8 +152,9 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
                                        endCenter: .zero, endRadius: 56, options: [])
             }
             ctx.restoreGState()
-            ctx.drawRadialGradient(glow, startCenter: .zero, startRadius: 48,
-                                   endCenter: .zero, endRadius: 75, options: [.drawsBeforeStartLocation])
+            let center = CGPoint(x: 5 * drift, y: -3 * drift)
+            ctx.drawRadialGradient(glow, startCenter: center, startRadius: 48,
+                                   endCenter: center, endRadius: 75 + pulse * 9, options: [.drawsBeforeStartLocation])
         }
         ctx.saveGState()
         ctx.rotate(by: 31 * .pi / 180)
@@ -133,13 +163,14 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
             ctx.setLineWidth(0.7)
             ctx.strokeEllipse(in: CGRect(x: -rx, y: -ry, width: 2 * rx, height: 2 * ry))
         }
-        // 伴星沿原有内轨运行一小段，尾迹和月晕用同一个有限时钟，到点恢复静态画面。
+        // 两颗伴星沿原有椭圆单向推进，到站前缩短尾迹，末段只余月晕消散。
         ctx.saveGState()
-        let angle = 4.155 + 1.06 * sin(phase * .pi)
+        let angle = light.goldAngle
         let point = CGPoint(x: 101 * cos(angle), y: 47 * sin(angle))
-        if pulse > 0.001, ratio != nil {
+        let tail = sin(.pi * light.orbit)
+        if tail > 0.001, ratio != nil {
             for i in 1...12 {
-                let a = angle - Double(i) * 0.027 * cos(phase * .pi)
+                let a = angle - Double(i) * 0.025 * tail
                 let alpha = pulse * (1 - CGFloat(i) / 13)
                 ctx.setFillColor(MoonPalette.gold.withAlphaComponent(alpha).cgColor)
                 ctx.fillEllipse(in: CGRect(x: 101 * cos(a) - 1, y: 47 * sin(a) - 1, width: 2, height: 2))
@@ -154,7 +185,8 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
         ctx.restoreGState()
         ctx.setFillColor(silver(0.94))
         ctx.fillEllipse(in: CGRect(x: 86, y: 22, width: 3, height: 3))
-        ctx.fillEllipse(in: CGRect(x: 40.8, y: -54.6, width: 2.4, height: 2.4))
+        let silverPoint = CGPoint(x: 119 * cos(light.silverAngle), y: 57 * sin(light.silverAngle))
+        ctx.fillEllipse(in: CGRect(x: silverPoint.x - 1.2, y: silverPoint.y - 1.2, width: 2.4, height: 2.4))
         // 上半弧的短刻线。
         ctx.setStrokeColor(silver(0.52))
         ctx.setLineWidth(1.2)
@@ -171,8 +203,11 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
             (54, -48, 0.62), (-82, 42, 0.55), (-31, -63, 0.75), (64, -37, 0.85)
         ]
         for (x, y, r) in stars {
-            ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+            let shift = (r > 0.8 ? 5.5 : 2.0) * drift
+            ctx.fillEllipse(in: CGRect(x: x - r - shift, y: y - r + shift * 0.5, width: 2 * r, height: 2 * r))
         }
+        ctx.saveGState()
+        ctx.translateBy(x: -9 * drift, y: 4 * drift)
         for (x, y, size) in [(-57.0, 46.0, 4.5), (61.0, -21.0, 3.0)] {
             for i in 0..<8 {
                 let a = CGFloat(i) * .pi / 4
@@ -182,6 +217,7 @@ final class MoonPhaseView: NSView, PanelMotionParticipant {
             }
             ctx.fillPath()
         }
+        ctx.restoreGState()
         // 轨迹靠近页眉和主标尺时渐隐；只遮罩轨道，不改变月面与背景。
         if let mask = CGGradient(colorsSpace: nil, colors: [silver(0), silver(1), silver(1), silver(0)] as CFArray,
                                  locations: [0, 0.09, 0.84, 1]) {

@@ -121,6 +121,10 @@ final class KimiSectionHeading: NSStackView {
     private var turnOrigin = 0.0
     var displayedTurn: Double { PanelMotion.activeTurn(of: disclosure, origin: turnOrigin)?.angle ?? 0 }
 
+    func lightOrigin(in card: NSView) -> CGPoint {
+        disclosure.convert(CGPoint(x: disclosure.bounds.midX, y: disclosure.bounds.midY), to: card)
+    }
+
     func animateToggle(expanding: Bool, priorTurn: Double) {
         guard window != nil else { return }
         PanelMotion.pulse(self, color: .controlAccentColor)

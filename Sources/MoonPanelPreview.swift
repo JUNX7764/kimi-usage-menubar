@@ -443,7 +443,7 @@ extension UsagePanelController {
 
 extension UsagePanelController {
     /// 用当前 AppKit 控件的离屏绘制结果检查字形和 SF Symbol 的完整墨迹。只读假数据面板。
-    func verifyMotionForPreview() -> Bool {
+    func verifyMotionForPreview(anchoredTo anchor: NSStatusBarButton) -> Bool {
         func fail(_ why: String) -> Bool {
             fputs("KimiUsage motion test: FAIL: \(why)\n", stderr)
             return false
@@ -513,10 +513,66 @@ extension UsagePanelController {
         func advance(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
         let reduced = PanelMotion.reduced
         let details = "PanelRole.footer.details", range = "kimi-trend-range", refresh = "PanelRole.footer.refresh"
+        let accents = !reduced && !PanelMotion.contrast
+        func briefCard() -> NSView? {
+            arrangedContentViewsForTest.first { card in
+                descendants(card).contains { $0 is DailyBarChartCanvas || $0.identifier?.rawValue == "kimi-heading-" + KimiPanelCardID.brief.title }
+            }
+        }
+        func sky() -> MoonPhaseView? { descendants(root).compactMap { $0 as? MoonPhaseView }.first }
+        func clearOfEffects() -> Bool {
+            descendants(hoverPanelView).allSatisfy { view in
+                view.layer?.animation(forKey: "fusion.depth") == nil &&
+                    !(view.layer?.sublayers ?? []).contains { $0.name == "fusion.press" || $0.name == "fusion.light" }
+            }
+        }
+        // 实际月面位图中只有金色伴星的红通道明显高于蓝通道。按点统计重心，兼容不同倍率。
+        func starX(_ moon: MoonPhaseView) -> CGFloat? {
+            guard let bitmap = moon.bitmapImageRepForCachingDisplay(in: moon.bounds) else { return nil }
+            moon.cacheDisplay(in: moon.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / moon.bounds.width
+            var x = 0, count = 0
+            for j in 0..<bitmap.pixelsHigh {
+                for i in 0..<(bitmap.pixelsWide / 2) {
+                    if let c = bitmap.colorAt(x: i, y: j)?.usingColorSpace(.sRGB), c.alphaComponent > 0.15,
+                       c.redComponent > c.blueComponent + 0.16 { x += i; count += 1 }
+                }
+            }
+            return count > 0 ? CGFloat(x) / CGFloat(count) / scale : nil
+        }
+        let initialMoon = sky()
+        let initialX = accents ? initialMoon.flatMap(starX) : nil
+        let initialLight = initialMoon?.lighting
+        let surfaces = arrangedContentViewsForTest.compactMap { ($0 as? PanelCardView)?.surface }
+        let scales = surfaces.prefix(3).compactMap { $0.layer?.presentation()?.transform.m11 }
         guard let first = chart(), first.revealing == !reduced, frame("01-open") else { return fail("opening") }
         advance(0.16)
+        if accents {
+            guard let card = briefCard(), let wave = PanelMotion.lightSample(card),
+                  wave.opacity > 0.08, wave.position > 0.04, wave.position < 0.98 else { return fail("card light") }
+            print("entry", "surface scales", scales, "brief light", wave)
+            if design == .moon {
+                guard let moon = initialMoon, let a = initialLight, let x = initialX, let y = starX(moon),
+                      y > x + 3, moon.lighting.rim > 0, moon.lighting.glow > 0,
+                      moon.lighting.goldAngle > a.goldAngle, moon.lighting.silverAngle > a.silverAngle,
+                      moon.shownRatio == (arrangedContentViewsForTest.first as? MoonQuotaSection)?.readings.first?.quota.freshRatio
+                else { return fail("moon orbit, light or exact phase") }
+                print("orbit", x, y, "rim", moon.lighting.rim, "halo", moon.lighting.glow)
+            } else {
+                guard scales.count >= 2, scales[0] > scales[1], scales[1] < 0.999,
+                      surfaces.allSatisfy({ $0.superview?.layer?.presentation()?.transform.m11 ?? 1 == 1 })
+                else { return fail("surface depth without moving controls") }
+            }
+        } else if !clearOfEffects() || initialLight.map({ $0.phase != 1 }) == true {
+            return fail("decorative motion under accessibility preferences")
+        }
         guard frame("02-growth") else { return false }
         advance(PanelMotion.light)
+        guard clearOfEffects(), initialMoon.map({ $0.lighting.phase == 1 }) != false else { return fail("resting ornaments") }
+        if let moon = initialMoon, accents {
+            guard let finalX = starX(moon), let initialX, finalX > initialX + 22 else { return fail("stationary orbit endpoint") }
+            print("resting star", finalX)
+        }
         guard !first.revealing, frame("03-rest", check: design == .moon ? [details, range, refresh] : [refresh])
             else { return fail("settled panel") }
         guard let hover = button(design == .moon ? details : refresh),
@@ -535,6 +591,54 @@ extension UsagePanelController {
         hover.isHighlighted = false
         hover.mouseExited(with: enter)
         hover.updateLayer()
+        // 明细动作由新按钮承接边框。独立测试无需重建的刷新按钮。
+        guard let action = button(refresh) else { return fail("refresh button") }
+        let actionFrame = action.frame
+        action.isHighlighted = true
+        action.isHighlighted = false
+        if accents {
+            var samples: [CGFloat] = []
+            for _ in 0..<14 {
+                advance(0.017)
+                if let spot = PanelMotion.pressSample(action), spot.opacity > 0.1 { samples.append(spot.position) }
+            }
+            print("press rim inset", samples)
+            guard let peak = samples.firstIndex(where: { $0 > 2.6 }),
+                  let rebound = samples[peak...].firstIndex(where: { $0 < 0.65 }),
+                  samples[rebound...].contains(where: { $0 > 1.15 && $0 < 2.2 }),
+                  action.frame == actionFrame else { return fail("press did not damp or changed hit area") }
+        } else if PanelMotion.pressSample(action) != nil { return fail("unwanted press") }
+        // 在与系统按钮一致的动作上打断。明细共享夜空和日柱进度，经典折叠使用相反方向。
+        let toggleID = design == .moon ? details : "kimi-heading-" + KimiPanelCardID.brief.title
+        func sendToggle() -> Bool {
+            guard let b = button(toggleID) else { return false }
+            return b.sendAction(b.action, to: b.target)
+        }
+        if design == .moon { first.reveal(); advance(0.09) }
+        let progress = first.growthProgress
+        guard sendToggle() else { return fail("first scene change") }
+        if design == .moon {
+            guard sky() === initialMoon, chart()?.growthProgress == progress, chart()?.revealing == !reduced
+            else { return fail("interrupted sky or daily growth") }
+        }
+        advance(0.11)
+        let outward = briefCard().flatMap(PanelMotion.lightSample)
+        let pressed = button(toggleID).flatMap { design == .moon ? $0 : $0.superview }.flatMap(PanelMotion.pressSample)
+        guard sendToggle(), let restored = chart(), let card = briefCard() else { return fail("reverse scene") }
+        let start = PanelMotion.lightSample(card)
+        let restart = button(toggleID).flatMap { design == .moon ? $0 : $0.superview }.flatMap(PanelMotion.pressSample)
+        advance(0.10)
+        let inward = PanelMotion.lightSample(card)
+        if accents {
+            guard let outward, let start, let inward, let pressed, let restart,
+                  outward.opacity > 0.1, inward.opacity > 0.1,
+                  abs(outward.position - start.position) < 0.045, abs(pressed.position - restart.position) < 0.35,
+                  design == .moon ? inward.position < start.position : inward.position > start.position
+            else { return fail("scene or press discontinuity") }
+            print("reverse", outward, start, inward, "rim", pressed, restart, "daily", progress, restored.growthProgress)
+        } else if outward != nil || start != nil || inward != nil { return fail("unwanted scene light") }
+        advance(PanelMotion.light)
+        guard clearOfEffects(), !restored.revealing else { return fail("scene did not settle") }
         if design == .moon {
             let width = button(range)?.bounds.width
             guard let more = button(details), window.makeFirstResponder(more),
@@ -617,6 +721,28 @@ extension UsagePanelController {
             guard chart()?.revealing == !reduced else { return fail("expand") }
             advance(0.12)
             guard frame("04-expand") else { return false }
+            // 周期选择的底色与点击区独立。在首帧前和行进途中分别反向。
+            func tap(_ id: String) -> Bool {
+                guard let b = button(id) else { return false }
+                b.scrollToVisible(b.bounds)
+                return b.sendAction(b.action, to: b.target)
+            }
+            let toolsID = "kimi-heading-" + KimiPanelCardID.tools.title
+            func period() -> KimiPeriodSelector? {
+                button("kimi-period-tools-1")?.superview as? KimiPeriodSelector
+            }
+            let month = "kimi-period-tools-2", week = "kimi-period-tools-1"
+            guard tap(toolsID), let left = period()?.selectionX, tap(month), tap(week),
+                  period()?.displayedX == left, tap(month), let right = period()?.selectionX, right > left
+            else { return fail("period immediate reversal") }
+            advance(0.08)
+            guard let mid = period()?.displayedX, tap(week), let new = period(),
+                  reduced ? new.displayedX == left : (mid > left && mid < right && abs(mid - new.displayedX) < 2)
+            else { return fail("period visible reversal") }
+            print("period", left, mid, new.displayedX, right)
+            advance(PanelMotion.move + 0.04)
+            guard new.displayedX == left, tap(toolsID) else { return fail("period did not settle") }
+            if let daily = chart() { daily.scrollToVisible(daily.bounds) }
         }
         guard let active = chart(), let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
@@ -625,8 +751,17 @@ extension UsagePanelController {
         let value = descendants(root).compactMap { $0 as? KimiAnimatedTokenLabel }.first
         guard value?.isAnimatingForTest == !reduced else { return fail("number transition") }
         active.reveal()
+        if let refresh = button(refresh) { refresh.isHighlighted = true }
         close()
         guard !active.revealing, value?.isAnimatingForTest == false else { return fail("hidden animation") }
+        guard clearOfEffects() else { return fail("ornaments after close") }
+        show(anchoredTo: anchor)
+        advance(0.12)
+        guard isOpen, chart()?.revealing == !reduced, clearOfEffects() == !accents,
+              design != .moon || !accents || sky().map({ $0.lighting.phase < 1 }) == true else { return fail("reopen") }
+        let reopenedMoon = sky()
+        close()
+        guard clearOfEffects(), reopenedMoon.map({ $0.lighting.phase == 1 }) != false else { return fail("active close") }
         print("KimiUsage motion test: PASS", design.rawValue, "reduced", reduced)
         return true
     }

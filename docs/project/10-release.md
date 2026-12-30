@@ -37,7 +37,7 @@ git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 
 月相回归加跑 `--visual-preview --visual-preview-moon-test --visual-preview-reduce-motion` 和 `--visual-preview --visual-preview-moon --visual-preview-details --visual-preview-quota-history --visual-preview-test --visual-preview-narrow`，核对跨页比较、双向到达的月度观测、窄窗天数与回执撤销。用 `--visual-preview-moon --visual-preview-details --visual-preview-card-settings-test` 检查拖动后复选框命中。
 
-原生设置菜单交互分别用 `--visual-preview --visual-preview-background-menu-test` 和 `--visual-preview --visual-preview-hover-test` 核对样式选择及悬停隐私联动。
+原生设置菜单交互分别用 `--visual-preview --visual-preview-background-menu-test` 和 `--visual-preview --visual-preview-hover-test` 核对样式选择及悬停隐私联动。分别检查经典和月相菜单中的「GitHub 仓库」指向 KimiUsage 项目主页。
 
 用 `--visual-preview --visual-preview-moon-test` 回放旧布局、实际折叠和全部隐藏后的返回操作。用 `--visual-preview --visual-preview-moon --visual-preview-folded` 核对概览日图，用 `--visual-preview --visual-preview-moon --visual-preview-empty` 核对首次统计占位。普通预览固定从经典版开始，启动默认值由离线自检单独验证。
 

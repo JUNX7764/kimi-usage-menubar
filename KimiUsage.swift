@@ -2715,7 +2715,8 @@ enum BuildInfo {
 /// 「分支动没动」，不代表存在可安装的新版本。
 enum UpdateCheck {
     static let apiURL = URL(string: "https://api.github.com/repos/JUNX7764/kimi-usage-menubar/releases?per_page=20")!
-    static let releasesPage = URL(string: "https://github.com/JUNX7764/kimi-usage-menubar/releases")!
+    static let repositoryURL = URL(string: "https://github.com/JUNX7764/kimi-usage-menubar")!
+    static let releasesPage = repositoryURL.appendingPathComponent("releases", isDirectory: false)
     /// GitHub 匿名限额 60 次/小时/IP，30 分钟一查仅 2 次/小时；ETag/304 条件请求不耗配额
     static let interval: TimeInterval = 30 * 60
 
@@ -7662,10 +7663,18 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             let item = addAction("检查更新…   \(model?.version ?? "")", #selector(requestUpdateCheck))
             if !item.title.hasSuffix(BuildInfo.version) { item.toolTip = BuildInfo.version }
         }
+        let repository = addAction("GitHub 仓库", #selector(openGitHubRepository))
+        repository.toolTip = UpdateCheck.repositoryURL.absoluteString
 
         menu.addItem(NSMenuItem.separator())
         addAction("退出 KimiUsage", #selector(quitFromMenu), key: "q").keyEquivalentModifierMask = .command
         return menu
+    }
+
+    @objc fileprivate func openGitHubRepository() {
+        if !NSWorkspace.shared.open(UpdateCheck.repositoryURL) {
+            setUpdateMessage("无法打开 GitHub 仓库", dismissAfter: 3)
+        }
     }
 
     /// ⚙ 菜单退出项动作：退出语义在宿主（onQuit → NSApp.terminate / preview 计数），
@@ -10934,7 +10943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, let menu = self.panelController.activePanelMenu,
                       notification.object as? NSMenu === menu else { return }
                 let current = self.panelController.design
-                guard menu.items.count == (current == .moon ? 12 : 11),
+                guard menu.items.count == (current == .moon ? 13 : 12),
                       menu.items[0].title == "外观与布局", !menu.items[0].isEnabled,
                       menu.items[1].title == "面板样式\t\(current.title)", let designs = menu.items[1].submenu,
                       designs.items.filter({ $0.state == .on }).map(\.title) == [current.title],
@@ -10943,7 +10952,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       menu.items[3].title == "卡片显示与排序…",
                       menu.items[5].title == "通用设置", !menu.items[5].isEnabled,
                       menu.items[6].title == "悬停自动展开", menu.items[7].title == "悬停时隐藏账号信息",
-                      menu.items[8].title == "开机自启", menu.items.last?.title == "退出 KimiUsage" else {
+                      menu.items[8].title == "开机自启",
+                      current != .moon || menu.items[9].title.hasPrefix("检查更新"),
+                      menu.items.suffix(3).map(\.title) == ["GitHub 仓库", "", "退出 KimiUsage"] else {
                     fail("panel menu structure changed")
                 }
                 let goal = plan[step]
@@ -13795,7 +13806,7 @@ enum KimiOfflineRegression {
             try expect(panelMenu.items.first(where: { $0.title.hasPrefix("面板样式") })?.submenu?.items.map(\.title)
                        == ["经典", "月相 · 探索版"], "面板样式菜单缺少可选样式")
             try expect(panelMenu.items.map(\.title) == ["外观与布局", "面板样式\t经典", "背景样式\t纯色", "卡片显示与排序…", "",
-                                                        "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "", "退出 KimiUsage"],
+                                                        "通用设置", "悬停自动展开", "悬停时隐藏账号信息", "开机自启", "GitHub 仓库", "", "退出 KimiUsage"],
                        "panel settings menu structure changed: \(panelMenu.items.map(\.title))")
             try expect(!panelMenu.items[0].isEnabled && panelMenu.items[0].action == nil
                        && !panelMenu.items[5].isEnabled && panelMenu.items[5].action == nil,
@@ -13827,10 +13838,16 @@ enum KimiOfflineRegression {
                        "login toggle missing target/action")
             try expect(panelMenu.items[8].state == .off,
                        "login toggle must default to off (no provider on isolated controller)")
-            try expect(panelMenu.items[10].target === settingsController
-                       && panelMenu.items[10].action == #selector(UsagePanelController.quitFromMenu)
-                       && panelMenu.items[10].keyEquivalent == "q"
-                       && panelMenu.items[10].keyEquivalentModifierMask == .command,
+            let repository = panelMenu.item(withTitle: "GitHub 仓库")
+            try expect(repository?.isEnabled == true && repository?.target === settingsController
+                       && repository?.action == #selector(UsagePanelController.openGitHubRepository)
+                       && repository?.toolTip == "https://github.com/JUNX7764/kimi-usage-menubar"
+                       && panelMenu.items.dropLast().last?.isSeparatorItem == true, "repository menu")
+            let quit = panelMenu.items.last
+            try expect(quit?.target === settingsController
+                       && quit?.action == #selector(UsagePanelController.quitFromMenu)
+                       && quit?.keyEquivalent == "q"
+                       && quit?.keyEquivalentModifierMask == .command,
                        "menu quit item wiring/keyEquivalent changed")
 
             // 原位设置页（离线可断言部分）：编辑器结构、排序按钮、进出与布局应用。

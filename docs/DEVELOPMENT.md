@@ -43,6 +43,7 @@
 - **周期历史存储**：`~/Library/Application Support/KimiUsage/quota-history/` 按 Kimi Code API Key 的加盐 SHA256 作用域分区。月度记录写入 `monthly-history-v2.json`，原有周记录 `history-v1.json` 单独归档，只读加载到「旧周额度记录」。未结束的旧周仅标记不完整，不计算结余。原始 key/salt 不进入历史 JSON。目录 0700、文件 0600，复用 `AtomicJSONFile`。key 轮换后重新记录，等值样本只在五分钟心跳落盘；损坏/未来版本不得自动覆盖。协调器串行读写，快照经 generation 防止旧账号回调覆盖 UI。
 - **面板样式**　⚙ → 面板样式可即时切换「经典」与「月相 · 探索版」。`panel.design.v1` 保存 `classic` 或 `moon`，没有样式记录时默认月相，未知字符串回退到经典。两种样式共用 `UsagePanelModel`、背景和卡片偏好。月相概览固定展示剩余额度和展开的每日趋势，不改写原有布局。首次扫描保留 30 天日期轴和统计提示，缺失读数用「—」占位。「查看明细」沿用保存的顺序、显隐和折叠状态。额度以外没有可见卡片时，概览隐藏「查看明细」。明细内隐藏所有卡片后仍可返回概览。没有已保存的布局时，月相初始收起周期回顾、工具明细和缓存命中，经典版只收起后两项。切换样式不写入布局。
 - **月相读数**　5 小时主读数与下方通栏月度读数共用夜空背景。5 小时余额决定亮面比例，读数缺失、数据过期、读取失败或等待重置确认时不画月球。仅在兼容周窗时，底部改为左侧 7 天、右侧月度。各窗口按原始剩余比例填充连续圆角横条。额度区左右各留 21pt。5 小时主条高 7pt，月度和周额度次条高 6pt。直径 3.2pt 的圆点按窗口等分，距参考线外缘不足或等于 1pt 时隐藏。参考线外框 4×16pt，含 1pt 深色描边，香槟金内芯 2×14pt，差值线高 2pt。悬停或 Tab 聚焦只更新面板内的说明和差值线，重置时间保持可见。各窗口读数和说明行均不弹出浮层，完整时间与折算说明保留在辅助功能中。点击、空格或回车可固定或取消选择。
+- **月相下拉**　概览和明细仅在首行是月相额度区时，才用 `MoonPalette.sky` 补齐固定页眉下的回弹空隙。底色跟随文档上沿，不占行高、不接管点击。更新横幅或进度、展开的读取详情、额度占位、其他卡片在前及二级页都保留原底色。
 - **月相动效**　额度快照携带进程内账号代际和完整重置时间。只有在手动刷新、代际和窗口相同、前后读数有效时才插值月相与填充。显示的百分数、键盘与辅助功能直接对应目标值。新周期切换不插值。自动轮询不播放变化强调。失效时月光淡出，保留原本的错误和上次成功时间。系统减少动态效果时取消过渡，增强对比度时移除光晕，降低透明度时强制纯色。退出悬停的淡出占用原有 300ms 等待期的末段。
 - **趋势与回顾**　月相趋势从本机同一份日序列取最近 7 天或 30 天，切换范围清空比较并回到今天，不新增查询。日环比和 7 日环比的统计窗口保持不变。月度比较依据有效 Code 观测的已用比例，使用原始百分数相减。比较基准和当前阅读的轮次分别按稳定 ID 保存。更换登录作用域时一起清空。
 - **月相悬停**　套餐、账号、模型名、缓存来源和分区摘要由 AppKit 按实际截断展开全文。每日读数、比较结果、刷新回执和更新时间不重复弹窗。工具名称可查看精确用量、输入输出和读取状态，环比标题可查看区间和公式。底栏的圆圈感叹号按需展开读取详情。图标操作说明和快捷键仍保留。
@@ -110,6 +111,7 @@ git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n
 
 - 预览默认使用经典版。组合 `--visual-preview-moon --visual-preview-moon-sample` 查看 5 小时剩余 64%、月度剩余 58% 的月相概览，附加 `--visual-preview-details` 查看明细。加 `--visual-preview-models` 查看模型展开状态，或加 `--visual-preview-quota-history` 查看展开的周期回顾。`--visual-preview-scroll-end` 只在配合 `--visual-preview-output` 截图时生效。
 - `--visual-preview-moon-test` 检查通栏月度和周月双列的尺寸、端点与差值线、近 7 天和近 30 天切换、主动与自动刷新、读数过渡的中断和辅助功能，可叠加 `--visual-preview-narrow` 或 `--visual-preview-reduce-motion`。截图时用 `--visual-preview-moon`，另加 `--visual-preview-moon-weekly` 显示周月双列，或分别加 `--visual-preview-low`、`--visual-preview-full`、`--visual-preview-quota-gap` 查看低至 0.3% 和零余额、满额、悬停比较。
+- `--visual-preview-moon-test` 还会用临时上内边距在原生裁剪区固定下拉位置。概览和明细均检查静止、1 个物理像素、12pt、24pt、7.5pt、半个物理像素和回位，逐行对照页眉与接缝左中右三处的颜色，并检查 5 小时读数仍能命中。测试结束恢复内边距和滚动位置。
 - `--visual-preview-tight` 用月度剩余 10%、匀速参考 38% 检查低额度提醒。`--visual-preview-folded` 收起全部可折叠卡片，`--visual-preview-cache` 展开缓存卡片。
 - `--visual-preview-notice-test` 检查底栏入口、详情开合、恢复及再次失败。与 `--visual-preview-zcode-failure`、`--visual-preview-states`、`--visual-preview-partial` 等组合运行。`--visual-preview-failure-details` 可直接预览展开状态。叠加 `--visual-preview-updating` 或 `--visual-preview-updating-install` 验证下载或安装过程中仍可查看读取详情，进度行保持一条。
 - `--visual-preview-transient` 和 `--visual-preview-single-error` 使用相同的模拟错误，分别表示首次短暂失败和单项持续失败。`--visual-preview-local-stale` 仅模拟本机统计超过时效。`--visual-preview-update-available` 模拟更新横幅，配合 `--visual-preview-notice-test` 验证横幅、版本号检查更新，检查过程不下载、不联网。两种样式分别运行，月相追加 `--visual-preview-moon`。

@@ -4397,6 +4397,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
     private let headerContainer = MoonHeaderBackground()
     private let footerContainer = NSView()
     private let scrollView = NSScrollView()
+    private let moonPullBackground = MoonPullBackground()
     private let stack = PanelUI.stack(spacing: 8)
     private var model: UsagePanelModel?
     private var renderedModel: UsagePanelModel?
@@ -4628,10 +4629,17 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         // 顶部与底部为卡片阴影预留绘制空间；滚动视图只裁主容器边缘。
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         scrollView.documentView = stack
+        let clip = scrollView.contentView
+        // 底色与文档共用裁剪坐标，随原生回弹移动。向首行背后延伸 1pt，盖住像素取整的接缝。
+        clip.addSubview(moonPullBackground, positioned: .below, relativeTo: stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor)
+            stack.topAnchor.constraint(equalTo: clip.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+            moonPullBackground.bottomAnchor.constraint(equalTo: stack.topAnchor, constant: 1),
+            moonPullBackground.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            moonPullBackground.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+            moonPullBackground.heightAnchor.constraint(equalTo: clip.heightAnchor, constant: 1)
         ])
     }
 
@@ -4924,6 +4932,8 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         let lunarFirst = showingMoonContent && visibleCards.first == .quota && model.quotaPlaceholder == nil
             && model.updateItem == nil && !UpdateProgressController.shared.isActive && !showingFailures
+        // 局部刷新、二级页和完整重建都按最终首行判断，额度窗口不全时可能回退为经典卡。
+        defer { moonPullBackground.isHidden = !lunarFirst || !(stack.arrangedSubviews.first is MoonQuotaSection) }
         let side: CGFloat = showingMoonContent && visibleCards.contains(.quota) && model.quotaPlaceholder == nil ? 0 : 16
         let grouped = continuousDetails && !visibleCards.isEmpty
         stack.edgeInsets = NSEdgeInsets(top: lunarFirst ? 0 : 12, left: side,
@@ -5074,9 +5084,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         var confirmed: [String] = []
         onConfirmUpdate = { tag, _ in confirmed.append(tag) }
         showUpdateConfirmation(tag: "v999.0.0", notes: "版本说明")
-        guard updateConfirmation?.tag == "v999.0.0", confirmed.isEmpty else { return false }
+        guard updateConfirmation?.tag == "v999.0.0", confirmed.isEmpty, moonPullBackground.isHidden else { return false }
         cancelUpdateConfirmation()
-        guard updateConfirmation == nil, confirmed.isEmpty else { return false }
+        guard updateConfirmation == nil, confirmed.isEmpty,
+              !moonPullBackground.isHidden == (stack.arrangedSubviews.first is MoonQuotaSection) else { return false }
         showUpdateConfirmation(tag: "v999.0.0", notes: "版本说明")
         confirmUpdate()
         guard updateConfirmation == nil, confirmed == ["v999.0.0"] else { return false }
@@ -5706,9 +5717,10 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             update(model: next, panelIsOpen: false)
             refreshPanelLayout(reusingStableCards: true)
         }
-        func progressIsConsistent() -> Bool {
-            stack.arrangedSubviews.filter { $0 is UpdateProgressRowView }.count ==
-                (UpdateProgressController.shared.isActive ? 1 : 0)
+        func leadingRowsAreConsistent() -> Bool {
+            let rows = stack.arrangedSubviews
+            return rows.filter { $0 is UpdateProgressRowView }.count == (UpdateProgressController.shared.isActive ? 1 : 0)
+                && !moonPullBackground.isHidden == (rows.first is MoonQuotaSection)
         }
         func lastUpdateFits() -> Bool {
             contentController.view.layoutSubtreeIfNeeded()
@@ -5718,7 +5730,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
             return time.stringValue.isEmpty || time.frame.width + 1 >= time.intrinsicContentSize.width
         }
         let messages = original.readingDetails
-        guard progressIsConsistent() else { return fail("missing or duplicate update progress") }
+        guard leadingRowsAreConsistent() else { return fail("update progress or initial pull background") }
         let args = CommandLine.arguments
         if !messages.isEmpty {
             guard lastUpdateFits() else { return fail("last update clipped") }
@@ -5796,12 +5808,12 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         }
         let priorOffset = readingOffsetForTest
         button.performClick(nil)
-        guard progressIsConsistent(), showingFailures, detailButtons().first?.accessibilityLabel() == "收起读取详情",
+        guard leadingRowsAreConsistent(), showingFailures, detailButtons().first?.accessibilityLabel() == "收起读取详情",
               messages.allSatisfy({ text in labels().filter { $0 == text }.count == 1 }) else {
             return fail("detail click lost or duplicated diagnostics")
         }
         detailButtons().first?.performClick(nil)
-        guard !showingFailures, !labels().contains("读取详情"), abs(priorOffset - readingOffsetForTest) < 1 else {
+        guard leadingRowsAreConsistent(), !showingFailures, !labels().contains("读取详情"), abs(priorOffset - readingOffsetForTest) < 1 else {
             return fail("detail collapse did not restore position")
         }
         detailButtons().first?.performClick(nil)
@@ -5818,7 +5830,7 @@ final class UsagePanelController: NSObject, NSPopoverDelegate {
         restored.fiveHourErrorLine = nil
         restored.quotas = original.quotas.map { var q = $0; q.notices = []; q.readingIssue = nil; return q }
         render(restored)
-        guard !showingFailures, detailButtons().isEmpty, !labels().contains("读取详情"),
+        guard leadingRowsAreConsistent(), !showingFailures, detailButtons().isEmpty, !labels().contains("读取详情"),
               abs(priorOffset - readingOffsetForTest) < 1 else {
             return fail("recovery retained details")
         }

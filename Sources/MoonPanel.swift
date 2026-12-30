@@ -479,6 +479,20 @@ final class MoonQuotaSection: NSView {
     required init?(coder: NSCoder) { nil }
 }
 
+/// 只补齐顶部下拉露出的夜空，不占文档高度或接管额度行的点击。
+final class MoonPullBackground: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        isHidden = true
+        wantsLayer = true
+        layer?.backgroundColor = MoonPalette.sky.cgColor
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// 与滚动区首行共用夜空底色，避免浮窗的材质影响账号对比度。
 final class MoonHeaderBackground: NSView {
     var enabled = false { didSet { needsDisplay = true } }

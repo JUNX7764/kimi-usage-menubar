@@ -1,6 +1,49 @@
 import AppKit
 
 extension UsagePanelController {
+    /// 用临时上内边距固定原生下拉位置，从页眉末端逐行检查到额度区内。
+    private func verifyMoonPull(_ hero: MoonReading) -> Bool {
+        let root = hoverPanelView
+        guard let window = root.window, let scroll = hero.enclosingScrollView,
+              scroll.verticalScrollElasticity == .allowed, let document = scroll.documentView else { return false }
+        let clip = scroll.contentView
+        let insets = clip.contentInsets, origin = clip.bounds.origin
+        defer {
+            clip.contentInsets = insets
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+        }
+        let top = scroll.convert(scroll.bounds, to: root).maxY
+        let pixel = 1 / window.backingScaleFactor
+        for pull in [0, pixel, 12, 24, 7.5, pixel / 2, 0] {
+            clip.contentInsets = NSEdgeInsets(top: pull, left: 0, bottom: 0, right: 0)
+            clip.scroll(to: NSPoint(x: 0, y: pull))
+            scroll.reflectScrolledClipView(clip)
+            root.layoutSubtreeIfNeeded()
+            let point = hero.convert(NSPoint(x: hero.bounds.midX, y: hero.bounds.midY), to: root.superview)
+            guard abs(top - document.convert(document.bounds, to: root).maxY - pull) < 0.01,
+                  root.hitTest(point) === hero else { return false }
+            let area = NSRect(x: 0, y: top - ceil(pull) - 2, width: root.bounds.width, height: ceil(pull) + 4)
+            guard let image = root.bitmapImageRepForCachingDisplay(in: area) else { return false }
+            root.cacheDisplay(in: area, to: image)
+            // 以同一位图内的页眉为参照，允许半像素位置混入额度区右侧的月晕渐变。
+            for x in [Int(12 / pixel), image.pixelsWide / 2, image.pixelsWide - Int(18 / pixel)] {
+                guard let sky = image.colorAt(x: x, y: 0)?.usingColorSpace(.sRGB),
+                      max(sky.redComponent, sky.greenComponent, sky.blueComponent) < 0.35 else { return false }
+                for y in 0..<image.pixelsHigh {
+                    guard let p = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), p.alphaComponent > 0.99,
+                          max(abs(p.redComponent - sky.redComponent), abs(p.greenComponent - sky.greenComponent),
+                              abs(p.blueComponent - sky.blueComponent)) < 0.05 else {
+                        print("Moon pull background mismatch (pt)", pull, "at pixel", x, y,
+                              image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) as Any, "expected", sky)
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     /// --visual-preview-moon-test 使用健康预览快照，在已打开的原生窗口里检验两种面板。
     func verifyMoonForPreview() -> Bool {
         func fail(_ reason: String) -> Bool {
@@ -86,6 +129,11 @@ extension UsagePanelController {
               let month = card.readings.first(where: { $0.quota.windowDuration == QuotaPace.monthDuration }),
               hero.moon?.window === window, month.moon == nil,
               card.readings.count == 2 else { return fail("5h, month and one moon") }
+        guard verifyMoonPull(hero) else { return fail("summary pull background or reading hit") }
+        guard let background = card.enclosingScrollView?.contentView.subviews.compactMap({ $0 as? MoonPullBackground }).first,
+              !background.isHidden, !background.isAccessibilityElement(),
+              background.hitTest(NSPoint(x: background.frame.midX, y: background.frame.midY)) == nil
+        else { return fail("pull background intercepts input") }
         // 转到未翻转的窗口坐标。这样即使父栈和子视图的 isFlipped 不同也能比较上下关系。
         let top = hero.convert(hero.bounds, to: nil)
         let bottom = month.convert(month.bounds, to: nil)
@@ -202,7 +250,8 @@ extension UsagePanelController {
         func matchesCards(_ layout: KimiPanelLayout) -> Bool {
             let rows = arrangedContentViewsForTest
             let order = layout.visibleOrder(moon: design == .moon)
-            guard layout == panelLayout, rows.count == order.count else { return false }
+            guard layout == panelLayout, rows.count == order.count,
+                  !background.isHidden == (design == .moon && order.first == .quota) else { return false }
             return zip(order, rows).allSatisfy { id, view in
                 guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
                 if id == .quota {
@@ -255,6 +304,7 @@ extension UsagePanelController {
               abs(originalChart.width - current.width) < 1, abs(originalChart.height - current.height) < 1 else {
             return fail("daily chart moved: \(originalChart) -> \(current)")
         }
+        guard verifyMoonPull(nextHero) else { return fail("detail pull background or reading hit") }
         guard detail.selectedIndex == 0, detail.baselineLabel == daily.dayList[0].label, topReadoutFits(),
               pointAtDay(1, in: detail), detail.comparisonText?.contains("Token") == true, checkTextHelp(),
               crossing(detail, enter: false), detail.selectedIndex == 0, key(53, "\u{1b}"),
@@ -269,7 +319,7 @@ extension UsagePanelController {
 
         // 非默认布局能识别误用 restoreDefault 的回归。该覆盖仅存在于预览进程。
         var custom = KimiPanelLayout.default
-        custom.move(.history, to: 1)
+        custom.move(.history, to: 0) // 明细中额度仍可见，但已不是首卡。
         custom.setVisible(false, for: .cache)
         custom.setExpanded(true, for: .tools)
         previewOverridePanelLayout(custom)
@@ -281,7 +331,7 @@ extension UsagePanelController {
         // 模拟从旧版升级，明细和经典保留原设置，概览始终展示额度和 30 天趋势。
         func fixedSummary(_ layout: KimiPanelLayout) -> Bool {
             let rows = arrangedContentViewsForTest
-            return panelLayout == layout && rows.count == 2 && rows.first is MoonQuotaSection
+            return panelLayout == layout && rows.count == 2 && rows.first is MoonQuotaSection && !background.isHidden
                 && chart()?.compact == true && chart()?.dayList.count == 30 && topReadoutFits()
                 && preferencesIntact()
         }
@@ -315,7 +365,7 @@ extension UsagePanelController {
         guard chart() == nil, panelLayout == folded else { return fail("lost disclosure") }
 
         showCardSettings()
-        guard let editor = cardSettingsEditorForTest else { return fail("hide all editor") }
+        guard let editor = cardSettingsEditorForTest, background.isHidden else { return fail("hide all editor") }
         for id in KimiPanelCardID.allCases {
             guard let button = descendants(editor).first(where: {
                 $0.identifier?.rawValue == "CardToggle.\(id.rawValue)"
@@ -324,7 +374,7 @@ extension UsagePanelController {
         }
         finishCardSettings()
         let hidden = panelLayout
-        guard hidden.visibleOrder.isEmpty, let exitDetails = footer("details") else { return fail("all hidden return") }
+        guard hidden.visibleOrder.isEmpty, background.isHidden, let exitDetails = footer("details") else { return fail("all hidden return") }
         exitDetails.performClick(nil)
         guard fixedSummary(hidden), footer("details") == nil, choose(.classic), chart() == nil,
               panelLayout == hidden else { return fail("all hidden summary or classic") }

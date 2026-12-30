@@ -21,6 +21,7 @@ KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 S
 | `Fetcher` | 查询 5 小时与月度额度、可选周窗及账号信息。Transport 可注入，401 续期重试支持离线测试 |
 | `QuotaPace` | 匀速参考纯计算，显式 `now`、已确认的订阅周期或估算时长、0.001 量化、异常无线与原始比例比较说明 |
 | `QuotaOverview` | 5 小时、月度及可选周窗的结构等分、完整窗口 allowance、Double 差值和 reset 展示；不读取时钟或外部状态 |
+| `MenuBarPaceTier` / `StackImage` | 菜单栏 `5H`/`1M` 数值的六档速度差配色（剩余 − 匀速参考的整数百分点差）；`Line.quota` 以 `lastOK` 为参考时刻、保留 `quietRetry` 去抖，参考不可用回退 `RemainingColorTier` |
 | `TokenAggregator` | 汇总 Work、CLI、Proma、Claude Code、ZCode、Hermes、Godwit、Power Tools、Nowledge Mem |
 | `UsageDatabase` | 提供客户端 SQLite 只读连接，校验关闭后的 WAL 主库，读取结果通过校验后才能替换快照 |
 | `NowledgeUsageReader` | 内置任务白名单、缺报计数、按日模型快照与失败回退 |
@@ -61,6 +62,8 @@ KimiUsage 是 macOS 13+、Apple Silicon 的原生 AppKit 菜单栏应用，无 S
 Web 订阅和账号查询共用请求处理。只有实际的 HTTP 401 响应才能触发续期，单条请求链最多重试一次。写回必须保留客户端并发轮换结果、原子替换和仅所有者权限；认证字段不得写入日志、缓存、测试或提交。5 小时和周窗按 Code 返回时间排除已到期样本，成功时间按窗口独立更新，月度使用有效备援时也更新 `lastMonthSuccessAt`。ISO 时间解析（`ISO.parse`）加锁互斥，按日分桶键基于线程安全的公历 `Calendar`。快轮刷新缓存面板模型以跳过无变化重建，`status.json` 的比较副本忽略 `lastAttemptAt`，各项成功时间只比较有无。内容变化时立即写入，时间滚动时按 60 秒心跳保存完整快照。
 
 匀速参考不新增数据流或调度：`rebuildMenu` 的统一 `now` + 各窗口最终的 `used/reset/error/stale` → `QuotaPace.make` / `QuotaOverview` → typed `UsagePanelModel.Quota` → 经典或月相额度视图。参考 `T=(reset-now)/duration`，5 小时按 18000 秒，兼容周窗按 604800 秒。月度优先使用历史确认的本期起点和本次可信重置时间之差。起点未知、周期不符或记录不完整时回退到 30 天（2592000 秒）估算。参考线和余额折合时长共用分母，四等分结构不变。量化到 0.001 后才进入面板等值比较。经典版和月相共用百分点差计算，消除 `1 - 0.8` 与 `0.2` 之间的浮点尾差，保留真实的小差值方向。缺值、非法值、到期、超窗、错误或过期一律无 pace。经典版每窗 24pt 上行放标题、剩余百分比和 reset，下行是独立占满卡片内容宽度的进度条，卡头无「重置时间」列头。视图以原始剩余 R 填充，8pt 轨道居中于 18pt 画布，4×14pt 参考线以 `labelColor` 实芯加 1pt `windowBackgroundColor` 边框在端点完整显示。5 小时、月度分别绘制 4、3 个结构圆点（可选周窗 6 个），与 pace 有效性解耦；每点以轨道侧底层 + 填充侧裁切 overlay 保持跨界、明暗和灰态对比，与参考线碰撞时隐藏圆点。额度标题与余额按 38pt、42pt 对齐。低于 20% 且比参考少、距重置超过一小时时，保留重置时间并在下方常显匀速折算和百分点差。其他有效窗口悬停或 Tab 聚焦时在原 reset 位置临时显示估算值；同时在轨道下方用与差值文字同色的 2pt 下划线连接实际填充末端与参考线中心，持平不绘制，移开且失焦恢复；无效数据不伪造比较。reset 支持今天/明天、最后一小时倒计时和到期状态，经典版保留完整时间提示，两版均提供 VoiceOver 说明。菜单栏标签与数值分开绘制（21pt 两行，标签固定 16pt 槽从 `textX` 左对齐，两行数值右对齐到共同右边缘 `textX + 16 + max(当前数值宽)`，`%` 与个/十位成列；画布宽 `ceil(rightEdge+1)` 随当前数值收紧：两位百分比 42pt，含 `100%` 时 49pt；`⚠` 沿用 GlmUsage `geometry` 作左侧 badge 列仅在警示时占宽），符合暂缓条件的首次短暂失败等待下轮，其余失败立即标记，两项异常共用原 5H 位置的图标，5H/1M 到期后显示「⚠」和「--」，不沿用旧百分比。
+
+菜单栏数值颜色由独立的 `MenuBarPaceTier` 分档，`RemainingColorTier` 一行未改，面板与月光视图仍只按剩余比例取色。`StackImage.Line.quota` 收到 `paceDuration` 时以 `remainingInt − referenceInt` 取档（两者都按 `Fmt.barPct` 口径四舍五入为整数，不用 `quotaTierPercent` 的 20% 修正）：`d ≥ 16` 青、`6～15` 绿、`0～5` 常规（`labelColor`）、`−5～−1` 黄、`−15～−6` 橙、`d ≤ −16` 红，剩余为 0 一律红优先。参考线以 `lastOK ?? now` 调 `QuotaPace.make(error: nil, stale: false)`：余额是采样时刻的值，若用当前时钟，参考会在 10 秒轮询间隙持续前进、档位随之漂移；报错或过期时保留的旧值同样按采样时刻比较，`BarRenderKey` 因而只在档位真正变化时重绘。5 小时传 `QuotaPace.fiveHourDuration` 与 `lastFiveHourSuccessAt`，月度传 `QuotaPace.monthDuration`、`historySnapshot` 与 `lastMonthSuccessAt`（已确认换月时 `QuotaPace.make` 自动改用真实订阅时长，否则 30 天估算），与 `rebuildMenu` 中两窗 `quota(...)` 的 `duration` 同口径。`⚠` 前缀与 `quietRetry` 去抖沿用原规则，不受配色影响；`pace == nil`、`remaining == nil` 或未请求时 `paceTier` 为 nil，`valueAttributed` 回到 `RemainingColorTier(remaining:)`，`--` 始终走原色。
 
 ### 月度额度回顾
 
@@ -122,7 +125,7 @@ GitHub Release → 按 `update.sh` 接受的目标格式筛选版本，读取对
 - 两行样式值使用原生菜单富文本，按最长选项计算共享制表位。悬停隐私使用一级原生缩进，与悬停开关读取同一个运行状态。隐私开关禁用时不改写原值。
 - NSMenu 弹出期间挂起面板 local/global 事件 monitor（避免面板被自己的 monitor 关闭），结束后恢复；主 Popover 保持 transient。
 - 预览回归经 `--visual-preview-background=` / `--visual-preview-backdrop` / `--visual-preview-background-test=` / `--visual-preview-background-menu-test` 走覆盖模式，所有预览路径不写真实 UserDefaults；矩阵/单拍不弹真实 NSMenu，背板只存在于预览进程，合成截图带面板墨水有效性守门。
-- `Fetcher` 只为 Code 的暂时性网络失败、HTTP 408、429 或 5xx 标记可重试。`AppDelegate` 根据前一轮错误和手动状态决定是否把菜单栏标记延后一轮。`StackImage.Line` 再核实余额、重置时间与时效。月度只在沿用 Code 且本轮未另查 Web 时延后。原始错误、成功时间和已有轮询计划不受影响。
+- `Fetcher` 只为 Code 的暂时性网络失败、HTTP 408、429 或 5xx 标记可重试。`AppDelegate` 根据前一轮错误和手动状态决定是否把菜单栏标记延后一轮。`StackImage.Line` 再核实余额、重置时间与时效。月度只在沿用 Code 且本轮未另查 Web 时延后。原始错误、成功时间和已有轮询计划不受影响。菜单栏速度差配色共用同一去抖：等待期间不加 `⚠`，档位按 `lastOK` 采样时刻计算，与连续失败或过期时的档位一致。
 - `UsagePanelModel.readingDetails` 按来源合并本机读取失败、多项同时失败和可暂缓的额度请求。详情默认收起。两版使用同一底栏入口。相同原因与时间只列一次，点击可滚动查看，收起或恢复时回到先前阅读位置。仅本机读取失败时简化工具和缓存折叠摘要，Power Tools 的统计口径仍在工具卡内。
 - 两种面板共用「⚙ → GitHub 仓库」。选择后通过 `NSWorkspace` 打开 `UpdateCheck.repositoryURL`，不触发更新检查。
 - 底栏时间对应 5 小时额度，菜单栏悬停提示分列 5 小时与月度成功时间。版本按钮绑定同一检查更新动作，经典版保留原底栏按钮，月相版常驻页眉并保留 ⚙ 菜单入口。两者都支持 ⌘R 刷新，⌘Q 由面板根视图接管。

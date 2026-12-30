@@ -2304,17 +2304,37 @@ enum StackImage {
         let label: String
         let value: String
         let remaining: Int?
+        /// 匀速进度差档位；nil = 未请求、参考不可用或无剩余值，数值沿用剩余比例配色。
+        var paceTier: MenuBarPaceTier? = nil
 
         static func quota(label: String, used: Double?, stale: Bool, reset: Date?, now: Date,
-                          error: String? = nil, quietRetry: Bool = false) -> Line {
+                          error: String? = nil, quietRetry: Bool = false,
+                          paceDuration: TimeInterval? = nil,
+                          monthlyHistory: QuotaCycleSnapshot? = nil,
+                          lastOK: Date? = nil) -> Line {
             let elapsed = resetElapsed(reset, now: now)
             // reset 已到时，上次剩余比例不再代表当前窗口，绝不能继续显示旧百分比。
             let remaining = UsageNumber.remaining(used, reset: reset, now: now)
             // 仅首次自动请求短暂失败且有未到期的可信旧值时，等下一轮再给菜单栏加标记。
             let deferBadge = quietRetry && remaining != nil && reset != nil
+            var paceTier: MenuBarPaceTier? = nil
+            if let paceDuration, let remaining {
+                // 余额是 lastOK 时刻的采样，参考线对齐同一时刻；否则 10 秒轮询间隙里参考持续前进、档位漂移。
+                // 报错或过期保留的旧值同样按采样时刻比较，⚠ 标记仍由上面的原规则单独决定。
+                let pace = QuotaPace.make(remainingRatio: remaining, reset: reset, now: lastOK ?? now,
+                                          duration: paceDuration, error: nil, stale: false,
+                                          monthlyHistory: monthlyHistory)
+                if let pace {
+                    let referenceInt = Int((pace.referenceRatio * 100).rounded())
+                    let remainingInt = Int((remaining * 100).rounded(.toNearestOrEven))
+                    paceTier = MenuBarPaceTier.tier(difference: remainingInt - referenceInt,
+                                                    exhausted: remaining <= 0)
+                }
+            }
             return Line(label: stale || elapsed || (error != nil && !deferBadge) ? "⚠ " + label : label,
                         value: Fmt.barPct(remaining),
-                        remaining: Fmt.quotaTierPercent(remaining))
+                        remaining: Fmt.quotaTierPercent(remaining),
+                        paceTier: paceTier)
         }
     }
 
@@ -2338,9 +2358,15 @@ enum StackImage {
     }
 
     private static func valueAttributed(_ line: Line, font: NSFont) -> NSAttributedString {
-        NSAttributedString(string: line.value, attributes: [
+        let color: NSColor
+        if line.value != "--", let tier = line.paceTier {
+            color = tier.color()
+        } else {
+            color = RemainingColorTier(remaining: line.remaining).color()
+        }
+        return NSAttributedString(string: line.value, attributes: [
             .font: font,
-            .foregroundColor: RemainingColorTier(remaining: line.remaining).color()
+            .foregroundColor: color
         ])
     }
 
@@ -2885,6 +2911,50 @@ enum RemainingColorTier: Equatable {
 
     /// 动态颜色：不钉死绘制外观，由系统在每条菜单栏绘制时按该栏外观解析——
     /// 双屏两条栏底色不同（扩展屏全屏深色栏 + 主屏浅色栏）也能各自正确
+    func color() -> NSColor {
+        NSColor(name: nil) { appearance in self.color(for: appearance) }
+    }
+}
+
+/// 菜单栏数值的速度差配色：按「剩余 − 匀速参考」的整数百分点差分六档，只供 `StackImage` 数值使用。
+/// 面板、月光视图和其余读数继续走 `RemainingColorTier` 的剩余比例配色，两者互不影响。
+enum MenuBarPaceTier: Equatable {
+    case cyan, green, normal, yellow, orange, red
+
+    /// 正差 = 比匀速参考剩得多（节余），负差 = 超前消耗。剩余为 0 一律红；无差值回常规色。
+    static func tier(difference: Int?, exhausted: Bool) -> MenuBarPaceTier {
+        if exhausted { return .red }
+        guard let difference else { return .normal }
+        switch difference {
+        case 16...: return .cyan
+        case 6...15: return .green
+        case 0...5: return .normal
+        case (-5)...(-1): return .yellow
+        case (-15)...(-6): return .orange
+        default: return .red
+        }
+    }
+
+    private static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
+                green: CGFloat((hex >> 8) & 0xff) / 255,
+                blue: CGFloat(hex & 0xff) / 255,
+                alpha: 1)
+    }
+
+    func color(for appearance: NSAppearance) -> NSColor {
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        switch self {
+        case .cyan: return Self.rgb(dark ? 0x4FD2E8 : 0x0F7D95)
+        case .green: return Self.rgb(dark ? 0x96CDA7 : 0x3E8660)
+        case .normal: return .labelColor
+        case .yellow: return Self.rgb(dark ? 0xF5D833 : 0x7D6C00)
+        case .orange: return Self.rgb(dark ? 0xF59B45 : 0xB85A14)
+        case .red: return Self.rgb(dark ? 0xFF6B6B : 0xBC1E2D)
+        }
+    }
+
+    /// 动态颜色：与 `RemainingColorTier.color()` 同理，由系统按每条菜单栏外观解析。
     func color() -> NSColor {
         NSColor(name: nil) { appearance in self.color(for: appearance) }
     }
@@ -10036,10 +10106,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let monthResetElapsed = StackImage.resetElapsed(usage.monthReset, now: now)
         let line1 = StackImage.Line.quota(label: "5H", used: usage.fiveHourUsed,
             stale: fiveHourStale, reset: usage.fiveHourReset, now: now, error: usage.fiveHourError,
-            quietRetry: deferFiveHourBadge)
+            quietRetry: deferFiveHourBadge, paceDuration: QuotaPace.fiveHourDuration,
+            monthlyHistory: historySnapshot, lastOK: lastFiveHourSuccessAt)
         let line2 = StackImage.Line.quota(label: "1M", used: usage.monthUsed,
             stale: monthStale, reset: usage.monthReset, now: now, error: usage.monthError,
-            quietRetry: deferMonthBadge)
+            quietRetry: deferMonthBadge, paceDuration: QuotaPace.monthDuration,
+            monthlyHistory: historySnapshot, lastOK: lastMonthSuccessAt)
         let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
         let dark = isDark(appearance)
         barThemeDark = dark
@@ -12461,6 +12533,183 @@ enum KimiOfflineRegression {
             try expect(top.ink == bottom.ink && both.ink == top.ink
                        && both.center == top.center && top.center < bottom.center,
                        "dual warning must reuse the original 5H badge and keep the monthly badge separate for \(name.rawValue)")
+        }
+
+        // 菜单栏六档速度差配色：边界、sRGB 色值、采样时刻对齐、2A 去抖、真实订阅时长、回退与像素级取色。
+        let tierCases: [(Int?, Bool, MenuBarPaceTier)] = [
+            (16, false, .cyan), (15, false, .green), (6, false, .green), (5, false, .normal),
+            (1, false, .normal), (0, false, .normal), (-1, false, .yellow), (-5, false, .yellow),
+            (-6, false, .orange), (-15, false, .orange), (-16, false, .red), (1_000, false, .cyan),
+            (-1_000, false, .red), (nil, true, .red), (10, true, .red), (-30, true, .red),
+            (nil, false, .normal)
+        ]
+        for (difference, exhausted, expected) in tierCases {
+            try expect(MenuBarPaceTier.tier(difference: difference, exhausted: exhausted) == expected,
+                       "menu bar pace tier boundary wrong for \(difference.map(String.init) ?? "nil"), exhausted=\(exhausted)")
+        }
+        func resolvedInk(_ color: NSColor, _ appearance: NSAppearance) -> (Double, Double, Double)? {
+            var resolved: NSColor?
+            appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) }
+            return resolved.map { ($0.redComponent, $0.greenComponent, $0.blueComponent) }
+        }
+        func closeInk(_ a: (Double, Double, Double)?, _ b: (Double, Double, Double)?,
+                      _ tolerance: Double = 0.01) -> Bool {
+            guard let a, let b else { return false }
+            return abs(a.0 - b.0) <= tolerance && abs(a.1 - b.1) <= tolerance && abs(a.2 - b.2) <= tolerance
+        }
+        let hexCases: [(MenuBarPaceTier, UInt32, UInt32)] = [
+            (.cyan, 0x0F7D95, 0x4FD2E8), (.green, 0x3E8660, 0x96CDA7), (.yellow, 0x7D6C00, 0xF5D833),
+            (.orange, 0xB85A14, 0xF59B45), (.red, 0xBC1E2D, 0xFF6B6B)
+        ]
+        var normalInk: [NSAppearance.Name: (Double, Double, Double)?] = [:]
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = NSAppearance(named: name)!
+            for (tier, lightHex, darkHex) in hexCases {
+                let hex = name == .darkAqua ? darkHex : lightHex
+                let expected = (Double((hex >> 16) & 0xff) / 255, Double((hex >> 8) & 0xff) / 255,
+                                Double(hex & 0xff) / 255)
+                try expect(closeInk(resolvedInk(tier.color(for: appearance), appearance), expected)
+                           && closeInk(resolvedInk(tier.color(), appearance), expected),
+                           "menu bar pace tier \(tier) did not resolve to its \(name.rawValue) hex color")
+            }
+            normalInk[name] = resolvedInk(MenuBarPaceTier.normal.color(for: appearance), appearance)
+            try expect(closeInk(normalInk[name] ?? nil, resolvedInk(.labelColor, appearance)),
+                       "menu bar normal pace tier must follow labelColor for \(name.rawValue)")
+        }
+        if let lightInk = normalInk[.aqua] ?? nil, let darkInk = normalInk[.darkAqua] ?? nil {
+            try expect(lightInk.0 < 0.5 && darkInk.0 > 0.5,
+                       "menu bar normal pace tier lost the dynamic light/dark label color")
+        } else {
+            try expect(false, "menu bar normal pace tier did not resolve for both appearances")
+        }
+
+        // 参考线对齐采样时刻 lastOK：余额在两次请求之间不变，用当前时钟会让参考持续前进、档位在轮询间隙漂移。
+        let anchoredReset = now.addingTimeInterval(9_000)
+        func pacedLine(_ offset: TimeInterval, lastOK: Date?) -> StackImage.Line {
+            StackImage.Line.quota(label: "5H", used: 0.45, stale: false, reset: anchoredReset,
+                                  now: now.addingTimeInterval(offset), paceDuration: QuotaPace.fiveHourDuration,
+                                  lastOK: lastOK)
+        }
+        let anchored = [pacedLine(0, lastOK: now), pacedLine(60, lastOK: now), pacedLine(240, lastOK: now)]
+        try expect(anchored.allSatisfy { $0.paceTier == .normal && !$0.label.hasPrefix("⚠ ") && $0.value == "55%" },
+                   "lastOK-aligned pace tier drifted between polls: \(anchored.map { String(describing: $0.paceTier) })")
+        try expect(pacedLine(60, lastOK: nil).paceTier == .normal && pacedLine(240, lastOK: nil).paceTier == .green,
+                   "current-clock reference must drift across the 5→6 boundary at 240s (control group)")
+
+        // 2A 去抖：首次短暂失败保留旧值不加 ⚠，档位按采样时刻；不去抖或已过期时加 ⚠ 但档位不变。
+        let debounced = StackImage.Line.quota(label: "5H", used: 0.45, stale: false, reset: anchoredReset,
+            now: now.addingTimeInterval(240), error: "timeout", quietRetry: true,
+            paceDuration: QuotaPace.fiveHourDuration, lastOK: now)
+        let marked = StackImage.Line.quota(label: "5H", used: 0.45, stale: false, reset: anchoredReset,
+            now: now.addingTimeInterval(240), error: "timeout", quietRetry: false,
+            paceDuration: QuotaPace.fiveHourDuration, lastOK: now)
+        let staleKept = StackImage.Line.quota(label: "5H", used: 0.45, stale: true, reset: anchoredReset,
+            now: now.addingTimeInterval(240), paceDuration: QuotaPace.fiveHourDuration, lastOK: now)
+        try expect(debounced.label == "5H" && debounced.value == "55%" && debounced.paceTier == .normal,
+                   "quiet retry lost the retained reading or its sampling-time pace tier")
+        try expect(marked.label == "⚠ 5H" && marked.paceTier == debounced.paceTier && staleKept.label == "⚠ 5H"
+                   && staleKept.paceTier == .normal && staleKept.paceTier != pacedLine(240, lastOK: nil).paceTier,
+                   "marked/stale retained readings must keep the sampling-time pace tier")
+
+        // 1M 用历史确认的真实订阅时长，不套 30 天估算：31 天订阅在第 3 天两者落在不同档位。
+        let day: TimeInterval = 86_400
+        var monthState = QuotaCycleState()
+        let monthReducer = QuotaCycleReducer()
+        func monthSample(_ offset: TimeInterval, _ reset: TimeInterval) {
+            monthReducer.ingest(.init(requestStartedAt: now.addingTimeInterval(offset - 1),
+                                      observedAt: now.addingTimeInterval(offset),
+                                      usedPercent: offset < 0 ? 80 : 0,
+                                      resetAt: now.addingTimeInterval(reset)), into: &monthState)
+        }
+        monthSample(-60, 0)
+        monthSample(1, 31 * day)
+        monthSample(12, 31 * day)
+        let monthHistory = QuotaCycleSnapshot(loaded: true, closed: monthState.closed, current: monthState.current,
+                                               pendingTransition: monthState.pendingTransition, persistenceFailed: false)
+        func monthLine(_ history: QuotaCycleSnapshot?) -> StackImage.Line {
+            StackImage.Line.quota(label: "1M", used: 0.03, stale: false, reset: now.addingTimeInterval(31 * day),
+                                  now: now.addingTimeInterval(3 * day), paceDuration: QuotaPace.monthDuration,
+                                  monthlyHistory: history, lastOK: now.addingTimeInterval(3 * day))
+        }
+        let subscribed = monthLine(monthHistory), estimated = monthLine(nil)
+        try expect(monthHistory.current?.startKind == .observedTransition && subscribed.paceTier == .green
+                   && estimated.paceTier == .normal,
+                   "monthly pace tier must use the confirmed 31-day subscription, not the 30-day estimate")
+
+        // 参考不可用一律回退原剩余配色：缺 reset、已过 reset（显示 "--"）、超出窗口时长、未请求 pace。
+        let noReset = StackImage.Line.quota(label: "5H", used: 0.45, stale: false, reset: nil, now: now,
+                                            paceDuration: QuotaPace.fiveHourDuration, lastOK: now)
+        let pastReset = StackImage.Line.quota(label: "5H", used: 0.45, stale: false, reset: now.addingTimeInterval(-1),
+                                              now: now, paceDuration: QuotaPace.fiveHourDuration, lastOK: now)
+        let beyondWindow = StackImage.Line.quota(label: "5H", used: 0.45, stale: false,
+                                                 reset: now.addingTimeInterval(18_001), now: now,
+                                                 paceDuration: QuotaPace.fiveHourDuration, lastOK: now)
+        let noPace = StackImage.Line.quota(label: "5H", used: 0.45, stale: false, reset: anchoredReset, now: now)
+        try expect(noReset.paceTier == nil && noReset.label == "5H" && noReset.value == "55%" && noReset.remaining == 55,
+                   "missing reset must keep the remaining ratio without a pace tier")
+        try expect(pastReset.label == "⚠ 5H" && pastReset.value == "--" && pastReset.paceTier == nil,
+                   "elapsed reset must drop the pace tier with the old percentage")
+        try expect(beyondWindow.paceTier == nil && beyondWindow.value == "55%",
+                   "reset beyond the window must not fabricate a pace tier")
+        try expect(noPace.paceTier == nil && noPace == StackImage.Line(label: "5H", value: "55%", remaining: 55),
+                   "menu bar line without a pace request changed its previous shape")
+
+        // 像素级：带档位的数值实心像素与该档 sRGB 色一致（容差 0.05）且不同于旧剩余比例配色；.normal 仍是中性标签墨色。
+        func valueInk(_ line: StackImage.Line, _ appearance: NSAppearance,
+                      solid: Double = 0.98) throws -> (pace: Double, legacy: Double, chroma: Double, bright: Double, count: Int) {
+            let image = StackImage.make(line1: line, line2: line, appearance: appearance)
+            // tiffRepresentation 的 colorAt 把位图当通用 RGB 再转 sRGB（约 0.07 色偏），显式 deviceRGB 画布才能逐像素对照源色。
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(image.size.width) * 2,
+                                             pixelsHigh: Int(image.size.height) * 2, bitsPerSample: 8,
+                                             samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
+                throw Failure(description: "menu bar pace bitmap missing")
+            }
+            // 先把位图点尺寸定为图像尺寸（2x）再建上下文；顺序反了上下文会按 1:1 像素映射，只画出左下角。
+            rep.size = image.size
+            guard let context = NSGraphicsContext(bitmapImageRep: rep) else {
+                throw Failure(description: "menu bar pace bitmap context missing")
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            context.cgContext.clear(CGRect(origin: .zero, size: image.size))
+            image.draw(in: NSRect(origin: .zero, size: image.size), from: .zero, operation: .copy, fraction: 1)
+            NSGraphicsContext.restoreGraphicsState()
+            let scale = CGFloat(rep.pixelsWide) / image.size.width
+            let valueX = Int((17 * scale).rounded())   // 1pt 边距 + 16pt 标签槽之后即数值列
+            let pace = resolvedInk(line.paceTier!.color(for: appearance), appearance)!
+            let legacy = resolvedInk(RemainingColorTier(remaining: line.remaining).color(for: appearance), appearance)!
+            var paceDev = 0.0, legacyDev = 1.0, chroma = 0.0, bright = 0.0, count = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in valueX..<rep.pixelsWide {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > solid else { continue }
+                    paceDev = max(paceDev, abs(c.redComponent - pace.0), abs(c.greenComponent - pace.1),
+                                  abs(c.blueComponent - pace.2))
+                    legacyDev = min(legacyDev, max(abs(c.redComponent - legacy.0), abs(c.greenComponent - legacy.1),
+                                                    abs(c.blueComponent - legacy.2)))
+                    chroma = max(chroma, abs(c.redComponent - c.greenComponent), abs(c.greenComponent - c.blueComponent),
+                                 abs(c.redComponent - c.blueComponent))
+                    bright = max(bright, (c.redComponent + c.greenComponent + c.blueComponent) / 3)
+                    count += 1
+                }
+            }
+            return (paceDev, legacyDev, chroma, bright, count)
+        }
+        let inkSamples: [(Int, MenuBarPaceTier)] = [(58, .cyan), (58, .green), (95, .yellow), (95, .orange), (95, .red)]
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = NSAppearance(named: name)!
+            for (remaining, tier) in inkSamples {
+                let line = StackImage.Line(label: "5H", value: "\(remaining)%", remaining: remaining, paceTier: tier)
+                let pixels = try valueInk(line, appearance)
+                try expect(pixels.count > 10 && pixels.pace < 0.05 && pixels.legacy > 0.05,
+                           "menu bar \(tier) value ink mismatch for \(name.rawValue): count=\(pixels.count) pace=\(pixels.pace) legacy=\(pixels.legacy)")
+            }
+            // .normal 沿用半透明 labelColor：剩余 95 的旧配色是绿色，档位色必须是中性墨色（浅色栏深字、深色栏浅字）。
+            let neutral = StackImage.Line(label: "5H", value: "95%", remaining: 95, paceTier: .normal)
+            let pixels = try valueInk(neutral, appearance, solid: 0.5)
+            try expect(pixels.count > 10 && pixels.chroma < 0.02 && pixels.legacy > 0.05
+                       && (name == .aqua ? pixels.bright < 0.2 : pixels.bright > 0.8),
+                       "menu bar normal pace tier must stay neutral label ink for \(name.rawValue)")
         }
     }
 
@@ -16120,7 +16369,7 @@ enum KimiOfflineRegression {
                        && (decodedPlist?["ProgramArguments"] as? [String]) == ["/tmp/fake-kimi-usage"],
                        "LaunchAgentFiles.writePlist output must decode as a valid property list")
 
-            print("KimiUsage --self-test: PASS (strict quota parsing, per-window partial success, Kimi Work/Kimi Code/Proma dedup, Godwit/Power Tools/Nowledge Mem snapshot accounting, ZCode/Hermes sqlite accounting with uninstall cache retention, parallel cache-days aggregation for the cache hit card across Work/CLI/Proma/Claude/Hermes/ZCode with failure fallback, refresh gate/schedule, account scope switching/logout/read failure/own rotation/in-flight isolation, credential merge/permissions/failure, kimi account line parsing, cache no-op, update check release version compare/assets, status write dedup/heartbeat, first-scan daily coverage, menu bar 10pt pixel render/reset-elapsed invalidation, quota structural dots/allowance/hover-focus/reset presentation, fetcher transport single-flight/401-retry-once, panel background style parse/persist/menu/degradation/reduce-force/no-rebuild, six-card layout registration/legacy migration/cache row building, quota history sample gate/coordinator scope/generation isolation/preview fixture, panel hover geometry/intent/click-outcome/preference/wiring, login item default-on decision/wiring, thread-safe dayString/ISO.parse, month fallback freshness, unchanged-file stale-day pruning, single-pass file partitioning, LaunchAgent parent-dir creation)")
+            print("KimiUsage --self-test: PASS (strict quota parsing, per-window partial success, Kimi Work/Kimi Code/Proma dedup, Godwit/Power Tools/Nowledge Mem snapshot accounting, ZCode/Hermes sqlite accounting with uninstall cache retention, parallel cache-days aggregation for the cache hit card across Work/CLI/Proma/Claude/Hermes/ZCode with failure fallback, refresh gate/schedule, account scope switching/logout/read failure/own rotation/in-flight isolation, credential merge/permissions/failure, kimi account line parsing, cache no-op, update check release version compare/assets, status write dedup/heartbeat, first-scan daily coverage, menu bar 10pt pixel render/reset-elapsed invalidation/six-tier pace color with lastOK-aligned reference, quota structural dots/allowance/hover-focus/reset presentation, fetcher transport single-flight/401-retry-once, panel background style parse/persist/menu/degradation/reduce-force/no-rebuild, six-card layout registration/legacy migration/cache row building, quota history sample gate/coordinator scope/generation isolation/preview fixture, panel hover geometry/intent/click-outcome/preference/wiring, login item default-on decision/wiring, thread-safe dayString/ISO.parse, month fallback freshness, unchanged-file stale-day pruning, single-pass file partitioning, LaunchAgent parent-dir creation)")
             return 0
         } catch {
             fputs("KimiUsage --self-test: FAIL: \(error)\n", stderr)

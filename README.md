@@ -21,15 +21,16 @@
 ```text
 请帮我在本机 Mac 安装 KimiUsage 最新正式版（只装官方 Release，不要从源码编译）。
 安装包页面：https://github.com/JUNX7764/kimi-usage-menubar/releases/latest
-用 curl 下载其中的 KimiUsage.dmg 到临时目录并挂载，把 KimiUsage.app 拷入「应用程序」。
-若已装在 ~/Applications/KimiUsage.app 则原位替换；保持原名不改名，同一位置只留一份。
-拷入前若有旧版在跑，只结束该 App 对应路径进程；完成后卸载 DMG。
-用 codesign --verify --deep --strict 校验签名，并核对 Bundle ID 为 com.local.kimi-usage，再用 open 启动。
-本包为 ad-hoc 签名、未经 Apple 公证：不要关闭 SIP 或全局关闭 Gatekeeper。
-若出现安全拦截或权限弹窗，停下交给我本人去「隐私与安全性」点「仍要打开」，不要替我输密码。
-启动后确认它是菜单栏常驻工具（Dock 无图标）、进程在运行、菜单栏图标已出现。
-然后告诉我如何切换经典/月相面板、如何刷新；账号额度需先登录 Kimi 桌面端。
-请帮我确认 Kimi 桌面端登录状态；全程不要打印或上传任何 token 或 API Key。
+用 curl 下载 KimiUsage.dmg 并挂载，把 KimiUsage.app 拷入「应用程序」。
+若已装在 ~/Applications 则原位替换；保持原名 KimiUsage.app 不改名。
+确保同一位置只留一份；旧版在跑则只结束该路径进程。
+完成后卸载 DMG，运行 codesign --verify --deep --strict 校验签名。
+核对 Bundle ID 为 com.local.kimi-usage 后，用 open 启动。
+本包为 ad-hoc 签名、未经 Apple 公证：不要关闭 SIP 或 Gatekeeper。
+若出现安全拦截，停下交给我本人去「隐私与安全性」点「仍要打开」。
+不要替我输密码；权限弹窗也交给我本人点击。
+启动后确认它是菜单栏常驻工具（Dock 无图标）且图标已出现。
+然后告诉我如何切换面板、刷新；账号额度需先登录 Kimi 桌面端，勿打印凭据。
 ```
 
 > 安装包说明：默认开启匿名装机统计（不含账号与用量），关闭方法见文末「[隐私与统计](#隐私与统计)」。
@@ -52,7 +53,7 @@
 `5H` 与 `1M` 显示整数剩余百分比，按「比匀速参考慢还是快」分六档配色（`d = 实际剩余% − 匀速应有剩余%`，整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png" width="100%" alt="菜单栏六档速度配色">
+  <img src="docs/images/menubar-color-scale.png?v=2" width="100%" alt="菜单栏六档速度配色">
 </p>
 
 | 菜单栏细节 | 规则 |

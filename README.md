@@ -53,7 +53,7 @@
 `5H` 与 `1M` 显示整数剩余百分比，按「比匀速参考慢还是快」分六档配色（`d = 实际剩余% − 匀速应有剩余%`，整数百分点）：
 
 <p align="center">
-  <img src="docs/images/menubar-color-scale.png?v=2" width="100%" alt="菜单栏六档速度配色">
+  <img src="docs/images/menubar-colors.png" width="100%" alt="菜单栏六档速度配色">
 </p>
 
 | 菜单栏细节 | 规则 |
